@@ -9,6 +9,7 @@ __pycache__/
 data/
 raw/
 probe_out/
+candidates.json
 
 # Env / secrets
 .env
