@@ -2,21 +2,18 @@
 """
 Company description enrichment — answers "what does this company actually do?"
 
-Glassdoor's overview has only coarse sector/industry buckets and no real description, so
-descriptions come from a purpose-built firmographic source:
+Glassdoor's overview has only coarse sector/industry buckets and no real description, and its
+`website` field is flaky, so descriptions come from a firmographic source:
 
-    primary  : TheirStack  (POST /v1/companies/search, Bearer auth)
-    fallback : the company's own website meta-description
+    primary  : People Data Labs Company Enrichment  (GET /v5/company/enrich, X-Api-Key)
+    fallback : the company's own website meta-description (keyless, only if we have a domain)
 
-Both are best-effort. If neither yields anything (no key, no page, blocked), describe()
-returns None and discovery proceeds with sector/industry only — enrichment never blocks.
+PDL's free tier is 100 company lookups/month — comfortably above the gated candidate volume,
+since only in-band survivors get enriched. Both layers are best-effort: if neither yields
+anything, describe() returns None and discovery proceeds with sector/industry only.
 
-Set the key once:  export THEIRSTACK_API_KEY=...   (or put it in a .env file)
-
-NOTE: the TheirStack request/response shape below follows the documented endpoint
-(base https://api.theirstack.com, Bearer auth, POST /v1/companies/search). The exact
-response field names are unconfirmed without a live key — the mapping in
-_parse_theirstack() is marked and should be verified on the first real call (see VERIFY.md).
+Set the key once:  export PDL_API_KEY=...   (or put it in a .env file)
+Sign up: https://www.peopledatalabs.com/signup  ·  key: https://dashboard.peopledatalabs.com
 """
 
 from __future__ import annotations
@@ -27,7 +24,7 @@ from pathlib import Path
 
 from curl_cffi import requests as curl
 
-THEIRSTACK_URL = "https://api.theirstack.com/v1/companies/search"
+PDL_URL = "https://api.peopledatalabs.com/v5/company/enrich"
 
 
 # --------------------------------------------------------------------------- #
@@ -35,58 +32,51 @@ THEIRSTACK_URL = "https://api.theirstack.com/v1/companies/search"
 # --------------------------------------------------------------------------- #
 
 def _load_key() -> str | None:
-    key = os.environ.get("THEIRSTACK_API_KEY")
+    key = os.environ.get("PDL_API_KEY")
     if key:
         return key.strip()
     env = Path(".env")
     if env.exists():
         for line in env.read_text().splitlines():
-            if line.startswith("THEIRSTACK_API_KEY"):
+            if line.startswith("PDL_API_KEY"):
                 return line.split("=", 1)[1].strip().strip('"').strip("'")
     return None
 
 
 # --------------------------------------------------------------------------- #
-# primary: TheirStack
+# primary: People Data Labs
 # --------------------------------------------------------------------------- #
 
-def _parse_theirstack(payload: dict) -> str | None:
-    """Pull a one-line description out of the response.
+def from_pdl(name: str, website: str | None, key: str) -> dict | None:
+    """Look up a company by name (or website) and return its description + firmographics.
 
-    UNCONFIRMED field names — verify against a real response and adjust. We search a few
-    likely shapes defensively so a minor naming difference doesn't silently return None.
+    Confirmed schema: response carries `summary`, `industry`, `employee_count`, `founded`,
+    `display_name`, `website`. `status == 200` means a confident match; 404 = no match.
     """
-    companies = payload.get("data") or payload.get("companies") or payload.get("results") or []
-    if isinstance(companies, dict):
-        companies = [companies]
-    if not companies:
-        return None
-    c = companies[0]
-    for key in ("description", "long_description", "short_description", "about", "summary"):
-        v = c.get(key)
-        if v:
-            return v.strip()[:300]
-    return None
-
-
-def from_theirstack(name: str, domain: str | None, key: str) -> str | None:
-    body = {"limit": 1}
-    # prefer domain match when we have one; fall back to name search
-    if domain:
-        body["company_domain_or"] = [domain]
+    params = {"min_likelihood": 5}
+    if website:
+        params["website"] = website
     else:
-        body["company_name_or"] = [name]
+        params["name"] = name
     try:
-        r = curl.post(
-            THEIRSTACK_URL,
-            json=body,
-            headers={"Authorization": f"Bearer {key}", "content-type": "application/json"},
-            timeout=20,
-            impersonate="chrome",
-        )
+        r = curl.get(PDL_URL, params=params, headers={"X-Api-Key": key},
+                     timeout=20, impersonate="chrome")
         if r.status_code != 200:
             return None
-        return _parse_theirstack(r.json())
+        d = r.json()
+        if d.get("status") != 200:
+            return None
+        summary = d.get("summary")
+        if not summary:
+            return None
+        return {
+            "description": summary.strip()[:300],
+            "descriptionSource": "pdl",
+            "pdlIndustry": d.get("industry"),
+            "pdlEmployeeCount": d.get("employee_count"),
+            "pdlFounded": d.get("founded"),
+            "pdlWebsite": d.get("website"),
+        }
     except Exception:
         return None
 
@@ -101,7 +91,10 @@ _OG_DESC = re.compile(
     r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)', re.I)
 
 
-def from_website(website: str | None) -> str | None:
+def from_website(website: str | None) -> dict | None:
+    """Only used when we have a real domain (e.g. PDL returned one but no summary, or
+    Glassdoor's website field was populated). We do NOT guess domains — a wrong guess
+    yields a confident-wrong description, worse than a blank."""
     if not website:
         return None
     url = website if website.startswith("http") else "https://" + website
@@ -109,9 +102,12 @@ def from_website(website: str | None) -> str | None:
         r = curl.get(url, timeout=12, impersonate="chrome")
         if r.status_code != 200:
             return None
-        html = r.text
-        m = _META_DESC.search(html) or _OG_DESC.search(html)
-        return m.group(1).strip()[:300] if m else None
+        m = _META_DESC.search(r.text) or _OG_DESC.search(r.text)
+        if not m:
+            return None
+        import html
+        return {"description": html.unescape(m.group(1).strip())[:300],
+                "descriptionSource": "website"}
     except Exception:
         return None
 
@@ -120,22 +116,23 @@ def from_website(website: str | None) -> str | None:
 # public seam
 # --------------------------------------------------------------------------- #
 
-def describe(name: str, domain: str | None = None, website: str | None = None) -> dict:
-    """Best-effort one-line description. Returns {description, descriptionSource}."""
+def describe(name: str, website: str | None = None) -> dict:
+    """Best-effort firmographics. Returns at least {description, descriptionSource}."""
+    blank = {"description": None, "descriptionSource": None}
     key = _load_key()
     if key:
-        desc = from_theirstack(name, domain, key)
-        if desc:
-            return {"description": desc, "descriptionSource": "theirstack"}
-    desc = from_website(website or domain)
-    if desc:
-        return {"description": desc, "descriptionSource": "website"}
-    return {"description": None, "descriptionSource": None}
+        hit = from_pdl(name, website, key)
+        if hit:
+            return hit
+        # PDL may have returned a real website even without a summary — use it for the fallback.
+    # Fallback only with a known domain (never a guess).
+    hit = from_website(website)
+    return hit or blank
 
 
 if __name__ == "__main__":
-    import sys
+    import sys, json
     n = sys.argv[1] if len(sys.argv) > 1 else "Indeed"
     site = sys.argv[2] if len(sys.argv) > 2 else None
-    print(f"key present: {bool(_load_key())}")
-    print(describe(n, website=site))
+    print(f"PDL key present: {bool(_load_key())}")
+    print(json.dumps(describe(n, website=site), indent=2))

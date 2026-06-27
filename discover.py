@@ -207,7 +207,7 @@ def print_checkpoint(candidates: list[dict]):
     n_desc = sum(1 for c in candidates if c.get("description"))
     if n_desc < len(candidates):
         print(f"{len(candidates) - n_desc} companies have no description "
-              f"(set THEIRSTACK_API_KEY for better coverage).")
+              f"(set PDL_API_KEY for better coverage — see .env.example).")
     print("\nReview candidates.json, remove any you don't want, then run the scrape per company:")
     print("    uv run python winnow.py --employer-id <id> --name <Name>")
 
