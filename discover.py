@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 
 import winnow   # reuse session/decoding helpers + the slugify
+import enrich    # pluggable "what does this company do" descriptions
 
 BASE = winnow.BASE
 JOBS_URL = f"{BASE}/job-search-next/bff/jobSearchResultsQuery"
@@ -93,7 +94,8 @@ def stage_a(s, keyword: str, location_id: int, pages: int, verbose=True) -> dict
 # --------------------------------------------------------------------------- #
 
 _SIZE_RE = re.compile(r'"size"\s*:\s*"([^"]+)"')
-_SECTOR_RE = re.compile(r'"sectorName"\s*:\s*"([^"]+)"')
+_SECTOR_RE = re.compile(r'"sector"\s*:\s*"([^"]+)"')
+_INDUSTRY_RE = re.compile(r'"industry"\s*:\s*"([^"]+)"')
 _WEBSITE_RE = re.compile(r'"website"\s*:\s*"([^"]+)"')
 
 
@@ -117,7 +119,8 @@ def _size_from_overview(s, employer_id: int, name: str) -> dict:
 
     size = first(_SIZE_RE)
     return {"sizeBand": _band(size), "sizeRaw": size,
-            "sector": first(_SECTOR_RE), "website": first(_WEBSITE_RE)}
+            "sector": first(_SECTOR_RE), "industry": first(_INDUSTRY_RE),
+            "website": first(_WEBSITE_RE)}
 
 
 def _count_from_bff(s, employer_id: int) -> int | None:
@@ -161,6 +164,7 @@ def stage_b(s, employers: dict[int, dict], verbose=True) -> list[dict]:
                   f"{meta['sizeRaw'] or '?':<22} reviews={rc} ({confidence})")
 
         if in_band:
+            desc = enrich.describe(rec["name"], website=meta.get("website"))
             candidates.append({
                 "employerId": eid,
                 "name": rec["name"],
@@ -169,8 +173,13 @@ def stage_b(s, employers: dict[int, dict], verbose=True) -> list[dict]:
                 "reviewCount": rc,
                 "confidence": confidence,
                 "sector": meta["sector"],
+                "industry": meta["industry"],
+                "description": desc["description"],
+                "descriptionSource": desc["descriptionSource"],
                 "website": meta["website"],
             })
+            if verbose and desc["description"]:
+                print(f"         ↳ {desc['descriptionSource']}: {desc['description'][:90]}")
         time.sleep(1.2)
     # most reviews first — best analysis candidates at the top of the checkpoint
     candidates.sort(key=lambda c: (c["reviewCount"] or 0), reverse=True)
@@ -185,14 +194,20 @@ def print_checkpoint(candidates: list[dict]):
     print("\n" + "=" * 78)
     print(f"HUMAN CHECKPOINT — {len(candidates)} candidates in the 100-1000 band")
     print("=" * 78)
-    print(f"{'#':>2}  {'employerId':>10}  {'reviews':>7}  {'roles':>5}  {'band':<12}  name")
-    print("-" * 78)
     for i, c in enumerate(candidates, 1):
-        flag = " ⚠ thin" if c["confidence"] == "low" else ""
-        print(f"{i:>2}  {c['employerId']:>10}  {str(c['reviewCount']):>7}  "
-              f"{c['openRoles']:>5}  {c['sizeBand']:<12}  {c['name']}{flag}")
-    print("-" * 78)
+        flag = "  ⚠ thin" if c["confidence"] == "low" else ""
+        print(f"\n{i:>2}. {c['name']}{flag}")
+        print(f"    E{c['employerId']} | {c['reviewCount']} reviews | {c['openRoles']} open roles | "
+              f"{c['sizeBand']} employees")
+        print(f"    {c.get('sector') or '?'} › {c.get('industry') or '?'}")
+        if c.get("description"):
+            print(f"    \"{c['description'][:140]}\" ({c['descriptionSource']})")
+    print("\n" + "-" * 78)
     print(f"⚠ thin = fewer than {DUNBAR} reviews (Dunbar); analysis is lower-confidence, not excluded.")
+    n_desc = sum(1 for c in candidates if c.get("description"))
+    if n_desc < len(candidates):
+        print(f"{len(candidates) - n_desc} companies have no description "
+              f"(set THEIRSTACK_API_KEY for better coverage).")
     print("\nReview candidates.json, remove any you don't want, then run the scrape per company:")
     print("    uv run python winnow.py --employer-id <id> --name <Name>")
 
