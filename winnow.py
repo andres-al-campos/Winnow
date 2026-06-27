@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""
+Winnow — Glassdoor review collector.
+
+Given a company name (or employerId), pulls ALL of its Glassdoor reviews via the
+undocumented BFF JSON endpoints, proves completeness against the API's own stated total,
+and writes one clean Glassdoor-native JSON file to data/<slug>.json.
+
+    uv run python winnow.py "Indeed"
+    uv run python winnow.py --employer-id 100561 --name Indeed
+    uv run python winnow.py "Indeed" --max-pages 3      # quick smoke test
+
+All endpoint shapes here are confirmed live (see VERIFY.md, probe run 1).
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import html
+import json
+import random
+import re
+import sys
+import time
+import zlib
+from datetime import datetime, timezone
+from pathlib import Path
+
+import brotli
+import zstandard
+from curl_cffi import requests as curl
+
+BASE = "https://www.glassdoor.com"
+REVIEWS_URL = f"{BASE}/bff/employer-profile-mono/employer-reviews"
+TYPEAHEAD_URL = f"{BASE}/searchsuggest/typeahead"
+
+PAGE_SIZE = 50          # confirmed working; 1/3 the requests of pageSize 10
+TOLERANCE = 5           # completeness slack (mid-scrape drift, filter skew)
+THROTTLE_PAUSE = 12 * 60        # seconds to wait when we suspect a throttle (empty page)
+MAX_THROTTLE_RETRIES = 4
+PACE_MIN, PACE_MAX = 1.5, 3.5   # polite delay between page requests
+
+DATA_DIR = Path("data")
+RAW_DIR = Path("raw")           # raw API responses, persisted before parsing
+
+
+# --------------------------------------------------------------------------- #
+# session + transport
+# --------------------------------------------------------------------------- #
+
+def new_session() -> curl.Session:
+    """Fresh impersonated session with the cookies the BFF needs."""
+    s = curl.Session(impersonate="chrome")
+    s.headers.update({
+        "accept": "*/*",
+        "origin": BASE,
+        "referer": BASE + "/",
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+    })
+    s.get(BASE, timeout=20)   # populates gdsid, gdId, asst, __cf_bm
+    return s
+
+
+def _decode(resp) -> str:
+    """curl_cffi sometimes hands back compressed bytes it won't auto-inflate."""
+    raw = resp.content
+    for fn in (
+        lambda x: x,
+        lambda x: zstandard.ZstdDecompressor().decompress(x),
+        brotli.decompress,
+        gzip.decompress,
+        lambda x: zlib.decompress(x, -15),
+    ):
+        try:
+            return fn(raw).decode("utf-8")
+        except Exception:
+            continue
+    raise ValueError("could not decode response body (unknown content-encoding)")
+
+
+def _json(resp) -> dict:
+    return json.loads(_decode(resp))
+
+
+# --------------------------------------------------------------------------- #
+# ID resolution
+# --------------------------------------------------------------------------- #
+
+def resolve_employer_id(s: curl.Session, name: str) -> int:
+    """name -> employerId via the EMPLOYER_SEARCH typeahead (GD_V2 returns nothing)."""
+    r = s.get(TYPEAHEAD_URL, params={
+        "numSuggestions": 8, "source": "EMPLOYER_SEARCH",
+        "version": "NEW", "rf": "full", "input": name,
+    }, timeout=20)
+    results = _json(r)
+    if not isinstance(results, list) or not results:
+        raise LookupError(
+            f"No Glassdoor company matched '{name}'. "
+            f"Check the spelling, or pass --employer-id directly (find it in the company's "
+            f"Glassdoor URL, e.g. .../Reviews/<Name>-Reviews-E<ID>.htm)."
+        )
+    companies = [r for r in results if r.get("category") == "company"]
+    if not companies:
+        raise LookupError(
+            f"'{name}' returned suggestions but none were companies. "
+            f"Try the company's exact Glassdoor name, or pass --employer-id."
+        )
+    best = next((c for c in companies if c.get("directHit")), companies[0])
+    return int(best["employerId"])
+
+
+def resolve_dynamic_profile_id(s: curl.Session, employer_id: int, name: str) -> int:
+    """employerId -> dynamicProfileId from the overview page.
+
+    Falls back to profileId, then to employerId itself — the reviews endpoint has
+    accepted all three in testing, but we prefer the real value when present.
+    """
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-")
+    r = s.get(f"{BASE}/Overview/Working-at-{slug}-EI_IE{employer_id}.htm", timeout=20)
+    page = _decode(r)
+    for pat in (r'"dynamicProfileId"\s*:\s*"?(\d+)"?', r'"profileId"\s*:\s*"?(\d+)"?'):
+        m = re.search(pat, page)
+        if m:
+            return int(m.group(1))
+    return employer_id   # last resort; reviews endpoint tolerates it
+
+
+# --------------------------------------------------------------------------- #
+# reviews fetch
+# --------------------------------------------------------------------------- #
+
+def _payload(employer_id: int, dynamic_profile_id: int, page: int) -> dict:
+    # Full arg set confirmed required (a shorter body 400s). See VERIFY.md.
+    return {
+        "worldwideFilter": False,
+        "useRowProfileTldForRatings": False,
+        "textSearch": "",
+        "sort": "DATE",
+        "reviewCategories": [],
+        "preferredTldId": 0,
+        "pageSize": PAGE_SIZE,
+        "page": page,
+        "overallRating": None,          # MUST be null; server-side rating filter 400s
+        "onlyCurrentEmployees": False,
+        "mlHighlightSearch": None,
+        "location": None,
+        "language": "eng",
+        "jobTitle": None,
+        "goc": None,
+        "enableKeywordSearch": True,
+        "employmentStatuses": ["REGULAR", "PART_TIME"],
+        "employerId": employer_id,
+        "dynamicProfileId": dynamic_profile_id,
+        "defaultLanguage": "eng",
+        "applyDefaultCriteria": True,
+    }
+
+
+def fetch_page(s: curl.Session, employer_id: int, dynamic_profile_id: int, page: int):
+    """Return (reviews_list, employerReviews_block). Raises on hard HTTP failure."""
+    r = s.post(REVIEWS_URL, json=_payload(employer_id, dynamic_profile_id, page), timeout=30)
+    if r.status_code == 403:
+        raise PermissionError("403")
+    if r.status_code != 200:
+        raise RuntimeError(f"reviews POST page {page} returned {r.status_code}: {_safe(r)}")
+    block = _json(r)["data"]["employerReviews"]
+    return block.get("reviews", []), block
+
+
+def _safe(resp) -> str:
+    try:
+        return _decode(resp)[:200]
+    except Exception:
+        return f"<{len(resp.content)} undecodable bytes>"
+
+
+# --------------------------------------------------------------------------- #
+# field cleaning
+# --------------------------------------------------------------------------- #
+
+_TAG = re.compile(r"<[^>]+>")
+_WS = re.compile(r"\s+")
+
+
+def clean_text(value):
+    """Strip HTML, unescape entities, collapse whitespace. Empty -> None."""
+    if not value:
+        return None
+    text = _WS.sub(" ", html.unescape(_TAG.sub(" ", value))).strip()
+    return text or None
+
+
+def _num(value):
+    """Numeric rating -> int if whole, float otherwise.
+
+    Glassdoor ratings are 1-5. Missing ones come back as None, "", or 0/0.0 — all
+    mean "not given" and must become None, never a literal 0 (a 0 poisons averages).
+    """
+    if value in (None, ""):
+        return None
+    if isinstance(value, (int, float)):
+        if value == 0:
+            return None
+        return int(value) if float(value).is_integer() else value
+    return None
+
+
+def _date(iso):
+    """'2026-06-24T17:56:57.077' -> '2026-06-24'."""
+    if not iso:
+        return None
+    return str(iso)[:10]
+
+
+def _obj_field(value, key):
+    """jobTitle.text / location.name — value may be a dict, a string, or None."""
+    if isinstance(value, dict):
+        return value.get(key)
+    return value or None
+
+
+def normalize_review(rv: dict) -> dict:
+    """Map a raw API review to the Glassdoor-native output schema."""
+    return {
+        "reviewId": str(rv.get("reviewId")) if rv.get("reviewId") is not None else None,
+        "date": _date(rv.get("reviewDateTime")),
+        "ratingOverall": _num(rv.get("ratingOverall")),
+        "subRatings": {
+            "workLifeBalance": _num(rv.get("ratingWorkLifeBalance")),
+            "cultureAndValues": _num(rv.get("ratingCultureAndValues")),
+            "diversityAndInclusion": _num(rv.get("ratingDiversityAndInclusion")),
+            "careerOpportunities": _num(rv.get("ratingCareerOpportunities")),
+            "compensationAndBenefits": _num(rv.get("ratingCompensationAndBenefits")),
+            "seniorLeadership": _num(rv.get("ratingSeniorLeadership")),
+        },
+        "summary": clean_text(rv.get("summary")),
+        "pros": clean_text(rv.get("pros")),
+        "cons": clean_text(rv.get("cons")),
+        "advice": clean_text(rv.get("advice")),
+        "jobTitle": _obj_field(rv.get("jobTitle"), "text"),
+        "location": _obj_field(rv.get("location"), "name"),
+        "employmentStatus": rv.get("employmentStatus"),
+        "isCurrentJob": rv.get("isCurrentJob"),
+        "lengthOfEmployment": rv.get("lengthOfEmployment"),
+        "recommendToFriend": rv.get("ratingRecommendToFriend"),   # raw POSITIVE/NEGATIVE/null
+        "ceoApproval": rv.get("ratingCeo"),                       # raw APPROVE/DISAPPROVE/NO_OPINION/null
+        "businessOutlook": rv.get("ratingBusinessOutlook"),      # raw incl. NEUTRAL; keep verbatim
+    }
+
+
+# --------------------------------------------------------------------------- #
+# the paginator — the heart of Winnow (SPEC §6)
+# --------------------------------------------------------------------------- #
+
+def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
+            max_pages: int | None = None, verbose: bool = True) -> dict:
+    """Paginate all reviews with reviewId dedup, completeness proof, throttle/resume.
+
+    Returns {"reviews": [...raw...], "block": <page-1 employerReviews>,
+             "collection": {...self-report...}}.
+    """
+    RAW_DIR.mkdir(exist_ok=True)
+    seen: set[str] = set()
+    raw_reviews: list[dict] = []
+    page = 1
+    pages_fetched = 0
+    throttle_events = 0
+    expected = None
+    page1_block = None
+
+    def log(msg):
+        if verbose:
+            print(msg, flush=True)
+
+    while True:
+        try:
+            reviews, block = fetch_page(s, employer_id, dynamic_profile_id, page)
+        except PermissionError:
+            # 403 — expired session. Re-bootstrap once and retry the same page.
+            log(f"  page {page}: 403 — re-bootstrapping session and retrying")
+            s = new_session()
+            throttle_events += 1
+            reviews, block = fetch_page(s, employer_id, dynamic_profile_id, page)
+
+        if page == 1:
+            page1_block = block
+            # filteredReviewsCount reflects the same REGULAR+PART_TIME filter we paginate under.
+            expected = block.get("filteredReviewsCount") or block.get("allReviewsCount")
+            api_pages = block.get("numberOfPages")
+            log(f"  expected ~{expected} reviews across ~{api_pages} pages")
+
+        # persist raw before parsing, so a later-found field can be re-parsed without re-scraping
+        (RAW_DIR / f"{employer_id}_p{page}.json").write_text(json.dumps(block))
+        pages_fetched += 1
+
+        new = [r for r in reviews if str(r.get("reviewId")) not in seen]
+        for r in new:
+            seen.add(str(r.get("reviewId")))
+            raw_reviews.append(r)
+
+        log(f"  page {page}: +{len(new)} new ({len(reviews)} returned) | total {len(seen)}/{expected}")
+
+        complete = expected is not None and len(seen) >= expected - TOLERANCE
+        if complete:
+            log(f"  complete: {len(seen)} >= {expected} - {TOLERANCE}")
+            break
+
+        if not reviews:
+            # empty page before checksum met => throttle, not real end (SPEC §6).
+            if throttle_events >= MAX_THROTTLE_RETRIES:
+                log(f"  empty page and throttle retries exhausted — stopping short")
+                break
+            throttle_events += 1
+            log(f"  page {page} empty before checksum — suspected throttle "
+                f"({throttle_events}/{MAX_THROTTLE_RETRIES}); pausing {THROTTLE_PAUSE//60}m + re-bootstrap")
+            time.sleep(THROTTLE_PAUSE)
+            s = new_session()
+            continue   # retry the SAME page; seen-set prevents double counting
+
+        if max_pages and pages_fetched >= max_pages:
+            log(f"  hit --max-pages {max_pages}; stopping (partial by request)")
+            break
+
+        page += 1
+        time.sleep(random.uniform(PACE_MIN, PACE_MAX))
+
+    note = (f"{len(seen)} of {expected} expected "
+            f"({'within tolerance' if complete else 'INCOMPLETE'})")
+    return {
+        "reviews": raw_reviews,
+        "block": page1_block,
+        "collection": {
+            "scrapedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "collectedReviewCount": len(seen),
+            "expectedReviewCount": expected,
+            "complete": bool(complete),
+            "completenessNote": note,
+            "pagesFetched": pages_fetched,
+            "throttleEvents": throttle_events,
+        },
+    }
+
+
+# --------------------------------------------------------------------------- #
+# schema assembly + emit
+# --------------------------------------------------------------------------- #
+
+def build_document(name: str, employer_id: int, dynamic_profile_id: int, result: dict) -> dict:
+    block = result["block"] or {}
+    reviews = [normalize_review(r) for r in result["reviews"]]
+    return {
+        "company": {
+            "name": name,
+            "employerId": employer_id,
+            "dynamicProfileId": dynamic_profile_id,
+            "url": f"{BASE}/Reviews/Reviews-E{employer_id}.htm",
+        },
+        "stats": {
+            "averageRating": block.get("ratings", {}).get("overallRating")
+                             if isinstance(block.get("ratings"), dict) else None,
+            "expectedTotalReviews": result["collection"]["expectedReviewCount"],
+            "allReviewsCount": block.get("allReviewsCount"),
+            "filteredReviewsCount": block.get("filteredReviewsCount"),
+            "ratedReviewsCount": block.get("ratedReviewsCount"),
+        },
+        "collection": result["collection"],
+        "reviews": reviews,
+    }
+
+
+def slugify(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Collect all of a company's Glassdoor reviews.")
+    ap.add_argument("name", nargs="?", help="Company name to resolve")
+    ap.add_argument("--employer-id", type=int, help="Skip name resolution; use this employerId")
+    ap.add_argument("--dynamic-profile-id", type=int, help="Override dynamicProfileId")
+    ap.add_argument("--max-pages", type=int, help="Stop after N pages (smoke test; yields partial)")
+    args = ap.parse_args()
+
+    if not args.name and not args.employer_id:
+        ap.error("provide a company name or --employer-id")
+
+    s = new_session()
+
+    employer_id = args.employer_id
+    name = args.name
+    if employer_id is None:
+        print(f"resolving '{name}' …")
+        employer_id = resolve_employer_id(s, name)
+        print(f"  employerId = {employer_id}")
+    if name is None:
+        name = f"employer-{employer_id}"
+
+    dpid = args.dynamic_profile_id or resolve_dynamic_profile_id(s, employer_id, name)
+    print(f"  dynamicProfileId = {dpid}")
+
+    print(f"collecting reviews for {name} (E{employer_id}) …")
+    result = collect(s, employer_id, dpid, max_pages=args.max_pages)
+
+    doc = build_document(name, employer_id, dpid, result)
+    DATA_DIR.mkdir(exist_ok=True)
+    out = DATA_DIR / f"{slugify(name)}.json"
+    out.write_text(json.dumps(doc, indent=2, ensure_ascii=False))
+
+    c = result["collection"]
+    mark = "✓ complete" if c["complete"] else "✗ INCOMPLETE"
+    print(f"\n{mark}: {c['completenessNote']}")
+    print(f"  {c['collectedReviewCount']} reviews, {c['pagesFetched']} pages, "
+          f"{c['throttleEvents']} throttle events")
+    print(f"  → {out}")
+    return 0 if c["complete"] or args.max_pages else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
