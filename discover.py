@@ -3,12 +3,14 @@
 Winnow discovery — Stage A + Stage B (SPEC §3).
 
 Stage A: query Glassdoor's jobs endpoint for SWE roles in a location (or nationally), aggregate
-         by employer -> {employerId, name, openRoles, roles[]}. Retains the actual role titles
-         (and a short description fragment) per employer so fit is judgeable as the search broadens.
+         by employer -> {employerId, name, openRoles, roles[]}. Retains EVERY role (title,
+         normalized title, short description fragment, ageInDays) so fit and hiring activity are
+         judgeable as the search broadens.
 Stage B: one cheap overview GET per employer -> size band + review count + sector/website + HQ.
          Gate to the three Glassdoor size bands overlapping 100-1000 employees.
          Do NOT drop on review count -- keep all, flag low-confidence (< Dunbar's 150).
          Optional --hq-in <City, ST> gates to true-local (HQ), since "hiring in X" != "X company".
+         Derives hiring velocity (recency mix + rate + spread) and HQ timezone per company.
 
 Emits a candidate list to candidates.json for the human checkpoint. The approved list then
 feeds the review scrape (winnow.py).
@@ -17,6 +19,7 @@ feeds the review scrape (winnow.py).
     uv run python discover.py --national                    # drop the location filter
     uv run python discover.py --location "Denver"
     uv run python discover.py --keyword "backend engineer" --pages 5 --sort roles
+    uv run python discover.py --sort tz                      # earlier-than-Central HQs first
     uv run python discover.py --national --hq-in "Austin, TX"   # national search, Austin HQ only
 
 All endpoint shapes confirmed live (see VERIFY.md, probe runs 2 and 3).
@@ -59,12 +62,16 @@ def resolve_location(s, term: str) -> int:
     return int(hits[0]["locationId"])
 
 
-ROLES_PER_EMPLOYER = 8     # cap retained roles per employer (representative sample, not exhaustive)
+TITLES_AT_CHECKPOINT = 5   # how many representative titles to print; ALL roles are retained
 
 
 def stage_a(s, keyword: str, location_id: int | None, pages: int, verbose=True) -> dict[int, dict]:
-    """Aggregate listings by employer, retaining role titles for fit. Returns
-    {employerId: {name, openRoles, roles:[{title, normalized, fragment}]}}.
+    """Aggregate listings by employer, retaining every role for fit + velocity. Returns
+    {employerId: {name, openRoles, roles:[{title, normalized, fragment, ageInDays}]}}.
+
+    All roles are kept (not capped): the velocity proxies need every posting's age, and the
+    cap only ever bit on big companies the size gate drops anyway (measured: at a cap of 8, the
+    43% of listings lost were all 10000+-headcount giants). Checkpoint still shows just a few.
 
     location_id=None drops the location filter (national search). Confirmed live: omitting the
     location keys entirely → 200; passing locationType:"" → 400 (see VERIFY.md probe run 3)."""
@@ -94,8 +101,7 @@ def stage_a(s, keyword: str, location_id: int | None, pages: int, verbose=True) 
                 continue
             rec = employers.setdefault(int(eid), {"name": name, "openRoles": 0, "roles": []})
             rec["openRoles"] += 1
-            if len(rec["roles"]) < ROLES_PER_EMPLOYER:
-                rec["roles"].append(_role_from_listing(header, jv.get("job", {})))
+            rec["roles"].append(_role_from_listing(header, jv.get("job", {})))
         if verbose:
             print(f"  page {pg}: {len(listings)} listings | {len(employers)} distinct employers so far")
         if not listings:
@@ -108,8 +114,9 @@ def stage_a(s, keyword: str, location_id: int | None, pages: int, verbose=True) 
 
 
 def _role_from_listing(header: dict, job: dict) -> dict:
-    """Pull the fit signal out of one listing: title, normalized title, a short fragment.
-    Fields confirmed live (VERIFY.md probe run 3): header.jobTitleText / normalizedJobTitle,
+    """Pull the fit + recency signal out of one listing: title, normalized title, a short
+    fragment, and how many days ago it was posted. Fields confirmed live (VERIFY.md probe run 3):
+    header.jobTitleText / normalizedJobTitle / ageInDays (100% covered, 1-551 range);
     job.descriptionFragmentsText is a list of short strings."""
     frags = job.get("descriptionFragmentsText") or []
     fragment = next((f.strip() for f in frags if isinstance(f, str) and f.strip()), None)
@@ -117,7 +124,66 @@ def _role_from_listing(header: dict, job: dict) -> dict:
         "title": header.get("jobTitleText"),
         "normalized": header.get("normalizedJobTitle"),
         "fragment": fragment,
+        "ageInDays": header.get("ageInDays"),
     }
+
+
+# --------------------------------------------------------------------------- #
+# derived signals — hiring velocity + timezone
+# --------------------------------------------------------------------------- #
+
+def hiring_velocity(roles: list[dict]) -> dict:
+    """Derive a hiring-activity picture from the postings' ages. Glassdoor exposes only LIVE
+    jobs (every listing comes back expired=False — no closed/expired reqs, no per-company hiring
+    history; confirmed live, VERIFY.md probe run 3). So this is 'how active is hiring right now',
+    not a true open→close velocity. Three cuts:
+      - recency mix: how many open roles posted in the last 7 / 30 / 90 days
+      - rolesPerWeek: openRoles over the span from oldest to newest posting (a crude rate)
+      - spread: oldest / newest posting age, so a tight burst reads differently than stale reqs
+    """
+    ages = [r["ageInDays"] for r in roles if isinstance(r.get("ageInDays"), int)]
+    n = len(roles)
+    if not ages:
+        return {"posted7": 0, "posted30": 0, "posted90": 0,
+                "oldestDays": None, "newestDays": None, "rolesPerWeek": None}
+    oldest, newest = max(ages), min(ages)
+    # span from first to last posting; floor at 1 week so a single-day burst isn't divide-by-zero
+    span_weeks = max((oldest - newest) / 7.0, 1.0)
+    return {
+        "posted7": sum(1 for a in ages if a <= 7),
+        "posted30": sum(1 for a in ages if a <= 30),
+        "posted90": sum(1 for a in ages if a <= 90),
+        "oldestDays": oldest,
+        "newestDays": newest,
+        "rolesPerWeek": round(n / span_weeks, 1),
+    }
+
+
+# US state/abbrev → hours offset from Central (negative = west/earlier, positive = east/later).
+# Coarse on purpose: state granularity, standard offsets, ignores the AZ/DST nuance. Enough to
+# rank "earlier than me" vs "later than me" for someone on Central time.
+_TZ_OFFSET_FROM_CENTRAL = {
+    # Pacific (-2)
+    "CA": -2, "WA": -2, "OR": -2, "NV": -2,
+    # Mountain (-1)
+    "AZ": -1, "CO": -1, "UT": -1, "NM": -1, "MT": -1, "ID": -1, "WY": -1,
+    # Central (0)
+    "TX": 0, "IL": 0, "MN": 0, "WI": 0, "MO": 0, "IA": 0, "AR": 0, "LA": 0,
+    "OK": 0, "KS": 0, "NE": 0, "MS": 0, "AL": 0, "TN": 0, "ND": 0, "SD": 0,
+    # Eastern (+1)
+    "NY": 1, "NJ": 1, "PA": 1, "MA": 1, "CT": 1, "RI": 1, "NH": 1, "VT": 1, "ME": 1,
+    "MD": 1, "DC": 1, "VA": 1, "WV": 1, "OH": 1, "MI": 1, "IN": 1, "KY": 1,
+    "NC": 1, "SC": 1, "GA": 1, "FL": 1, "DE": 1,
+}
+
+
+def tz_offset(hq: str | None) -> int | None:
+    """Hours from Central for an HQ string like 'Austin, TX'. None if state unknown.
+    Negative = earlier (west) than Central, the direction the user prefers."""
+    if not hq or "," not in hq:
+        return None
+    state = hq.rsplit(",", 1)[1].strip().upper()
+    return _TZ_OFFSET_FROM_CENTRAL.get(state)
 
 
 # --------------------------------------------------------------------------- #
@@ -191,7 +257,8 @@ def _hq_matches(hq: str | None, want: str) -> bool:
 def stage_b(s, employers: dict[int, dict], sort_by: str = "reviews",
             hq_in: str | None = None, verbose=True) -> list[dict]:
     """Attach metadata, gate on size band (+ optional HQ), flag confidence. Returns kept candidates.
-    sort_by: 'reviews' (most reviews first) or 'roles' (most open roles first)."""
+    sort_by: 'reviews' (most reviews first), 'roles' (most open roles), or 'tz' (HQ timezone,
+    earlier/west of Central first; unknown-HQ companies sort last)."""
     candidates = []
     for eid, rec in employers.items():
         try:
@@ -219,13 +286,16 @@ def stage_b(s, employers: dict[int, dict], sort_by: str = "reviews",
 
         if keep:
             desc = enrich.describe(rec["name"], website=meta.get("website"))
+            hq = meta.get("hq")
             candidates.append({
                 "employerId": eid,
                 "name": rec["name"],
                 "openRoles": rec["openRoles"],
                 "roles": rec.get("roles", []),
+                "velocity": hiring_velocity(rec.get("roles", [])),
                 "sizeBand": meta["sizeBand"],
-                "hq": meta.get("hq"),
+                "hq": hq,
+                "tzOffsetFromCentral": tz_offset(hq),
                 "reviewCount": rc,
                 "confidence": confidence,
                 "sector": meta["sector"],
@@ -237,17 +307,36 @@ def stage_b(s, employers: dict[int, dict], sort_by: str = "reviews",
             if verbose and desc["description"]:
                 print(f"         ↳ {desc['descriptionSource']}: {desc['description'][:90]}")
         time.sleep(1.2)
-    # surface the best analysis candidates at the top of the checkpoint
+    _sort_candidates(candidates, sort_by)
+    return candidates
+
+
+def _sort_candidates(candidates: list[dict], sort_by: str) -> None:
+    """In-place sort for the checkpoint. 'tz' puts earlier-than-Central HQs first (unknown last);
+    'roles'/'reviews' are simple descending counts."""
+    if sort_by == "tz":
+        # earlier (more negative offset) first; unknown HQ → +inf so it sinks to the bottom
+        candidates.sort(key=lambda c: (c["tzOffsetFromCentral"] is None,
+                                       c["tzOffsetFromCentral"] if c["tzOffsetFromCentral"] is not None else 0))
+        return
     key = (lambda c: c["openRoles"]) if sort_by == "roles" else (lambda c: c["reviewCount"] or 0)
     candidates.sort(key=key, reverse=True)
-    return candidates
 
 
 # --------------------------------------------------------------------------- #
 # checkpoint + emit
 # --------------------------------------------------------------------------- #
 
-def representative_titles(roles: list[dict], n: int = 5) -> list[str]:
+def _tz_label(offset: int | None) -> str:
+    """' (CT)' / ' (CT−1h)' / ' (CT+1h)' for the checkpoint, from a Central-relative offset."""
+    if offset is None:
+        return ""
+    if offset == 0:
+        return " (CT)"
+    return f" (CT{'−' if offset < 0 else '+'}{abs(offset)}h)"
+
+
+def representative_titles(roles: list[dict], n: int = TITLES_AT_CHECKPOINT) -> list[str]:
     """A few distinct role titles for the checkpoint — dedup on normalized title so we show
     variety ('Backend Engineer', 'Platform Engineer') rather than five near-identical postings."""
     seen, out = set(), []
@@ -272,11 +361,16 @@ def print_checkpoint(candidates: list[dict]):
     for i, c in enumerate(candidates, 1):
         flag = "  ⚠ thin" if c["confidence"] == "low" else ""
         print(f"\n{i:>2}. {c['name']}{flag}")
-        hq = f" | HQ {c['hq']}" if c.get("hq") else ""
+        hq = f" | HQ {c['hq']}{_tz_label(c.get('tzOffsetFromCentral'))}" if c.get("hq") else ""
         print(f"    E{c['employerId']} | {c['reviewCount']} reviews | {c['openRoles']} open roles | "
               f"{c['sizeBand']} employees{hq}")
         print(f"    {c.get('sector') or '?'} › {c.get('industry') or '?'}")
-        titles = representative_titles(c.get("roles", []))
+        v = c.get("velocity") or {}
+        if v.get("newestDays") is not None:
+            rate = f"{v['rolesPerWeek']}/wk" if v.get("rolesPerWeek") is not None else "?"
+            print(f"    velocity: {v['posted7']} in 7d, {v['posted30']} in 30d, {v['posted90']} in 90d "
+                  f"| {rate} | freshest {v['newestDays']}d, oldest {v['oldestDays']}d")
+        titles = representative_titles(c.get("roles", []), TITLES_AT_CHECKPOINT)
         if titles:
             print(f"    hiring: {', '.join(titles)}")
         if c.get("description"):
@@ -300,8 +394,9 @@ def main():
     ap.add_argument("--hq-in", default=None, metavar="CITY, ST",
                     help="True-local gate: keep only companies HQ'd here (e.g. 'Austin, TX'). "
                          "Useful with --national, since 'hiring in X' != 'X company'.")
-    ap.add_argument("--sort", choices=["reviews", "roles"], default="reviews",
-                    help="Checkpoint order: most reviews first (default) or most open roles first")
+    ap.add_argument("--sort", choices=["reviews", "roles", "tz"], default="reviews",
+                    help="Checkpoint order: 'reviews' (default), 'roles' (most open roles), or "
+                         "'tz' (HQ timezone, earlier/west of Central first; unknown HQ last)")
     ap.add_argument("--pages", type=int, default=5, help="Job result pages to scan (30 listings each)")
     args = ap.parse_args()
 
