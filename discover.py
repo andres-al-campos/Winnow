@@ -2,19 +2,24 @@
 """
 Winnow discovery — Stage A + Stage B (SPEC §3).
 
-Stage A: query Glassdoor's jobs endpoint for SWE roles in Austin, aggregate by employer
-         -> {employerId, name, openRoles}.
-Stage B: one cheap overview GET per employer -> size band + review count + sector/website.
+Stage A: query Glassdoor's jobs endpoint for SWE roles in a location (or nationally), aggregate
+         by employer -> {employerId, name, openRoles, roles[]}. Retains the actual role titles
+         (and a short description fragment) per employer so fit is judgeable as the search broadens.
+Stage B: one cheap overview GET per employer -> size band + review count + sector/website + HQ.
          Gate to the three Glassdoor size bands overlapping 100-1000 employees.
          Do NOT drop on review count -- keep all, flag low-confidence (< Dunbar's 150).
+         Optional --hq-in <City, ST> gates to true-local (HQ), since "hiring in X" != "X company".
 
 Emits a candidate list to candidates.json for the human checkpoint. The approved list then
 feeds the review scrape (winnow.py).
 
-    uv run python discover.py
-    uv run python discover.py --keyword "backend engineer" --pages 5
+    uv run python discover.py                                # Austin (default)
+    uv run python discover.py --national                    # drop the location filter
+    uv run python discover.py --location "Denver"
+    uv run python discover.py --keyword "backend engineer" --pages 5 --sort roles
+    uv run python discover.py --national --hq-in "Austin, TX"   # national search, Austin HQ only
 
-All endpoint shapes confirmed live (see VERIFY.md, probe run 2).
+All endpoint shapes confirmed live (see VERIFY.md, probe runs 2 and 3).
 """
 
 from __future__ import annotations
@@ -54,39 +59,65 @@ def resolve_location(s, term: str) -> int:
     return int(hits[0]["locationId"])
 
 
-def stage_a(s, keyword: str, location_id: int, pages: int, verbose=True) -> dict[int, dict]:
-    """Aggregate SWE listings by employer. Returns {employerId: {name, openRoles}}."""
+ROLES_PER_EMPLOYER = 8     # cap retained roles per employer (representative sample, not exhaustive)
+
+
+def stage_a(s, keyword: str, location_id: int | None, pages: int, verbose=True) -> dict[int, dict]:
+    """Aggregate listings by employer, retaining role titles for fit. Returns
+    {employerId: {name, openRoles, roles:[{title, normalized, fragment}]}}.
+
+    location_id=None drops the location filter (national search). Confirmed live: omitting the
+    location keys entirely → 200; passing locationType:"" → 400 (see VERIFY.md probe run 3)."""
     employers: dict[int, dict] = {}
     total = None
     for pg in range(1, pages + 1):
-        r = s.post(JOBS_URL, json={
+        payload = {
             "keyword": keyword,
-            "locationId": location_id,
-            "locationType": "CITY",
             "numJobsToShow": 30,
             "pageNumber": pg,
             "filterParams": [],
-        }, timeout=25)
+        }
+        if location_id is not None:
+            payload["locationId"] = location_id
+            payload["locationType"] = "CITY"
+        r = s.post(JOBS_URL, json=payload, timeout=25)
         jl = winnow._json(r)["data"]["jobListings"]
         total = jl.get("totalJobsCount", total)
         listings = jl.get("jobListings", [])
         for item in listings:
-            header = item.get("jobview", {}).get("header", {})
+            jv = item.get("jobview", {})
+            header = jv.get("header", {})
             emp = header.get("employer") or {}
             eid = emp.get("id")
             name = emp.get("name") or header.get("employerNameFromSearch")
             if not eid or not name:
                 continue
-            rec = employers.setdefault(int(eid), {"name": name, "openRoles": 0})
+            rec = employers.setdefault(int(eid), {"name": name, "openRoles": 0, "roles": []})
             rec["openRoles"] += 1
+            if len(rec["roles"]) < ROLES_PER_EMPLOYER:
+                rec["roles"].append(_role_from_listing(header, jv.get("job", {})))
         if verbose:
             print(f"  page {pg}: {len(listings)} listings | {len(employers)} distinct employers so far")
         if not listings:
             break
         time.sleep(1.2)
     if verbose:
-        print(f"  total '{keyword}' jobs in area: {total}")
+        scope = f"loc {location_id}" if location_id is not None else "nationwide"
+        print(f"  total '{keyword}' jobs ({scope}): {total}")
     return employers
+
+
+def _role_from_listing(header: dict, job: dict) -> dict:
+    """Pull the fit signal out of one listing: title, normalized title, a short fragment.
+    Fields confirmed live (VERIFY.md probe run 3): header.jobTitleText / normalizedJobTitle,
+    job.descriptionFragmentsText is a list of short strings."""
+    frags = job.get("descriptionFragmentsText") or []
+    fragment = next((f.strip() for f in frags if isinstance(f, str) and f.strip()), None)
+    return {
+        "title": header.get("jobTitleText"),
+        "normalized": header.get("normalizedJobTitle"),
+        "fragment": fragment,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -97,6 +128,10 @@ _SIZE_RE = re.compile(r'"size"\s*:\s*"([^"]+)"')
 _SECTOR_RE = re.compile(r'"sector"\s*:\s*"([^"]+)"')
 _INDUSTRY_RE = re.compile(r'"industry"\s*:\s*"([^"]+)"')
 _WEBSITE_RE = re.compile(r'"website"\s*:\s*"([^"]+)"')
+# HQ rides the same overview blob (next to profileId/size). Confirmed reliable; the separate
+# "headquarters" field is flaky A/B page-shell variance — use "location" (VERIFY.md probe run 3).
+_HQ_RE = re.compile(r'"profileId"\s*:\s*\d+\s*,\s*"location"\s*:\s*"([^"]+)"')
+_HQ_FALLBACK_RE = re.compile(r'"location"\s*:\s*"([^"]+)"')
 
 
 def _band(size_str: str | None) -> str | None:
@@ -118,9 +153,10 @@ def _size_from_overview(s, employer_id: int, name: str) -> dict:
         return m.group(1) if m else None
 
     size = first(_SIZE_RE)
+    hq = first(_HQ_RE) or first(_HQ_FALLBACK_RE)
     return {"sizeBand": _band(size), "sizeRaw": size,
             "sector": first(_SECTOR_RE), "industry": first(_INDUSTRY_RE),
-            "website": first(_WEBSITE_RE)}
+            "website": first(_WEBSITE_RE), "hq": hq}
 
 
 def _count_from_bff(s, employer_id: int) -> int | None:
@@ -143,8 +179,19 @@ def fetch_metadata(s, employer_id: int, name: str) -> dict:
     return meta
 
 
-def stage_b(s, employers: dict[int, dict], verbose=True) -> list[dict]:
-    """Attach metadata, gate on size band, flag confidence. Returns kept candidates."""
+def _hq_matches(hq: str | None, want: str) -> bool:
+    """True-local gate. Loose substring on a normalized 'city, st' so 'Austin' and 'Austin, TX'
+    both match an HQ of 'Austin, TX'. Unknown HQ (None) never matches — fails closed."""
+    if not hq:
+        return False
+    h = hq.lower()
+    return all(part.strip() in h for part in want.lower().split(",") if part.strip())
+
+
+def stage_b(s, employers: dict[int, dict], sort_by: str = "reviews",
+            hq_in: str | None = None, verbose=True) -> list[dict]:
+    """Attach metadata, gate on size band (+ optional HQ), flag confidence. Returns kept candidates.
+    sort_by: 'reviews' (most reviews first) or 'roles' (most open roles first)."""
     candidates = []
     for eid, rec in employers.items():
         try:
@@ -155,21 +202,30 @@ def stage_b(s, employers: dict[int, dict], verbose=True) -> list[dict]:
             continue
 
         in_band = meta["sizeBand"] in KEEP_BANDS
+        hq_ok = _hq_matches(meta.get("hq"), hq_in) if hq_in else True
+        keep = in_band and hq_ok
         rc = meta["reviewCount"]
         confidence = "low" if (rc is not None and rc < DUNBAR) else ("ok" if rc else "unknown")
 
         if verbose:
-            mark = "KEEP" if in_band else "drop"
+            if not in_band:
+                mark = "drop"
+            elif not hq_ok:
+                mark = "drop-hq"      # right size, wrong HQ — only when --hq-in is set
+            else:
+                mark = "KEEP"
             print(f"  [{mark}] E{eid} {rec['name']:<40} "
-                  f"{meta['sizeRaw'] or '?':<22} reviews={rc} ({confidence})")
+                  f"{meta['sizeRaw'] or '?':<22} hq={meta.get('hq') or '?':<18} reviews={rc} ({confidence})")
 
-        if in_band:
+        if keep:
             desc = enrich.describe(rec["name"], website=meta.get("website"))
             candidates.append({
                 "employerId": eid,
                 "name": rec["name"],
                 "openRoles": rec["openRoles"],
+                "roles": rec.get("roles", []),
                 "sizeBand": meta["sizeBand"],
+                "hq": meta.get("hq"),
                 "reviewCount": rc,
                 "confidence": confidence,
                 "sector": meta["sector"],
@@ -181,14 +237,33 @@ def stage_b(s, employers: dict[int, dict], verbose=True) -> list[dict]:
             if verbose and desc["description"]:
                 print(f"         ↳ {desc['descriptionSource']}: {desc['description'][:90]}")
         time.sleep(1.2)
-    # most reviews first — best analysis candidates at the top of the checkpoint
-    candidates.sort(key=lambda c: (c["reviewCount"] or 0), reverse=True)
+    # surface the best analysis candidates at the top of the checkpoint
+    key = (lambda c: c["openRoles"]) if sort_by == "roles" else (lambda c: c["reviewCount"] or 0)
+    candidates.sort(key=key, reverse=True)
     return candidates
 
 
 # --------------------------------------------------------------------------- #
 # checkpoint + emit
 # --------------------------------------------------------------------------- #
+
+def representative_titles(roles: list[dict], n: int = 5) -> list[str]:
+    """A few distinct role titles for the checkpoint — dedup on normalized title so we show
+    variety ('Backend Engineer', 'Platform Engineer') rather than five near-identical postings."""
+    seen, out = set(), []
+    for r in roles:
+        title = r.get("title")
+        if not title:
+            continue
+        key = (r.get("normalized") or title).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(title)
+        if len(out) >= n:
+            break
+    return out
+
 
 def print_checkpoint(candidates: list[dict]):
     print("\n" + "=" * 78)
@@ -197,9 +272,13 @@ def print_checkpoint(candidates: list[dict]):
     for i, c in enumerate(candidates, 1):
         flag = "  ⚠ thin" if c["confidence"] == "low" else ""
         print(f"\n{i:>2}. {c['name']}{flag}")
+        hq = f" | HQ {c['hq']}" if c.get("hq") else ""
         print(f"    E{c['employerId']} | {c['reviewCount']} reviews | {c['openRoles']} open roles | "
-              f"{c['sizeBand']} employees")
+              f"{c['sizeBand']} employees{hq}")
         print(f"    {c.get('sector') or '?'} › {c.get('industry') or '?'}")
+        titles = representative_titles(c.get("roles", []))
+        if titles:
+            print(f"    hiring: {', '.join(titles)}")
         if c.get("description"):
             print(f"    \"{c['description'][:140]}\" ({c['descriptionSource']})")
     print("\n" + "-" * 78)
@@ -213,22 +292,35 @@ def print_checkpoint(candidates: list[dict]):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Discover + gate Austin SWE companies (Stage A+B).")
+    ap = argparse.ArgumentParser(description="Discover + gate SWE companies (Stage A+B).")
     ap.add_argument("--keyword", default="software engineer", help="Job search keyword")
     ap.add_argument("--location", default="Austin", help="Location term (default Austin)")
+    ap.add_argument("--national", action="store_true",
+                    help="Drop the location filter — search nationwide (overrides --location)")
+    ap.add_argument("--hq-in", default=None, metavar="CITY, ST",
+                    help="True-local gate: keep only companies HQ'd here (e.g. 'Austin, TX'). "
+                         "Useful with --national, since 'hiring in X' != 'X company'.")
+    ap.add_argument("--sort", choices=["reviews", "roles"], default="reviews",
+                    help="Checkpoint order: most reviews first (default) or most open roles first")
     ap.add_argument("--pages", type=int, default=5, help="Job result pages to scan (30 listings each)")
     args = ap.parse_args()
 
     s = winnow.new_session()
 
-    loc_id = AUSTIN_LOCATION_ID
-    if args.location.lower() != "austin":
-        loc_id = resolve_location(s, args.location)
-    print(f"Stage A — '{args.keyword}' jobs in {args.location} (loc {loc_id}), {args.pages} pages")
+    if args.national:
+        loc_id = None
+        scope = "nationwide"
+    else:
+        loc_id = AUSTIN_LOCATION_ID
+        if args.location.lower() != "austin":
+            loc_id = resolve_location(s, args.location)
+        scope = f"{args.location} (loc {loc_id})"
+    print(f"Stage A — '{args.keyword}' jobs {scope}, {args.pages} pages")
     employers = stage_a(s, args.keyword, loc_id, args.pages)
 
-    print(f"\nStage B — metadata gate on {len(employers)} employers (keep bands: {sorted(KEEP_BANDS)})")
-    candidates = stage_b(s, employers)
+    gate = f"keep bands: {sorted(KEEP_BANDS)}" + (f"; HQ in '{args.hq_in}'" if args.hq_in else "")
+    print(f"\nStage B — metadata gate on {len(employers)} employers ({gate})")
+    candidates = stage_b(s, employers, sort_by=args.sort, hq_in=args.hq_in)
 
     Path("candidates.json").write_text(json.dumps(candidates, indent=2, ensure_ascii=False))
     print_checkpoint(candidates)
