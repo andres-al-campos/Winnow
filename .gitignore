@@ -10,6 +10,7 @@ data/
 raw/
 probe_out/
 candidates.json
+snapshots/
 
 # Env / secrets
 .env

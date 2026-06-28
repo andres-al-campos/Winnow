@@ -121,6 +121,7 @@ def _role_from_listing(header: dict, job: dict) -> dict:
     frags = job.get("descriptionFragmentsText") or []
     fragment = next((f.strip() for f in frags if isinstance(f, str) and f.strip()), None)
     return {
+        "listingId": job.get("listingId"),   # stable per-req key; the anchor for velocity-over-time
         "title": header.get("jobTitleText"),
         "normalized": header.get("normalizedJobTitle"),
         "fragment": fragment,
@@ -255,10 +256,11 @@ def _hq_matches(hq: str | None, want: str) -> bool:
 
 
 def stage_b(s, employers: dict[int, dict], sort_by: str = "reviews",
-            hq_in: str | None = None, verbose=True) -> list[dict]:
+            hq_in: str | None = None, us_only: bool = False, verbose=True) -> list[dict]:
     """Attach metadata, gate on size band (+ optional HQ), flag confidence. Returns kept candidates.
     sort_by: 'reviews' (most reviews first), 'roles' (most open roles), or 'tz' (HQ timezone,
-    earlier/west of Central first; unknown-HQ companies sort last)."""
+    earlier/west of Central first; unknown-HQ companies sort last).
+    us_only: drop any company whose HQ doesn't resolve to a US state (tz_offset is the US test)."""
     candidates = []
     for eid, rec in employers.items():
         try:
@@ -270,7 +272,8 @@ def stage_b(s, employers: dict[int, dict], sort_by: str = "reviews",
 
         in_band = meta["sizeBand"] in KEEP_BANDS
         hq_ok = _hq_matches(meta.get("hq"), hq_in) if hq_in else True
-        keep = in_band and hq_ok
+        us_ok = (tz_offset(meta.get("hq")) is not None) if us_only else True
+        keep = in_band and hq_ok and us_ok
         rc = meta["reviewCount"]
         confidence = "low" if (rc is not None and rc < DUNBAR) else ("ok" if rc else "unknown")
 
@@ -279,6 +282,8 @@ def stage_b(s, employers: dict[int, dict], sort_by: str = "reviews",
                 mark = "drop"
             elif not hq_ok:
                 mark = "drop-hq"      # right size, wrong HQ — only when --hq-in is set
+            elif not us_ok:
+                mark = "drop-intl"    # right size, non-US HQ — only when --us-only is set
             else:
                 mark = "KEEP"
             print(f"  [{mark}] E{eid} {rec['name']:<40} "
@@ -385,6 +390,44 @@ def print_checkpoint(candidates: list[dict]):
     print("    uv run python winnow.py --employer-id <id> --name <Name>")
 
 
+SNAP_DIR = Path("snapshots")     # timestamped discovery snapshots; the seed for velocity-over-time
+
+
+def write_snapshot(args, candidates: list[dict]) -> Path:
+    """Append-only record of one discovery run, keyed per listing on listingId so a future
+    differ can reconstruct opened/closed reqs across weeks. Costs nothing extra — the data is
+    already in hand. We don't yet difference these (cadence + which companies to track are still
+    open questions); we just stop throwing the history away so it's there when those are decided.
+    See VERIFY.md 'velocity-over-time (deferred)' for the design notes."""
+    from datetime import datetime, timezone
+    SNAP_DIR.mkdir(exist_ok=True)
+    ts = datetime.now(timezone.utc)
+    rows = []
+    for c in candidates:
+        for r in c.get("roles", []):
+            if not r.get("listingId"):
+                continue
+            rows.append({
+                "listingId": r["listingId"],
+                "employerId": c["employerId"],
+                "name": c["name"],
+                "title": r.get("title"),
+                "normalized": r.get("normalized"),
+                "ageInDays": r.get("ageInDays"),
+            })
+    snap = {
+        "capturedAt": ts.isoformat(),
+        "query": {"keyword": args.keyword,
+                  "location": "national" if args.national else args.location,
+                  "pages": args.pages, "usOnly": args.us_only, "hqIn": args.hq_in},
+        "companies": len(candidates),
+        "listings": rows,
+    }
+    path = SNAP_DIR / f"{ts.strftime('%Y%m%dT%H%M%SZ')}.json"
+    path.write_text(json.dumps(snap, indent=2, ensure_ascii=False))
+    return path
+
+
 def main():
     ap = argparse.ArgumentParser(description="Discover + gate SWE companies (Stage A+B).")
     ap.add_argument("--keyword", default="software engineer", help="Job search keyword")
@@ -397,6 +440,9 @@ def main():
     ap.add_argument("--sort", choices=["reviews", "roles", "tz"], default="reviews",
                     help="Checkpoint order: 'reviews' (default), 'roles' (most open roles), or "
                          "'tz' (HQ timezone, earlier/west of Central first; unknown HQ last)")
+    ap.add_argument("--us-only", action="store_true",
+                    help="Drop companies whose HQ doesn't resolve to a US state (excludes foreign "
+                         "and unknown-HQ companies)")
     ap.add_argument("--pages", type=int, default=5, help="Job result pages to scan (30 listings each)")
     args = ap.parse_args()
 
@@ -413,13 +459,16 @@ def main():
     print(f"Stage A — '{args.keyword}' jobs {scope}, {args.pages} pages")
     employers = stage_a(s, args.keyword, loc_id, args.pages)
 
-    gate = f"keep bands: {sorted(KEEP_BANDS)}" + (f"; HQ in '{args.hq_in}'" if args.hq_in else "")
+    gate = f"keep bands: {sorted(KEEP_BANDS)}" + (f"; HQ in '{args.hq_in}'" if args.hq_in else "") \
+           + ("; US HQ only" if args.us_only else "")
     print(f"\nStage B — metadata gate on {len(employers)} employers ({gate})")
-    candidates = stage_b(s, employers, sort_by=args.sort, hq_in=args.hq_in)
+    candidates = stage_b(s, employers, sort_by=args.sort, hq_in=args.hq_in, us_only=args.us_only)
 
     Path("candidates.json").write_text(json.dumps(candidates, indent=2, ensure_ascii=False))
+    snap = write_snapshot(args, candidates)
     print_checkpoint(candidates)
     print(f"\n→ candidates.json ({len(candidates)} companies)")
+    print(f"→ {snap} (timestamped snapshot for future velocity-over-time)")
     return 0
 
 
