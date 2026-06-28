@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Weekly hiring-velocity tracker (Mondays 09:00 local). launchd needs ABSOLUTE paths, so this is
+  a template: replace the two __PLACEHOLDER__ values with your machine's paths, save as
+  com.winnow.track.plist (gitignored — it's machine-specific), then:
+
+      cp com.winnow.track.plist ~/Library/LaunchAgents/
+      launchctl load ~/Library/LaunchAgents/com.winnow.track.plist
+
+  Disable later with: launchctl unload ~/Library/LaunchAgents/com.winnow.track.plist
+  StartCalendarInterval with Weekday=1 fires every Monday; if the Mac is asleep at 09:00, launchd
+  runs it at next wake.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.winnow.track</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__UV_PATH__</string>
+        <string>run</string>
+        <string>python</string>
+        <string>track.py</string>
+    </array>
+
+    <!-- run from the repo root so track.py finds watchlist.json + writes snapshots/ here -->
+    <key>WorkingDirectory</key>
+    <string>__WINNOW_REPO_PATH__</string>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Weekday</key>
+        <integer>1</integer>
+        <key>Hour</key>
+        <integer>9</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>__WINNOW_REPO_PATH__/snapshots/track.log</string>
+    <key>StandardErrorPath</key>
+    <string>__WINNOW_REPO_PATH__/snapshots/track.err.log</string>
+
+    <key>RunAtLoad</key>
+    <false/>
+</dict>
+</plist>

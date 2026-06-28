@@ -11,6 +11,8 @@ raw/
 probe_out/
 candidates.json
 snapshots/
+watchlist.json
+com.winnow.track.plist
 
 # Env / secrets
 .env
