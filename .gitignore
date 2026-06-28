@@ -10,7 +10,7 @@ data/
 raw/
 probe_out/
 candidates.json
-snapshots/
+intervals/
 watchlist.json
 com.winnow.track.plist
 

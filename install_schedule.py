@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate the launchd plist for the weekly tracker, with this machine's real paths filled in.
+Generate the launchd plist for the daily tracker, with this machine's real paths filled in.
 
 Resolves `uv` and the repo root at runtime (no hardcoded paths in the committed template), writes
 com.winnow.track.plist (gitignored), and prints the two-line load command. Re-run after moving the
@@ -42,7 +42,7 @@ def main() -> int:
              .replace("__UV_PATH__", resolve_uv())
              .replace("__WINNOW_REPO_PATH__", str(REPO)))
     OUT.write_text(plist)
-    print(f"Wrote {OUT.name} (Mondays 09:00). Load it with:\n")
+    print(f"Wrote {OUT.name} (daily 09:00). Load it with:\n")
     print(f"    cp {OUT} ~/Library/LaunchAgents/")
     print(f"    launchctl load ~/Library/LaunchAgents/{OUT.name}\n")
     print(f"Disable later: launchctl unload ~/Library/LaunchAgents/{OUT.name}")

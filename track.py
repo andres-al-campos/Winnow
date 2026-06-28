@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """
-Winnow tracker — weekly hiring-velocity panel.
+Winnow tracker — hiring-velocity collection (layer 1 of 3).
 
-Re-fetches the CURRENT open roles for each company on the watchlist and appends one timestamped
-snapshot to snapshots/, keyed per listing on listingId. Run repeatedly (weekly), the snapshots
-form a panel: differencing two weeks reconstructs opened reqs (new listingIds) and closed reqs
-(vanished listingIds) — the open→close events Glassdoor's live jobs endpoint never exposes directly.
+Fetches each watchlist company's CURRENT open roles and folds them into a date-range interval
+store (intervals/<employerId>.json). Run repeatedly, the store reconstructs how each company's
+hiring changed over time WITHOUT storing a snapshot per run — a posting open for 200 days is one
+object with an openedOn/endedOn, not 200 copies.
 
-Unlike discover.py (which snapshots whatever a discovery query surfaced), this tracks a FIXED set
-of employerIds, so successive snapshots are comparable — a true panel, not a moving query.
+This layer ONLY collects facts (which posting was open, when). It computes no metrics — count,
+average age, moving averages, opened/closed are all derived later by diff.py from these facts.
 
-    uv run python track.py                         # snapshot every company in watchlist.json
+    uv run python track.py                         # fold every company in watchlist.json
     uv run python track.py --employer-id 100561 --name Indeed   # ad-hoc, no watchlist edit
     uv run python track.py --watchlist my.json
 
-Per-listing normalizedJobTitle is stored so a future "compatible roles" filter can split the count
-by role category without re-collecting. Endpoint shapes confirmed live (VERIFY.md probe run 3+).
+Design (settled — see VERIFY.md 'Velocity-over-time'):
+  - openedOn = Glassdoor's real open date (firstSeenDate − ageInDays), so a posting already open
+    when we add its company doesn't read as a fresh spike.
+  - endedOn is set only on a SUCCESSFUL run, and only after 2 consecutive good-run absences
+    (single-run flicker / a missed run never closes anything).
+  - A run where ZERO companies succeed is a no-op: nothing written, no run logged. Slight wrong
+    dates beat a phantom mass-closure when Glassdoor blocks us.
+  - listingId is kept inside each posting (the per-req key + audit anchor). normalized buckets the
+    postings by Glassdoor's canonical job category.
 """
 
 from __future__ import annotations
@@ -24,16 +31,27 @@ import argparse
 import json
 import sys
 import time
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import winnow
-from discover import JOBS_URL, SNAP_DIR, _role_from_listing
+from discover import JOBS_URL, _role_from_listing
 
 WATCHLIST = Path("watchlist.json")
-PACE = 1.5             # polite delay between employer fetches
-MAX_PAGES = 10         # safety cap; a single mid-size employer rarely exceeds a few pages of roles
+INTERVAL_DIR = Path("intervals")
+RUNS_FILE = INTERVAL_DIR / "runs.json"
 
+PACE = 1.5                 # polite delay between employer fetches
+MAX_PAGES = 10             # safety cap; a single mid-size employer rarely exceeds a few pages
+FETCH_RETRIES = 3          # per-employer attempts before giving up on that company this run
+RETRY_BACKOFF = 8          # seconds, multiplied by attempt number
+CLOSE_GRACE_RUNS = 2       # consecutive good-run absences before a posting is marked closed
+
+
+# --------------------------------------------------------------------------- #
+# watchlist + fetch
+# --------------------------------------------------------------------------- #
 
 def load_watchlist(path: Path) -> list[dict]:
     """watchlist.json is a list of {employerId, name}. Curate it from candidates.json."""
@@ -49,10 +67,11 @@ def load_watchlist(path: Path) -> list[dict]:
     return data
 
 
-def fetch_open_roles(s, employer_id: int, verbose=True) -> list[dict]:
+def fetch_open_roles(s, employer_id: int) -> list[dict]:
     """Every CURRENT open role for one employer, via the employer-scoped jobs filter.
     Confirmed live (VERIFY.md probe run 3+): filterParams employerId scopes the query to exactly
-    that company (Indeed id=100561 → only 'Indeed, Inc.' listings)."""
+    that company (Indeed id=100561 → only 'Indeed, Inc.' listings). Pages can overlap → dedup on
+    listingId. Raises on transport/JSON failure so the caller's retry can catch it."""
     roles, seen = [], set()
     for pg in range(1, MAX_PAGES + 1):
         r = s.post(JOBS_URL, json={
@@ -69,59 +88,181 @@ def fetch_open_roles(s, employer_id: int, verbose=True) -> list[dict]:
             jv = it.get("jobview", {})
             role = _role_from_listing(jv.get("header", {}), jv.get("job", {}))
             lid = role.get("listingId")
-            if lid in seen:        # employer-scoped pages can overlap; dedup on listingId
+            if lid is None or lid in seen:
                 continue
             seen.add(lid)
             roles.append(role)
             new += 1
-        if new == 0:               # all-overlap page → we've seen the whole set
+        if new == 0:           # all-overlap page → we've seen the whole set
             break
         time.sleep(PACE)
     return roles
 
 
-def snapshot(s, watchlist: list[dict], verbose=True) -> Path:
-    """One panel snapshot across the whole watchlist. Same on-disk format as discover.py's
-    snapshots (so a single differ reads both), with source='track' to mark it a true panel point."""
-    ts = datetime.now(timezone.utc)
-    rows = []
+def fetch_with_retry(s, employer_id: int, name: str, verbose=True) -> list[dict] | None:
+    """fetch_open_roles wrapped in retry-with-backoff + a session re-bootstrap on failure (mirrors
+    winnow.py's 403 recovery). Returns the role list on success, or None if all attempts failed —
+    None means 'skip this company, do not close its postings' (we simply didn't observe it)."""
+    for attempt in range(1, FETCH_RETRIES + 1):
+        try:
+            return fetch_open_roles(s, employer_id)
+        except Exception as e:
+            if attempt == FETCH_RETRIES:
+                if verbose:
+                    print(f"  E{employer_id} {name}: fetch failed after {FETCH_RETRIES} tries "
+                          f"({e}); skipped (not closed)")
+                return None
+            wait = RETRY_BACKOFF * attempt
+            if verbose:
+                print(f"  E{employer_id} {name}: attempt {attempt} failed ({e}); "
+                      f"re-bootstrapping + retrying in {wait}s")
+            time.sleep(wait)
+            try:
+                s.get(winnow.BASE, timeout=20)   # refresh cookies, like winnow's rebootstrap
+            except Exception:
+                pass
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# interval store — load / fold / save
+# --------------------------------------------------------------------------- #
+
+def _interval_path(employer_id: int) -> Path:
+    return INTERVAL_DIR / f"{employer_id}.json"
+
+
+def load_intervals(employer_id: int) -> dict:
+    """The per-company interval file, or a fresh empty shell."""
+    p = _interval_path(employer_id)
+    if p.exists():
+        return json.loads(p.read_text())
+    return {"employerId": employer_id, "name": None, "lastRun": None, "buckets": {}}
+
+
+def save_intervals(store: dict) -> Path:
+    INTERVAL_DIR.mkdir(exist_ok=True)
+    p = _interval_path(store["employerId"])
+    p.write_text(json.dumps(store, indent=2, ensure_ascii=False))
+    return p
+
+
+def load_runs() -> list[dict]:
+    return json.loads(RUNS_FILE.read_text()) if RUNS_FILE.exists() else []
+
+
+def _good_run_dates(runs: list[dict]) -> list[str]:
+    return [r["date"] for r in runs if r.get("ok")]
+
+
+def fold_run(store: dict, roles: list[dict], today: str, name: str,
+             prior_good_runs: list[str]) -> dict:
+    """Fold one company's observed open roles into its interval store. Pure (no I/O), so it's
+    unit-testable. Reconciliation rules (see module docstring):
+      - present & known      → advance lastSeen
+      - present & new        → add posting, openedOn = today − ageInDays
+      - known, open, absent  → close (endedOn=today) only after CLOSE_GRACE_RUNS good-run absences
+
+    prior_good_runs = good-run dates BEFORE today, newest-last; used to count consecutive absences.
+    """
+    store["name"] = name or store.get("name")
+    by_id = {p["listingId"]: (bucket, p)
+             for bucket, b in store["buckets"].items()
+             for p in b["postings"]}
+    seen_today = set()
+
+    for role in roles:
+        lid = role.get("listingId")
+        if lid is None:
+            continue
+        seen_today.add(lid)
+        if lid in by_id:
+            _, posting = by_id[lid]
+            posting["lastSeen"] = today
+            if posting.get("endedOn") is not None:   # reappeared after a close → reopen, same id
+                posting["endedOn"] = None
+        else:
+            norm = role.get("normalized") or "(uncategorized)"
+            age = role.get("ageInDays")
+            opened = _date_minus(today, age) if isinstance(age, int) else today
+            store["buckets"].setdefault(norm, {"postings": []})["postings"].append({
+                "listingId": lid,
+                "openedOn": opened,
+                "endedOn": None,
+                "sponsored": bool(role.get("sponsored")),
+                "loc": role.get("loc"),
+                "lastSeen": today,
+            })
+
+    # Close postings absent long enough. "Long enough" = its lastSeen is older than the
+    # CLOSE_GRACE_RUNS-th most recent good run (i.e. absent across that many good runs).
+    grace_cutoff = _grace_cutoff(prior_good_runs + [today], CLOSE_GRACE_RUNS)
+    for bucket, b in store["buckets"].items():
+        for p in b["postings"]:
+            if p.get("endedOn") is None and p["listingId"] not in seen_today:
+                if grace_cutoff is not None and p["lastSeen"] < grace_cutoff:
+                    p["endedOn"] = today
+
+    store["lastRun"] = today
+    return store
+
+
+def _grace_cutoff(good_runs: list[str], grace: int) -> str | None:
+    """The good-run date `grace` runs back (inclusive of today). A posting whose lastSeen is
+    strictly older than this has been absent for >= grace consecutive good runs → closeable.
+    None until we have enough good runs to judge (don't close prematurely)."""
+    uniq = sorted(set(good_runs))
+    if len(uniq) < grace:
+        return None
+    return uniq[-grace]
+
+
+def _date_minus(iso_day: str, days: int) -> str:
+    return (date.fromisoformat(iso_day) - timedelta(days=max(days, 0))).isoformat()
+
+
+# --------------------------------------------------------------------------- #
+# run
+# --------------------------------------------------------------------------- #
+
+def run_once(s, watchlist: list[dict], verbose=True) -> tuple[int, bool]:
+    """One tracking run. Folds each successfully-fetched company; a company that fails to fetch is
+    skipped (its postings are NOT closed). If ZERO companies succeed, the whole run is a no-op:
+    nothing is saved and the run is NOT logged. Returns (companies_folded, run_logged)."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    prior_good = _good_run_dates(load_runs())
+
+    folded = 0
     for c in watchlist:
         eid, name = int(c["employerId"]), c.get("name", str(c["employerId"]))
-        try:
-            roles = fetch_open_roles(s, eid)
-        except Exception as e:
-            if verbose:
-                print(f"  E{eid} {name}: fetch failed ({e}); skipped this week")
+        roles = fetch_with_retry(s, eid, name)
+        if roles is None:
             continue
-        for r in roles:
-            if not r.get("listingId"):
-                continue
-            rows.append({
-                "listingId": r["listingId"],
-                "employerId": eid,
-                "name": name,
-                "title": r.get("title"),
-                "normalized": r.get("normalized"),   # the seam for a future compatible-roles filter
-                "ageInDays": r.get("ageInDays"),
-            })
+        store = load_intervals(eid)
+        fold_run(store, roles, today, name, prior_good)
+        save_intervals(store)
+        folded += 1
         if verbose:
-            print(f"  E{eid} {name:<40} {len(roles)} open roles")
+            print(f"  E{eid} {name:<40} {len(roles)} open roles folded")
         time.sleep(PACE)
 
-    SNAP_DIR.mkdir(exist_ok=True)
-    snap = {
-        "capturedAt": ts.isoformat(),
-        "source": "track",
-        "watchlistSize": len(watchlist),
-        "listings": rows,
-    }
-    path = SNAP_DIR / f"{ts.strftime('%Y%m%dT%H%M%SZ')}-track.json"
-    path.write_text(json.dumps(snap, indent=2, ensure_ascii=False))
-    return path
+    if folded == 0:
+        if verbose:
+            print("  no companies fetched successfully — run is a no-op (nothing closed or logged)")
+        return 0, False
+
+    # One run-log entry per DAY: the grace logic counts consecutive good-run *days*, so a same-day
+    # re-run must update today's entry, not append a duplicate that would skew the count.
+    runs = [r for r in load_runs() if r.get("date") != today]
+    runs.append({"date": today, "ok": True, "companies": folded})
+    runs.sort(key=lambda r: r["date"])
+    INTERVAL_DIR.mkdir(exist_ok=True)
+    RUNS_FILE.write_text(json.dumps(runs, indent=2, ensure_ascii=False))
+    return folded, True
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Weekly hiring-velocity snapshot of the watchlist.")
+    ap = argparse.ArgumentParser(description="Fold the watchlist's open roles into the interval store.")
     ap.add_argument("--watchlist", type=Path, default=WATCHLIST,
                     help=f"Watchlist JSON (default {WATCHLIST})")
     ap.add_argument("--employer-id", type=int, action="append", dest="employer_ids",
@@ -141,12 +282,14 @@ def main():
             print(e, file=sys.stderr)
             return 1
 
-    print(f"Tracking {len(watchlist)} companies → snapshot")
+    print(f"Tracking {len(watchlist)} companies → interval store ({INTERVAL_DIR}/)")
     s = winnow.new_session()
-    path = snapshot(s, watchlist)
-    total = len(json.loads(path.read_text())["listings"])
-    print(f"\n→ {path} ({total} open listings across {len(watchlist)} companies)")
-    print("  Difference successive snapshots to get opened/closed reqs over time.")
+    folded, logged = run_once(s, watchlist)
+    if not logged:
+        print("\n→ no-op run (no successful fetches). Nothing written.")
+        return 1
+    print(f"\n→ folded {folded} companies into {INTERVAL_DIR}/ (run logged in {RUNS_FILE.name})")
+    print("  Analyze velocity over time with: uv run python diff.py")
     return 0
 
 

@@ -115,9 +115,11 @@ def stage_a(s, keyword: str, location_id: int | None, pages: int, verbose=True) 
 
 def _role_from_listing(header: dict, job: dict) -> dict:
     """Pull the fit + recency signal out of one listing: title, normalized title, a short
-    fragment, and how many days ago it was posted. Fields confirmed live (VERIFY.md probe run 3):
-    header.jobTitleText / normalizedJobTitle / ageInDays (100% covered, 1-551 range);
-    job.descriptionFragmentsText is a list of short strings."""
+    fragment, posting age, location, and the sponsored flag. Fields confirmed live (VERIFY.md
+    probe runs 3+): header.jobTitleText / normalizedJobTitle / ageInDays (100% covered, 1-551) /
+    locationName / isSponsoredJob; job.descriptionFragmentsText is a list of short strings.
+    loc + sponsored ride the velocity tracker (track.py): location flags metro expansion, sponsored
+    is a weak repost-churn correlate. Both are free here and impossible to backfill later."""
     frags = job.get("descriptionFragmentsText") or []
     fragment = next((f.strip() for f in frags if isinstance(f, str) and f.strip()), None)
     return {
@@ -126,6 +128,8 @@ def _role_from_listing(header: dict, job: dict) -> dict:
         "normalized": header.get("normalizedJobTitle"),
         "fragment": fragment,
         "ageInDays": header.get("ageInDays"),
+        "loc": header.get("locationName"),
+        "sponsored": bool(header.get("isSponsoredJob")),
     }
 
 
@@ -390,44 +394,6 @@ def print_checkpoint(candidates: list[dict]):
     print("    uv run python winnow.py --employer-id <id> --name <Name>")
 
 
-SNAP_DIR = Path("snapshots")     # timestamped discovery snapshots; the seed for velocity-over-time
-
-
-def write_snapshot(args, candidates: list[dict]) -> Path:
-    """Append-only record of one discovery run, keyed per listing on listingId so a future
-    differ can reconstruct opened/closed reqs across weeks. Costs nothing extra — the data is
-    already in hand. We don't yet difference these (cadence + which companies to track are still
-    open questions); we just stop throwing the history away so it's there when those are decided.
-    See VERIFY.md 'velocity-over-time (deferred)' for the design notes."""
-    from datetime import datetime, timezone
-    SNAP_DIR.mkdir(exist_ok=True)
-    ts = datetime.now(timezone.utc)
-    rows = []
-    for c in candidates:
-        for r in c.get("roles", []):
-            if not r.get("listingId"):
-                continue
-            rows.append({
-                "listingId": r["listingId"],
-                "employerId": c["employerId"],
-                "name": c["name"],
-                "title": r.get("title"),
-                "normalized": r.get("normalized"),
-                "ageInDays": r.get("ageInDays"),
-            })
-    snap = {
-        "capturedAt": ts.isoformat(),
-        "query": {"keyword": args.keyword,
-                  "location": "national" if args.national else args.location,
-                  "pages": args.pages, "usOnly": args.us_only, "hqIn": args.hq_in},
-        "companies": len(candidates),
-        "listings": rows,
-    }
-    path = SNAP_DIR / f"{ts.strftime('%Y%m%dT%H%M%SZ')}.json"
-    path.write_text(json.dumps(snap, indent=2, ensure_ascii=False))
-    return path
-
-
 def main():
     ap = argparse.ArgumentParser(description="Discover + gate SWE companies (Stage A+B).")
     ap.add_argument("--keyword", default="software engineer", help="Job search keyword")
@@ -465,10 +431,9 @@ def main():
     candidates = stage_b(s, employers, sort_by=args.sort, hq_in=args.hq_in, us_only=args.us_only)
 
     Path("candidates.json").write_text(json.dumps(candidates, indent=2, ensure_ascii=False))
-    snap = write_snapshot(args, candidates)
     print_checkpoint(candidates)
     print(f"\n→ candidates.json ({len(candidates)} companies)")
-    print(f"→ {snap} (timestamped snapshot for future velocity-over-time)")
+    print("  Curate a watchlist.json from these, then track velocity over time: track.py")
     return 0
 
 

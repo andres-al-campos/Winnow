@@ -1,15 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Weekly hiring-velocity tracker (Mondays 09:00 local). launchd needs ABSOLUTE paths, so this is
-  a template: replace the two __PLACEHOLDER__ values with your machine's paths, save as
-  com.winnow.track.plist (gitignored — it's machine-specific), then:
+  Daily hiring-velocity tracker (09:00 local). launchd needs ABSOLUTE paths, so this is a template:
+  install_schedule.py fills the __PLACEHOLDER__ values with your machine's paths and writes
+  com.winnow.track.plist (gitignored — machine-specific). Then:
 
       cp com.winnow.track.plist ~/Library/LaunchAgents/
       launchctl load ~/Library/LaunchAgents/com.winnow.track.plist
 
   Disable later with: launchctl unload ~/Library/LaunchAgents/com.winnow.track.plist
-  StartCalendarInterval with Weekday=1 fires every Monday; if the Mac is asleep at 09:00, launchd
-  runs it at next wake.
+
+  Daily is cheap here — the interval store doesn't duplicate unchanged days, and a missed run is a
+  harmless no-op (the run-log records the gap; nothing gets falsely closed). To run weekly instead,
+  swap the StartCalendarInterval below for { Weekday: 1, Hour: 9, Minute: 0 }. If the Mac is asleep
+  at 09:00, launchd runs it at next wake.
 -->
 <plist version="1.0">
 <dict>
@@ -24,14 +27,13 @@
         <string>track.py</string>
     </array>
 
-    <!-- run from the repo root so track.py finds watchlist.json + writes snapshots/ here -->
+    <!-- run from the repo root so track.py finds watchlist.json + writes intervals/ here -->
     <key>WorkingDirectory</key>
     <string>__WINNOW_REPO_PATH__</string>
 
+    <!-- daily at 09:00 (no Weekday key = every day) -->
     <key>StartCalendarInterval</key>
     <dict>
-        <key>Weekday</key>
-        <integer>1</integer>
         <key>Hour</key>
         <integer>9</integer>
         <key>Minute</key>
@@ -39,9 +41,9 @@
     </dict>
 
     <key>StandardOutPath</key>
-    <string>__WINNOW_REPO_PATH__/snapshots/track.log</string>
+    <string>__WINNOW_REPO_PATH__/intervals/track.log</string>
     <key>StandardErrorPath</key>
-    <string>__WINNOW_REPO_PATH__/snapshots/track.err.log</string>
+    <string>__WINNOW_REPO_PATH__/intervals/track.err.log</string>
 
     <key>RunAtLoad</key>
     <false/>
