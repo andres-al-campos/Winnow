@@ -14,7 +14,8 @@ Axes:
   1. Naturalness  — curve jaggedness, low-star%, authenticity (their product).
   2. 5-star panel — time-clustering CV, current-employee%, sub-rating variance.
   3. Word count   — short glowing 5s vs the honest middle (padding tell).
-  4. Coherence    — % recommend / CEO-approve / positive-outlook vs the star avg.
+  4. Coherence    — per-review star↔dropdown agreement, + the spread between the
+                    recommend / CEO-approve / outlook rates (padded-positive tell).
   5. Keyword sentiment — top-10 salient terms, colored by the star of the reviews
                     they appear in (4-5 green / 1-3 red); composite N/10 green.
   6. Gate         — refuse anything without collection.complete (a partial scrape
@@ -96,20 +97,42 @@ def low_star_pct(hist: dict) -> float:
     return (hist[1] + hist[2]) / total
 
 
-def authenticity(jaggedness, low_pct: float):
-    """The Momus authenticity score (analyze.js `authLowStar`): jaggedness × low-star%,
-    in PERCENTAGE POINTS to match Momus's scale (×100, so values run ~0 to ~60+).
+def two_star_pct(hist: dict) -> float:
+    """Share of 2-star reviews. The popup authenticity score keys on 2★ specifically
+    (the quiet-dissatisfaction band that padding suppresses), not 1+2★."""
+    total = sum(hist.values())
+    if not total:
+        return 0.0
+    return hist[2] / total
 
-    LOWER = better. Penalized only when BOTH manipulated (jagged curve) AND negative
-    (many low stars) — a smooth curve with few 1-stars scores near zero. This is the
-    magical-outlier test as a PRODUCT, not two gates. Paired with the star average it
-    IS the two-number gut check: high average + low authenticity score = the outlier.
-    None if the curve was too sparse to judge. Reference: SonarSource (manipulated 2.9)
-    = 58.6; Ironclad (4.5) = 20.4.
+
+def distribution_score(jaggedness):
+    """Momus popup's Distribution score: 100 / jaggedness. HIGHER = better.
+
+    Pure curve smoothness — 'can I trust this average?', separate from whether the
+    average is good. A smooth (low-jaggedness) curve scores high; a U-shaped/spiky
+    one scores low. Popup bands: >35 Excellent, >15 Good, >10 Fair, else Poor.
+    Reference: SonarSource 63.2, Ironclad 29.0. None if the curve was too sparse.
     """
-    if jaggedness is None:
+    if not jaggedness:                   # None or 0
         return None
-    return jaggedness * low_pct * 100
+    return 100 / jaggedness
+
+
+def authenticity(jaggedness, two_pct: float):
+    """Momus popup's Authenticity score: 100 / (jaggedness × 2-star%). HIGHER = better.
+
+    This is the formula the live extension shows (../Momus/content/content.js) — not
+    the CSV penalty version. Penalized only when the curve is BOTH jagged AND carries
+    real 2★ dissatisfaction; a smooth curve with little 2★ scores high. Popup bands:
+    >10 Good ('reviews appear genuine'), >4 Fair, else Poor. Reference: Ironclad 13.7,
+    SonarSource 8.1. None if the curve was too sparse or there are no 2★ reviews.
+    """
+    if not jaggedness or not two_pct:    # None/0 → undefined (no 2★ = nothing to penalize)
+        return None
+    # 2★ share enters as a PERCENTAGE number (e.g. 2.1), matching the popup's scale,
+    # so authenticity lands in the popup's ~2-34 band rather than 100× too large.
+    return 100 / (jaggedness * two_pct * 100)
 
 
 def middle_mass_pct(hist: dict) -> float:
@@ -219,13 +242,69 @@ def _pct(reviews, field, positive) -> "tuple[float|None,int]":
     return hits / len(answered), len(answered)
 
 
-def coherence(reviews, star_avg: float) -> dict:
-    """Company-level positive shares + the gap each has to the star average.
+# Field-value polarity: does a dropdown answer point POSITIVE (+1), NEGATIVE (-1),
+# or neither (None = a deliberate non-answer, NEUTRAL/NO_OPINION)? Blanks (the field
+# is absent) are skipped entirely — silence isn't a contradiction.
+_POLARITY = {
+    "recommendToFriend": {"POSITIVE": 1, "NEGATIVE": -1},
+    "ceoApproval": {"APPROVE": 1, "DISAPPROVE": -1, "NO_OPINION": 0},
+    "businessOutlook": {"POSITIVE": 1, "NEGATIVE": -1, "NEUTRAL": 0},
+}
+_COH_FIELDS = ("recommendToFriend", "ceoApproval", "businessOutlook")
 
-    A 4-5 star company should also read mostly recommend/approve/positive. A big
-    gap (high stars, low recommend) is an incoherence tell. star_avg is rescaled
-    to 0-1 (a 4.5 avg -> 0.875) so the gap is comparable.
+
+def per_review_agreement(reviews) -> "tuple[float|None,int]":
+    """Layer 1: does each review's own star direction agree with its own dropdowns?
+
+    For each review, take the star's direction (4-5★ = positive, 1-2★ = negative;
+    3★ is ambivalent and excluded) and the polarity of each FILLED side-channel.
+    A field agrees if its sign matches the star's; NEUTRAL/NO_OPINION (polarity 0)
+    counts as half-agreement (didn't contradict, didn't confirm); blanks are skipped.
+    Review score = mean agreement over its filled fields. Company = mean over reviews
+    that filled >=1 field and aren't 3★. Higher = the four dials move together.
+
+    This is the layer that survives the apartment test: each reviewer sets these
+    independently, so no single 'rate us' email can manufacture agreement at scale.
     """
+    scores = []
+    for r in reviews:
+        v = r.get("ratingOverall")
+        if not isinstance(v, (int, float)):
+            continue
+        s = round(v)
+        if s == 3:                       # ambivalent star — no clean direction to match
+            continue
+        star_dir = 1 if s >= 4 else -1
+        agrees = []
+        for f in _COH_FIELDS:
+            pol = _POLARITY[f].get(r.get(f))
+            if pol is None:              # blank or unknown value — skip
+                continue
+            if pol == 0:
+                agrees.append(0.5)       # explicit no-opinion: neither confirms nor contradicts
+            else:
+                agrees.append(1.0 if pol == star_dir else 0.0)
+        if agrees:
+            scores.append(mean(agrees))
+    if not scores:
+        return None, 0
+    return mean(scores), len(scores)
+
+
+def coherence(reviews, star_avg: float) -> dict:
+    """Two layers.
+
+    Layer 1 — per-review agreement: do each review's star and its own dropdowns
+    point the same way? (Catches the lazy fake that maxes the star and leaves the
+    side-channels blank/careless.) Reported as `agreement` (0-1, higher=better).
+
+    Layer 2 — aggregate spread + gap: the three positive shares should bunch
+    together AND track the star average. A wide SPREAD between recommend/CEO/outlook,
+    or a big GAP to the star, is the padded-positive tell (one watched dial inflated,
+    the others left honest) — invisible to the smooth-curve distribution score.
+    """
+    agreement, agreement_n = per_review_agreement(reviews)
+
     rec, rec_n = _pct(reviews, "recommendToFriend", {"POSITIVE"})
     ceo, ceo_n = _pct(reviews, "ceoApproval", {"APPROVE"})
     out, out_n = _pct(reviews, "businessOutlook", {"POSITIVE"})
@@ -234,11 +313,16 @@ def coherence(reviews, star_avg: float) -> dict:
     def gap(p):
         return None if (p is None or star_share is None) else round(p - star_share, 3)
 
+    rates = [p for p in (rec, ceo, out) if p is not None]
+    spread = round(max(rates) - min(rates), 3) if len(rates) >= 2 else None
+
     return {
+        "agreement": _rd(agreement), "agreementN": agreement_n,
         "starShare": round(star_share, 3) if star_share is not None else None,
         "recommendPositive": _rd(rec), "recommendN": rec_n, "recommendGap": gap(rec),
         "ceoApprove": _rd(ceo), "ceoN": ceo_n, "ceoGap": gap(ceo),
         "outlookPositive": _rd(out), "outlookN": out_n, "outlookGap": gap(out),
+        "spread": spread,
     }
 
 
@@ -369,6 +453,7 @@ def analyze(doc: dict) -> dict:
 
     jag = curve_jaggedness(hist)
     low = low_star_pct(hist)
+    two = two_star_pct(hist)
     low_confidence = total < MIN_REVIEWS    # too few reviews for the jaggedness curve to be trusted
 
     return {
@@ -381,7 +466,9 @@ def analyze(doc: dict) -> dict:
         "naturalness": {
             "jaggedness": _rd(jag),
             "lowStarPct": _rd(low),
-            "authenticity": _rd(authenticity(jag, low)),
+            "twoStarPct": _rd(two),
+            "distributionScore": _rd(distribution_score(jag), 1),
+            "authenticity": _rd(authenticity(jag, two), 1),
             "middleMassPct": _rd(middle_mass_pct(hist)),
             "lowConfidence": low_confidence,
             "_lowConfidenceNote": (f"< {MIN_REVIEWS} reviews — jaggedness unreliable"
@@ -408,11 +495,12 @@ def _fmt(x, pct=False, dash="—"):
     return f"{x:.0%}" if pct else f"{x}"
 
 
-# The two-number gut check, automated: high average AND low authenticity = the outlier.
-# Thresholds anchored on the two known points — SonarSource (★2.9 / 58.6, a fake) and
-# Ironclad (★4.5 / 20.4, a strong-but-young real). Tune as more real companies are scored.
-AUTH_CLEAN = 25      # at/below this the curve is clean (few low-stars or smooth)
-AUTH_DIRTY = 45      # at/above this it's the manipulated U-shape
+# The two-number gut check, automated: high average AND high authenticity = the outlier.
+# Authenticity now uses the Momus POPUP formula (HIGHER = better). Bands match the
+# extension: >10 Good ('reviews appear genuine'), >4 Fair, else Poor. Anchored on
+# Ironclad (★4.56 / auth 13.7) and SonarSource (★2.9 / auth 8.1).
+AUTH_GOOD = 10       # at/above this the curve reads genuine
+AUTH_FAIR = 4        # below this it clusters at extremes (Poor)
 HIGH_AVG = 4.4       # the magical-outlier average floor
 
 
@@ -421,12 +509,12 @@ def _auth_verdict(avg, auth, low_conf):
         return ""
     if low_conf:
         return "   ← too few reviews to trust; lean on coherence + keywords"
-    if avg >= HIGH_AVG and auth <= AUTH_CLEAN:
-        return "   ← ★ MAGICAL OUTLIER: high average + clean signature"
-    if auth >= AUTH_DIRTY:
-        return "   ← manipulated signature (U-shape / review-bombed)"
+    if avg >= HIGH_AVG and auth >= AUTH_GOOD:
+        return "   ← ★ MAGICAL OUTLIER: high average + genuine signature"
+    if auth < AUTH_FAIR:
+        return "   ← Poor: reviews cluster at extremes (gamed-looking)"
     if avg >= HIGH_AVG:
-        return "   ← high average, signature not fully clean (spiky but not negative)"
+        return "   ← high average, signature only Fair (some irregularity)"
     return ""
 
 
@@ -441,20 +529,23 @@ def report(a: dict) -> str:
     n = a["naturalness"]
     auth = n.get("authenticity")
     verdict = _auth_verdict(a.get("averageRating"), auth, n.get("lowConfidence"))
+    dist = n.get("distributionScore")
     L.append("")
     L.append(f"  ★ avg rating        {_fmt(a['averageRating'])}      (higher = better)")
-    L.append(f"  ⚖ authenticity      {_fmt(auth)}     (Momus jaggedness × low-star%; LOWER = better){verdict}")
+    L.append(f"  ⚖ authenticity      {_fmt(auth)}     (Momus 100/(jag×2★%); HIGHER = better){verdict}")
+    L.append(f"  ◈ distribution      {_fmt(dist)}     (Momus 100/jaggedness; HIGHER = smoother/more trustworthy)")
     h = a["distribution"]
     bars = "  ".join(f"{s}★ {h[s]}" for s in range(5, 0, -1))
-    L.append(f"  distribution        {bars}")
+    L.append(f"  histogram           {bars}")
 
     L.append("")
     flag = "  ⚠ LOW CONFIDENCE" if n.get("lowConfidence") else ""
-    L.append(f"  NATURALNESS (the authenticity score's parts){flag}")
+    L.append(f"  NATURALNESS (the two scores' parts){flag}")
     if n.get("lowConfidence"):
         L.append(f"    {n['_lowConfidenceNote']} — trust coherence + keyword sentiment instead")
     L.append(f"    jaggedness        {_fmt(n['jaggedness'])}   (curve SD; low=smooth/natural, high=jagged/gamed)")
     L.append(f"    low-star %        {_fmt(n['lowStarPct'], pct=True)}   (share of 1-2★)")
+    L.append(f"    two-star %        {_fmt(n['twoStarPct'], pct=True)}   (authenticity's penalty band)")
     L.append(f"    middle-mass %     {_fmt(n['middleMassPct'], pct=True)}   (share of 2-4★; honest base)")
 
     p = a["fivestarPanel"]
@@ -470,11 +561,14 @@ def report(a: dict) -> str:
     L.append(f"  WORD COUNT/★      {wc}   (short glowing 5★ vs wordy middle = padding)")
 
     c = a["coherence"]
+    spread = c.get("spread")
+    spread_flag = "   ⚠ WIDE — one dial inflated, others honest" if (spread is not None and spread > 0.15) else ""
     L.append("")
-    L.append("  COHERENCE (positive share vs star-share gap)")
+    L.append(f"  COHERENCE  agreement {_fmt(c.get('agreement'), pct=True)}   (per-review: does each star match its own dropdowns? higher=better, n={c.get('agreementN')})")
     L.append(f"    recommend +       {_fmt(c['recommendPositive'], pct=True)}   gap {_fmt(c['recommendGap'])}   (n={c['recommendN']})")
     L.append(f"    CEO approve       {_fmt(c['ceoApprove'], pct=True)}   gap {_fmt(c['ceoGap'])}   (n={c['ceoN']})")
     L.append(f"    outlook +         {_fmt(c['outlookPositive'], pct=True)}   gap {_fmt(c['outlookGap'])}   (n={c['outlookN']})")
+    L.append(f"    spread            {_fmt(spread, pct=True)}   (gap between the three rates; tight=corroborating){spread_flag}")
 
     k = a["keywords"]
     L.append("")
