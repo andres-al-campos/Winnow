@@ -207,6 +207,97 @@ def subrating_variance(reviews, star: int = 5):
 
 
 # --------------------------------------------------------------------------- #
+# cohort axis — the signals Glassdoor's per-reviewer metadata makes possible and
+# Momus (Google reviews) never could. Built ONLY on 100%-coverage fields
+# (isCurrentJob, lengthOfEmployment, date) so the headline trust read can't go null.
+# --------------------------------------------------------------------------- #
+
+def _avg_rating(reviews):
+    v = [r["ratingOverall"] for r in reviews if isinstance(r.get("ratingOverall"), (int, float))]
+    return mean(v) if v else None
+
+
+def leaver_gap(reviews) -> dict:
+    """Average rating from people who LEFT vs those still there (isCurrentJob, 100%).
+
+    Leavers always rate lower (you don't quit a place you love), so the baseline gap
+    is ~+1.0 to +1.3. The signal is the DEVIATION: an unusually wide gap = the average
+    is propped up by current staff (who face soft review pressure); an unusually narrow
+    gap = even the people who left still rate it high = the hardest number to fake.
+    Also splits leavers by tenure: long-tenure leavers who still rate high = left on
+    good terms, a strong sign. Momus could never compute this (no per-reviewer status).
+    """
+    cur = [r for r in reviews if r.get("isCurrentJob") is True]
+    ex = [r for r in reviews if r.get("isCurrentJob") is False]
+    cur_a, ex_a = _avg_rating(cur), _avg_rating(ex)
+    gap = round(cur_a - ex_a, 2) if (cur_a is not None and ex_a is not None) else None
+
+    # tenure split among leavers (lengthOfEmployment is 100%, in years; 0 = <1yr)
+    short = [r for r in ex if isinstance(r.get("lengthOfEmployment"), (int, float))
+             and r["lengthOfEmployment"] < 2]
+    long = [r for r in ex if isinstance(r.get("lengthOfEmployment"), (int, float))
+            and r["lengthOfEmployment"] >= 2]
+    return {
+        "currentAvg": _rd(cur_a, 2), "currentN": len(cur),
+        "exAvg": _rd(ex_a, 2), "exN": len(ex),
+        "gap": gap,
+        "shortLeaverAvg": _rd(_avg_rating(short), 2), "shortLeaverN": len(short),
+        "longLeaverAvg": _rd(_avg_rating(long), 2), "longLeaverN": len(long),
+    }
+
+
+def trajectory(reviews) -> dict:
+    """Is the company rising or sliding? Recent-half vs older-half average (date, 100%).
+
+    A single average is a lagging blend that hides direction — a 4.2 sliding from 4.7
+    and a 4.2 climbing from 3.8 read identically. Sort by date, split in half, compare.
+    Most companies trend slightly down as they mature (~-0.3 norm), so the signal is
+    the deviation: a steep drop is a collapse in progress; a RISE is rare and strong.
+    """
+    dated = sorted((r for r in reviews if r.get("date")), key=lambda r: r["date"])
+    if len(dated) < 10:
+        return {"trend": None, "olderAvg": None, "recentAvg": None, "_note": "too few dated reviews"}
+    h = len(dated) // 2
+    older_a, recent_a = _avg_rating(dated[:h]), _avg_rating(dated[h:])
+    trend = round(recent_a - older_a, 2) if (older_a is not None and recent_a is not None) else None
+    return {"trend": trend, "olderAvg": _rd(older_a, 2), "recentAvg": _rd(recent_a, 2)}
+
+
+def subrating_cohort_gap(reviews, min_n: int = 8) -> dict:
+    """Per-dimension current-vs-ex gap — where the leaver disagreement blows open.
+
+    For each of the 6 sub-ratings, how much higher do current staff rate it than
+    leavers? Names the wound: leadership/career gaps run widest (the subjective things
+    you only see clearly once you've left), comp/WLB narrowest (visible facts everyone
+    agrees on). On the 90%-coverage subRatings field, so GUARDED: returns sufficient=
+    False when either cohort has < min_n rated reviews for a dimension. Detail-only
+    (watchlist), never headline.
+    """
+    cur = [r for r in reviews if r.get("isCurrentJob") is True]
+    ex = [r for r in reviews if r.get("isCurrentJob") is False]
+
+    def sub_avg(rs, key):
+        v = [(r.get("subRatings") or {}).get(key) for r in rs]
+        v = [x for x in v if isinstance(x, (int, float))]
+        return (mean(v), len(v)) if v else (None, 0)
+
+    gaps, widest = {}, None
+    for key in _SUB_KEYS:
+        ca, cn = sub_avg(cur, key)
+        ea, en = sub_avg(ex, key)
+        if ca is None or ea is None or cn < min_n or en < min_n:
+            gaps[key] = None
+            continue
+        g = round(ca - ea, 2)
+        gaps[key] = g
+        if widest is None or g > gaps[widest]:
+            widest = key
+    sufficient = any(v is not None for v in gaps.values())
+    return {"gaps": gaps, "widest": widest, "sufficient": sufficient,
+            "exN": len(ex), "currentN": len(cur)}
+
+
+# --------------------------------------------------------------------------- #
 # word-count tell
 # --------------------------------------------------------------------------- #
 
@@ -482,6 +573,9 @@ def analyze(doc: dict) -> dict:
         "wordCountByStar": avg_word_count_by_star(reviews),
         "coherence": coherence(reviews, star_avg),
         "keywords": keyword_axis(reviews),
+        "leaverGap": leaver_gap(reviews),
+        "trajectory": trajectory(reviews),
+        "subratingCohortGap": subrating_cohort_gap(reviews),
     }
 
 
@@ -544,6 +638,27 @@ def report(a: dict) -> str:
     L.append(f"  ★ avg rating        {_fmt(a['averageRating'])}      (higher = better){verdict}")
     L.append(f"  👍 recommend         {_fmt(rec, pct=True)}     (would-recommend rate; spread {_fmt(spread, pct=True)} between the 3 dials)")
     L.append(f"  🟢 keywords          {k['compositeGreen']} green     (salient topics colored by reviewer star)")
+
+    # TRUST LINE — can I believe this average? The cohort signals on 100%-coverage
+    # fields: what leavers say vs current staff, and which way the rating is moving.
+    lg = a["leaverGap"]
+    tj = a["trajectory"]
+    trend = tj.get("trend")
+    if trend is None:
+        traj_str = "—"
+    else:
+        arrow = ("↑↑" if trend > 0.3 else "↑" if trend > 0.1 else
+                 "↓↓" if trend < -0.3 else "↓" if trend < -0.1 else "→")
+        traj_str = f"{trend:+.2f} {arrow}  ({_fmt(tj.get('olderAvg'))} → {_fmt(tj.get('recentAvg'))})"
+    traj_flag = "   ⚠ SLIDING" if (trend is not None and trend < -0.6) else (
+        "   ★ RISING" if (trend is not None and trend > 0.1) else "")
+    gap = lg.get("gap")
+    gap_flag = ("   ⚠ propped by current staff" if (gap is not None and gap > 1.5) else
+                "   ★ leavers still rate it high" if (gap is not None and gap < 1.0) else "")
+    L.append(f"  🚪 leavers say       {_fmt(lg.get('exAvg'))} vs {_fmt(lg.get('currentAvg'))} current   "
+             f"(gap {_fmt(gap)}; n={lg.get('exN')} left){gap_flag}")
+    L.append(f"  📈 trajectory        {traj_str}{traj_flag}")
+
     h = a["distribution"]
     bars = "  ".join(f"{s}★ {h[s]}" for s in range(5, 0, -1))
     L.append(f"  histogram           {bars}")
@@ -590,6 +705,23 @@ def report(a: dict) -> str:
         mark = {"green": "●", "red": "●", "neutral": "○"}[t["color"]]
         L.append(f"    {mark} {t['term']:16s} {_fmt(t['greenShare'], pct=True):>4}  "
                  f"hi={t['hi']:<3} lo={t['lo']:<3}  in-pros {_fmt(t['prosShare'], pct=True):>4}  {t['color']}")
+
+    # Sub-rating cohort gap — the nuanced "what do leavers disagree about" detail.
+    # Guarded on the 90%-coverage subRatings field; watchlist-grade, not headline.
+    sg = a["subratingCohortGap"]
+    L.append("")
+    if not sg.get("sufficient"):
+        L.append(f"  SUB-RATING COHORT GAP   — too few sub-rated reviews per cohort to judge")
+    else:
+        widest = sg.get("widest")
+        L.append(f"  SUB-RATING COHORT GAP (current minus ex; widest = what leavers most disagree on)")
+        _SHORT = {"workLifeBalance": "work-life bal", "cultureAndValues": "culture",
+                  "careerOpportunities": "career growth", "compensationAndBenefits": "compensation",
+                  "seniorLeadership": "leadership", "diversityAndInclusion": "diversity"}
+        for key in _SUB_KEYS:
+            g = sg["gaps"].get(key)
+            star = "  ← widest" if key == widest else ""
+            L.append(f"    {_SHORT[key]:<14} {_fmt(g):>6}{star}")
     return "\n".join(L)
 
 
