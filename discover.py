@@ -48,6 +48,12 @@ LOCATION_URL = f"{BASE}/findPopularLocationAjax.htm"
 AUSTIN_LOCATION_ID = 1139761          # Austin, TX (US) — confirmed; locationType "C"/"CITY"
 DUNBAR = 150                          # below this, flag the analysis as low-confidence
 
+# Stage A throttle recovery (deep national sweeps WILL get blocked — Glassdoor serves a non-JSON
+# body under load). Mirror winnow.py: re-bootstrap + back off + retry the same page, then give up
+# on that keyword rather than crash the sweep.
+STAGE_A_THROTTLE_RETRIES = 3
+STAGE_A_THROTTLE_PAUSE = 20           # seconds, multiplied by attempt number
+
 # The three Glassdoor size bands that overlap the 100-1000 target. Glassdoor's exact strings.
 KEEP_BANDS = {"51 to 200", "201 to 500", "501 to 1000"}
 ALL_BANDS = ["1 to 50", "51 to 200", "201 to 500", "501 to 1000",
@@ -135,18 +141,32 @@ def stage_a(s, keyword: str, location_id: int | None, pages: int,
     known_today = known_today or set()
     employers: dict[int, str] = {}
     total = None
-    for pg in range(1, pages + 1):
-        payload = {
-            "keyword": keyword,
-            "numJobsToShow": 30,
-            "pageNumber": pg,
-            "filterParams": [],
-        }
+    pg = 1
+    throttles = 0
+    while pg <= pages:
+        payload = {"keyword": keyword, "numJobsToShow": 30, "pageNumber": pg, "filterParams": []}
         if location_id is not None:
             payload["locationId"] = location_id
             payload["locationType"] = "CITY"
-        r = s.post(JOBS_URL, json=payload, timeout=25)
-        jl = winnow._json(r)["data"]["jobListings"]
+        try:
+            jl = _job_page(s, payload)
+        except _Throttled as t:
+            # Malformed/empty body before the real end = throttle (like winnow.py). Re-bootstrap +
+            # back off, retry the SAME page. Give up on THIS keyword after a few — never crash the
+            # whole sweep, and keep every employer harvested so far.
+            if throttles >= STAGE_A_THROTTLE_RETRIES:
+                if verbose:
+                    print(f"  page {pg}: still throttled after {throttles} retries ({t}); "
+                          f"stopping '{keyword}' early (kept {len(employers)} employers)")
+                break
+            throttles += 1
+            wait = STAGE_A_THROTTLE_PAUSE * throttles
+            if verbose:
+                print(f"  page {pg}: suspected throttle ({t}); re-bootstrap + retry in {wait}s "
+                      f"({throttles}/{STAGE_A_THROTTLE_RETRIES})")
+            time.sleep(wait)
+            s = winnow.new_session()
+            continue
         if jl is None:             # exhausted (null + errors block) — genuinely no more results
             if verbose:
                 print(f"  page {pg}: end of results (jobListings=null)")
@@ -168,11 +188,32 @@ def stage_a(s, keyword: str, location_id: int | None, pages: int,
             print(f"  page {pg}: {len(listings)} listings | {len(employers)} new employers so far")
         if not listings:
             break
+        pg += 1
         time.sleep(1.2)
     if verbose:
         scope = f"loc {location_id}" if location_id is not None else "nationwide"
         print(f"  total '{keyword}' jobs ({scope}): {total}")
     return employers
+
+
+class _Throttled(Exception):
+    """A jobs page came back unparseable / not the expected shape before the real end of results —
+    treated as a throttle (back off + re-bootstrap + retry), not a crash."""
+
+
+def _job_page(s, payload: dict):
+    """One jobs-search POST. Returns the jobListings object, or None for a genuine end-of-results
+    (data.jobListings=null + errors). Raises _Throttled on a non-JSON / malformed body (the silent
+    block Glassdoor serves under load), so the caller can recover instead of crashing the sweep."""
+    r = s.post(JOBS_URL, json=payload, timeout=25)
+    try:
+        body = winnow._json(r)
+    except Exception as e:
+        raise _Throttled(f"HTTP {getattr(r, 'status_code', '?')}, unparseable body") from e
+    data = body.get("data")
+    if not isinstance(data, dict) or "jobListings" not in data:
+        raise _Throttled(f"HTTP {getattr(r, 'status_code', '?')}, no data.jobListings")
+    return data["jobListings"]      # may be None (genuine end) — caller distinguishes
 
 
 def _role_from_listing(header: dict, job: dict) -> dict:
