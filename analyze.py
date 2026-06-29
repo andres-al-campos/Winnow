@@ -37,6 +37,25 @@ from statistics import mean, pstdev
 DATA_DIR = Path("data")
 ANALYSIS_DIR = Path("analysis")
 
+# Analysis thresholds come from the shared filter file (ref/filter.json), so discovery and analysis
+# agree on what counts. min_reviews: below it, the naturalness/jaggedness axis is low-confidence.
+# max_reviews: analyze only the most-recent N (fetch is newest-first → current signature + bounded).
+FILTER_FILE = Path(__file__).parent / "ref" / "filter.json"
+_ANALYSIS_DEFAULTS = {"min_reviews": 50, "max_reviews": 350}
+
+
+def load_analysis_filter(path: Path = FILTER_FILE) -> dict:
+    cfg = dict(_ANALYSIS_DEFAULTS)
+    if path.exists():
+        cfg.update({k: v for k, v in json.loads(path.read_text()).get("analysis", {}).items()
+                    if not k.startswith("_")})
+    return cfg
+
+
+FILTER = load_analysis_filter()
+MIN_REVIEWS = FILTER["min_reviews"]
+MAX_REVIEWS = FILTER["max_reviews"]
+
 
 # --------------------------------------------------------------------------- #
 # distribution math (ported from Momus analyze.js)
@@ -326,19 +345,33 @@ def analyze(doc: dict) -> dict:
             f"Re-run winnow.py without --max-pages to collect the full set, then retry."
         )
 
-    reviews = doc.get("reviews") or []
+    all_reviews = doc.get("reviews") or []
+    # Cap to the most-recent MAX_REVIEWS: the current signature, and bounded so a huge company
+    # doesn't drown the curve in stale years-old reviews. winnow.py collects newest-first, but
+    # sort defensively by date desc in case the file isn't ordered.
+    capped = False
+    if MAX_REVIEWS and len(all_reviews) > MAX_REVIEWS:
+        reviews = sorted(all_reviews, key=lambda r: r.get("date") or "", reverse=True)[:MAX_REVIEWS]
+        capped = True
+    else:
+        reviews = all_reviews
+
     hist = histogram(reviews)
     total = sum(hist.values())
     star_avg = (doc.get("stats") or {}).get("averageRating")
-    if star_avg is None and total:
+    if (star_avg is None or capped) and total:
+        # recompute over the analyzed window when we capped (the file-level avg covers all reviews)
         star_avg = round(sum(s * c for s, c in hist.items()) / total, 2)
 
     jag = curve_jaggedness(hist)
     low = low_star_pct(hist)
+    low_confidence = total < MIN_REVIEWS    # too few reviews for the jaggedness curve to be trusted
 
     return {
         "company": doc.get("company"),
         "reviewCount": total,
+        "totalAvailable": len(all_reviews),
+        "analyzedWindow": MAX_REVIEWS if capped else None,
         "averageRating": star_avg,
         "distribution": hist,
         "naturalness": {
@@ -346,6 +379,9 @@ def analyze(doc: dict) -> dict:
             "lowStarPct": _rd(low),
             "authenticity": _rd(authenticity(jag, low)),
             "middleMassPct": _rd(middle_mass_pct(hist)),
+            "lowConfidence": low_confidence,
+            "_lowConfidenceNote": (f"< {MIN_REVIEWS} reviews — jaggedness unreliable"
+                                   if low_confidence else None),
         },
         "fivestarPanel": {
             "clusteringCV": _rd(clustering_cv(reviews)),
@@ -372,14 +408,18 @@ def report(a: dict) -> str:
     L = []
     co = a.get("company")
     name = (co.get("name") if isinstance(co, dict) else co) or "?"
-    L.append(f"{name}  —  {a['reviewCount']} reviews, avg ★{_fmt(a['averageRating'])}")
+    window = f" (most-recent {a['analyzedWindow']} of {a['totalAvailable']})" if a.get("analyzedWindow") else ""
+    L.append(f"{name}  —  {a['reviewCount']} reviews{window}, avg ★{_fmt(a['averageRating'])}")
     h = a["distribution"]
     bars = "  ".join(f"{s}★ {h[s]}" for s in range(5, 0, -1))
     L.append(f"  distribution   {bars}")
 
     n = a["naturalness"]
     L.append("")
-    L.append("  NATURALNESS")
+    flag = "  ⚠ LOW CONFIDENCE" if n.get("lowConfidence") else ""
+    L.append(f"  NATURALNESS{flag}")
+    if n.get("lowConfidence"):
+        L.append(f"    {n['_lowConfidenceNote']} — trust coherence + keyword sentiment instead")
     L.append(f"    jaggedness        {_fmt(n['jaggedness'])}   (curve SD; low=smooth/natural, high=jagged/gamed)")
     L.append(f"    low-star %        {_fmt(n['lowStarPct'], pct=True)}   (share of 1-2★)")
     L.append(f"    authenticity      {_fmt(n['authenticity'])}   (jaggedness × low-star; high=manipulated AND negative)")

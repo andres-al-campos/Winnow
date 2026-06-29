@@ -45,6 +45,36 @@ BASE = winnow.BASE
 JOBS_URL = f"{BASE}/job-search-next/bff/jobSearchResultsQuery"
 LOCATION_URL = f"{BASE}/findPopularLocationAjax.htm"
 
+# THE filter — single source of truth for discovery + analysis (ref/filter.json). Defines what a
+# candidate IS (size bands, geo, sort, excluded industries) and the analysis thresholds. Edit the
+# file, not the code. Loaded once; CLI flags override per-run. Falls back to baked-in defaults if
+# the file is missing so the module still imports.
+FILTER_FILE = Path(__file__).parent / "ref" / "filter.json"
+_FILTER_DEFAULTS = {
+    "discovery": {"size_bands": ["51 to 200", "201 to 500", "501 to 1000"],
+                  "us_only": True, "tz_max_offset": 0, "sort": "rating"},
+    "analysis": {"min_reviews": 50, "max_reviews": 350},
+    "exclude_industries": [],
+}
+
+
+def load_filter(path: Path = FILTER_FILE) -> dict:
+    """The whole filter config. Missing file → baked-in defaults (filter effectively off for industries)."""
+    if not path.exists():
+        return _FILTER_DEFAULTS
+    cfg = json.loads(path.read_text())
+    # shallow-merge so a partial file still gets every key
+    out = {k: dict(v) if isinstance(v, dict) else v for k, v in _FILTER_DEFAULTS.items()}
+    for k, v in cfg.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k].update(v)
+        else:
+            out[k] = v
+    return out
+
+
+FILTER = load_filter()
+
 AUSTIN_LOCATION_ID = 1139761          # Austin, TX (US) — confirmed; locationType "C"/"CITY"
 DUNBAR = 150                          # below this, flag the analysis as low-confidence
 
@@ -54,8 +84,8 @@ DUNBAR = 150                          # below this, flag the analysis as low-con
 STAGE_A_THROTTLE_RETRIES = 3
 STAGE_A_THROTTLE_PAUSE = 20           # seconds, multiplied by attempt number
 
-# The three Glassdoor size bands that overlap the 100-1000 target. Glassdoor's exact strings.
-KEEP_BANDS = {"51 to 200", "201 to 500", "501 to 1000"}
+# The Glassdoor size bands that overlap the target. From the filter file (ref/filter.json).
+KEEP_BANDS = set(FILTER["discovery"]["size_bands"])
 ALL_BANDS = ["1 to 50", "51 to 200", "201 to 500", "501 to 1000",
              "1001 to 5000", "5001 to 10000", "10000+"]
 
@@ -293,17 +323,12 @@ _GRAPH_QUERY = (
 GRAPH_IN_BAND = {f"{b} Employees" for b in KEEP_BANDS}   # exact `size` strings we keep
 
 # Industries to skip during discovery (services/extrovert-heavy, legal, marketing, defense,
-# gov-embedded, healthcare, gambling — see ref/exclude_industries.json for the rules). This is a
-# SOFT crawl-budget bias, not a verdict: a stellar company in an excluded sector is still a find,
+# gov-embedded, healthcare, gambling — see ref/filter.json for the rules). This is a SOFT
+# crawl-budget bias, not a verdict: a stellar company in an excluded sector is still a find,
 # so the gate logs to the ledger and can be turned off with --no-industry-filter.
-_EXCLUDE_FILE = Path(__file__).parent / "ref" / "exclude_industries.json"
-
-
-def load_excluded_industries(path: Path = _EXCLUDE_FILE) -> set[str]:
-    """Industry labels to skip in discovery. Empty set if the file is missing (filter off)."""
-    if not path.exists():
-        return set()
-    return set(json.loads(path.read_text()).get("exclude_labels", []))
+def load_excluded_industries() -> set[str]:
+    """Industry labels to skip in discovery, from the filter file."""
+    return set(FILTER.get("exclude_industries", []))
 
 
 def graph_search(s, page: int, lo: int = 51, hi: int = 1000) -> dict:
@@ -821,13 +846,16 @@ def main():
                     help="Checkpoint order: 'reviews' (most-to-judge first), 'tz' (HQ timezone, "
                          "earlier/west of Central first; unknown HQ last), or 'rating' (overall "
                          "star, high first). Default: 'rating' for --graph, else 'reviews'.")
-    ap.add_argument("--us-only", action="store_true",
+    ap.add_argument("--us-only", action="store_true", default=None,
                     help="Drop companies with a known-foreign HQ. Unknown/unresolved HQs get the "
-                         "benefit of the doubt and are KEPT.")
+                         "benefit of the doubt and are KEPT. For --graph, defaults from ref/filter.json "
+                         "(discovery.us_only); pass --no-us-only to override.")
+    ap.add_argument("--no-us-only", action="store_false", dest="us_only",
+                    help="Override the filter file: keep known-foreign HQs too.")
     ap.add_argument("--tz-max-offset", type=int, default=None, metavar="N",
                     help="Keep only US HQs at most N hours EAST of Central (offset <= N). "
-                         "0 = Central or west, no east coast; +1 = through Eastern. "
-                         "Unknown-HQ companies are KEPT (benefit of the doubt).")
+                         "0 = Central or west, no east coast; +1 = through Eastern. Unknown-HQ kept. "
+                         "For --graph, defaults from ref/filter.json (discovery.tz_max_offset).")
     ap.add_argument("--pages", type=int, default=None, metavar="N",
                     help="Hard ceiling on pages to scan. Jobs path: 30 listings/page (default 5). "
                          "Graph path: 10 companies/page — defaults high enough that --limit drives, "
@@ -844,13 +872,23 @@ def main():
                          "code off the free HQ field. One POST = 10 companies WITH ratings, no "
                          "per-company fetch. --pages bounds the crawl (10 companies/page).")
     ap.add_argument("--no-industry-filter", action="store_true",
-                    help="Disable the discovery industry exclude list (ref/exclude_industries.json). "
+                    help="Disable the discovery industry exclude list (ref/filter.json). "
                          "By default --graph skips services/legal/marketing/defense/healthcare/etc. "
                          "to spend crawl budget on the target pool.")
     args = ap.parse_args()
 
-    if args.sort is None:                       # mode-aware default
-        args.sort = "rating" if args.graph else "reviews"
+    # Graph mode takes its standing defaults from the filter file; flags still override (a passed
+    # --sort / --no-us-only / --tz-max-offset wins). The jobs path keeps its original behavior.
+    disc = FILTER["discovery"]
+    if args.sort is None:
+        args.sort = disc.get("sort", "rating") if args.graph else "reviews"
+    if args.graph:
+        if args.us_only is None:
+            args.us_only = disc.get("us_only", False)
+        if args.tz_max_offset is None:
+            args.tz_max_offset = disc.get("tz_max_offset")
+    else:
+        args.us_only = bool(args.us_only)       # None → False for the jobs path
     if args.pages is None:
         # Jobs path: 5 pages (150 listings) is plenty. Graph path: let --limit drive — size the page
         # ceiling generously from the keeper target (10 cards/page, ~50% survive size+geo gates), so
