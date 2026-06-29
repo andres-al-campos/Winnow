@@ -296,9 +296,20 @@ def normalize_review(rv: dict) -> dict:
 # the paginator — the heart of Winnow (SPEC §6)
 # --------------------------------------------------------------------------- #
 
+class TooFewReviews(Exception):
+    """Company is below the review floor — known from page 1's filteredReviewsCount,
+    so we abort after ONE request instead of wasting a full scrape on thin data.
+    Carries the count so the caller can log/skip it."""
+    def __init__(self, count, floor):
+        super().__init__(f"{count} reviews < floor {floor}")
+        self.count = count
+        self.floor = floor
+
+
 def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
             max_pages: int | None = None, verbose: bool = True,
-            retry: int = 0, on_event=None, cap_reviews: int | None = None) -> dict:
+            retry: int = 0, on_event=None, cap_reviews: int | None = None,
+            min_reviews: int | None = None) -> dict:
     """Paginate all reviews with reviewId dedup, completeness proof, throttle/resume.
 
     cap_reviews: stop once we have at least this many of the NEWEST reviews. Reviews come
@@ -306,6 +317,10 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
     at MAX_REVIEWS anyway), and skips the long tail — a huge company's old reviews cost
     rate-limit budget but don't move the metrics (they converge by ~350; see QUESTIONS.md).
     A cap stop is COMPLETE-for-analysis, unlike the smoke-test max_pages which is partial.
+
+    min_reviews: if page 1 reports fewer than this, raise TooFewReviews immediately — a thin
+    company costs 1 request, not ~5. Lets a batch spend its rate-limit budget on review-rich
+    companies first (highest-quality data banked first when scrape time is the bottleneck).
 
     Returns {"reviews": [...raw...], "block": <page-1 employerReviews>,
              "collection": {...self-report...}}.
@@ -383,6 +398,9 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
             expected = block.get("filteredReviewsCount") or block.get("allReviewsCount")
             api_pages = block.get("numberOfPages")
             log(f"  expected ~{expected} reviews across ~{api_pages} pages")
+            # Review-floor gate: bail after this one request if the company is too thin.
+            if min_reviews and expected is not None and expected < min_reviews:
+                raise TooFewReviews(expected, min_reviews)
 
         # persist raw before parsing, so a later-found field can be re-parsed without re-scraping
         (RAW_DIR / f"{employer_id}_p{page}.json").write_text(json.dumps(block))

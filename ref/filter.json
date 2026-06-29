@@ -15,10 +15,12 @@
     "_sort_note": "rating | reviews \u2014 how candidates.json is ordered locally."
   },
   "analysis": {
-    "min_reviews": 50,
-    "_min_reviews_note": "Below this, the naturalness/jaggedness axis is flagged low-confidence (too few reviews for a smooth curve). Coherence + keyword sentiment still score.",
+    "min_reviews": 150,
+    "_min_reviews_note": "Post-scrape floor: companies below this are flagged low-confidence (too few reviews for stable leaver-gap/trajectory — subset sweep shows signals still drift under ~150). Raised 50->150 since review count can't be filtered at discovery (null until scraped) and tracks SIZE not rating; the size sweet-spot (201-500) caps review volume, so the floor does the quality gating instead. ~84% of scraped companies pass.",
     "max_reviews": 350,
-    "_max_reviews_note": "Analyze only the most-recent N reviews (fetch is newest-first, so this = current signature + avoids rate-limit on huge companies). null = no cap."
+    "_max_reviews_note": "Analyze only the most-recent N reviews for the HEADLINE signature (fetch is newest-first). Metrics converge by ~350 (subset sweep); below ~300 leaver-gap/trajectory still drift. null = no cap.",
+    "scrape_cap": 700,
+    "_scrape_cap_note": "Scrape this many newest reviews per company (>= max_reviews). The recent headline uses max_reviews; the LIFETIME trajectory uses the full scraped set, so this needs depth for the long-arc fit. 700 covers ~10-15yr for most companies; the ~6 ultra-high-volume giants (busy universities) still get a truncated lifetime but keep every other signal. null = scrape full history (slow on giants)."
   },
   "exclude_industries": [
     "Legal",

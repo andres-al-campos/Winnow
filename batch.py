@@ -74,22 +74,36 @@ def scraped_path(employer_id: int) -> Path:
 # Scrape this many of the NEWEST reviews per company — a margin over the analysis window
 # (analyze caps at max_reviews=350; metrics converge by ~350, so the older tail is wasted
 # rate-limit budget). Reno: 1121 reviews / 426s -> ~400 / ~90s with identical scores.
-SCRAPE_CAP = (analyze.MAX_REVIEWS or 350) + 50
+# Newest reviews to scrape per company, from ref/filter.json (analysis.scrape_cap).
+# >= max_reviews: the recent headline uses max_reviews; lifetime trajectory uses the full
+# scraped set, so this carries the depth for the long-arc fit. None = scrape full history.
+SCRAPE_CAP = analyze.FILTER.get("scrape_cap", (analyze.MAX_REVIEWS or 350) + 50)
+REVIEW_FLOOR = analyze.MIN_REVIEWS    # skip thin companies after 1 request, not a full scrape
+
+
+class SkippedThin(Exception):
+    """Company fell below the review floor on page 1 — scraped 1 request, skipped."""
+    def __init__(self, count):
+        super().__init__(f"{count} reviews")
+        self.count = count
 
 
 def scrape_one(s, employer_id: int, name: str, retry: int, on_event=None) -> Path | None:
     """Scrape one company to data/employer-<id>.json (reusing winnow's pieces).
     Returns the path on a complete scrape, None on failure (logged, not raised —
-    one bad company shouldn't sink the batch)."""
+    one bad company shouldn't sink the batch). Raises SkippedThin if below the floor."""
     out = scraped_path(employer_id)
     if out.exists():
         return out
     try:
         dpid = winnow.resolve_dynamic_profile_id(s, employer_id, name)
         result = winnow.collect(s, employer_id, dpid, retry=retry, verbose=False,
-                                on_event=on_event, cap_reviews=SCRAPE_CAP)
+                                on_event=on_event, cap_reviews=SCRAPE_CAP,
+                                min_reviews=REVIEW_FLOOR)
     except winnow.RateLimited:
         raise   # let the caller decide; retries are exhausted inside collect
+    except winnow.TooFewReviews as e:
+        raise SkippedThin(e.count)   # 1-request skip; caller logs + moves on
     except Exception as e:
         print(f"    ✗ scrape failed: {type(e).__name__}: {str(e)[:120]}")
         return None
@@ -363,6 +377,7 @@ def main():
 
     rows = []
     scraped_this_run = 0
+    skipped_thin = 0
     for i, e in enumerate(cands, 1):
         eid = e["employerId"]
         name = e.get("name") or f"employer-{eid}"
@@ -397,6 +412,12 @@ def main():
             status(state="STOPPED_RATE_LIMIT", i=i, total=total, company=name,
                    scraped_this_run=scraped_this_run)
             break
+        except SkippedThin as e:
+            skipped_thin += 1
+            log(f"    ⊘ skipped: {e.count} reviews < {REVIEW_FLOOR} floor (1 request)")
+            if i < total:
+                time.sleep(random.uniform(GAP_MIN, GAP_MAX))
+            continue
         if path:
             if not existed:
                 scraped_this_run += 1
@@ -409,7 +430,10 @@ def main():
             time.sleep(random.uniform(GAP_MIN, GAP_MAX))
 
     status(state="done", total=total, scraped_this_run=scraped_this_run,
+           skipped_thin=skipped_thin,
            on_disk=len(list(DATA_DIR.glob("employer-*.json"))))
+    if skipped_thin:
+        log(f"skipped {skipped_thin} thin companies (<{REVIEW_FLOOR} reviews, 1 request each)")
 
     # Always (re)build the full table from everything on disk, not just this run's rows,
     # so a resumed/partial batch still emits the complete picture.
