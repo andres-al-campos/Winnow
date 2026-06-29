@@ -97,15 +97,19 @@ def low_star_pct(hist: dict) -> float:
 
 
 def authenticity(jaggedness, low_pct: float):
-    """jaggedness x low-star% — penalized only when BOTH manipulated AND negative.
+    """The Momus authenticity score (analyze.js `authLowStar`): jaggedness × low-star%,
+    in PERCENTAGE POINTS to match Momus's scale (×100, so values run ~0 to ~60+).
 
-    A smooth curve with few 1-stars scores great; this is the magical-outlier
-    test as a PRODUCT, not two gates. Higher = more suspicious. None if the curve
-    was too sparse to judge.
+    LOWER = better. Penalized only when BOTH manipulated (jagged curve) AND negative
+    (many low stars) — a smooth curve with few 1-stars scores near zero. This is the
+    magical-outlier test as a PRODUCT, not two gates. Paired with the star average it
+    IS the two-number gut check: high average + low authenticity score = the outlier.
+    None if the curve was too sparse to judge. Reference: SonarSource (manipulated 2.9)
+    = 58.6; Ironclad (4.5) = 20.4.
     """
     if jaggedness is None:
         return None
-    return jaggedness * low_pct
+    return jaggedness * low_pct * 100
 
 
 def middle_mass_pct(hist: dict) -> float:
@@ -404,25 +408,53 @@ def _fmt(x, pct=False, dash="—"):
     return f"{x:.0%}" if pct else f"{x}"
 
 
+# The two-number gut check, automated: high average AND low authenticity = the outlier.
+# Thresholds anchored on the two known points — SonarSource (★2.9 / 58.6, a fake) and
+# Ironclad (★4.5 / 20.4, a strong-but-young real). Tune as more real companies are scored.
+AUTH_CLEAN = 25      # at/below this the curve is clean (few low-stars or smooth)
+AUTH_DIRTY = 45      # at/above this it's the manipulated U-shape
+HIGH_AVG = 4.4       # the magical-outlier average floor
+
+
+def _auth_verdict(avg, auth, low_conf):
+    if auth is None or avg is None:
+        return ""
+    if low_conf:
+        return "   ← too few reviews to trust; lean on coherence + keywords"
+    if avg >= HIGH_AVG and auth <= AUTH_CLEAN:
+        return "   ← ★ MAGICAL OUTLIER: high average + clean signature"
+    if auth >= AUTH_DIRTY:
+        return "   ← manipulated signature (U-shape / review-bombed)"
+    if avg >= HIGH_AVG:
+        return "   ← high average, signature not fully clean (spiky but not negative)"
+    return ""
+
+
 def report(a: dict) -> str:
     L = []
     co = a.get("company")
     name = (co.get("name") if isinstance(co, dict) else co) or "?"
     window = f" (most-recent {a['analyzedWindow']} of {a['totalAvailable']})" if a.get("analyzedWindow") else ""
-    L.append(f"{name}  —  {a['reviewCount']} reviews{window}, avg ★{_fmt(a['averageRating'])}")
+    L.append(f"{name}  —  {a['reviewCount']} reviews{window}")
+
+    # The two-number gut check, up top: high average + LOW authenticity score = the outlier.
+    n = a["naturalness"]
+    auth = n.get("authenticity")
+    verdict = _auth_verdict(a.get("averageRating"), auth, n.get("lowConfidence"))
+    L.append("")
+    L.append(f"  ★ avg rating        {_fmt(a['averageRating'])}      (higher = better)")
+    L.append(f"  ⚖ authenticity      {_fmt(auth)}     (Momus jaggedness × low-star%; LOWER = better){verdict}")
     h = a["distribution"]
     bars = "  ".join(f"{s}★ {h[s]}" for s in range(5, 0, -1))
-    L.append(f"  distribution   {bars}")
+    L.append(f"  distribution        {bars}")
 
-    n = a["naturalness"]
     L.append("")
     flag = "  ⚠ LOW CONFIDENCE" if n.get("lowConfidence") else ""
-    L.append(f"  NATURALNESS{flag}")
+    L.append(f"  NATURALNESS (the authenticity score's parts){flag}")
     if n.get("lowConfidence"):
         L.append(f"    {n['_lowConfidenceNote']} — trust coherence + keyword sentiment instead")
     L.append(f"    jaggedness        {_fmt(n['jaggedness'])}   (curve SD; low=smooth/natural, high=jagged/gamed)")
     L.append(f"    low-star %        {_fmt(n['lowStarPct'], pct=True)}   (share of 1-2★)")
-    L.append(f"    authenticity      {_fmt(n['authenticity'])}   (jaggedness × low-star; high=manipulated AND negative)")
     L.append(f"    middle-mass %     {_fmt(n['middleMassPct'], pct=True)}   (share of 2-4★; honest base)")
 
     p = a["fivestarPanel"]
