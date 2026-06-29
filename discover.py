@@ -292,6 +292,19 @@ _GRAPH_QUERY = (
 
 GRAPH_IN_BAND = {f"{b} Employees" for b in KEEP_BANDS}   # exact `size` strings we keep
 
+# Industries to skip during discovery (services/extrovert-heavy, legal, marketing, defense,
+# gov-embedded, healthcare, gambling — see ref/exclude_industries.json for the rules). This is a
+# SOFT crawl-budget bias, not a verdict: a stellar company in an excluded sector is still a find,
+# so the gate logs to the ledger and can be turned off with --no-industry-filter.
+_EXCLUDE_FILE = Path(__file__).parent / "ref" / "exclude_industries.json"
+
+
+def load_excluded_industries(path: Path = _EXCLUDE_FILE) -> set[str]:
+    """Industry labels to skip in discovery. Empty set if the file is missing (filter off)."""
+    if not path.exists():
+        return set()
+    return set(json.loads(path.read_text()).get("exclude_labels", []))
+
 
 def graph_search(s, page: int, lo: int = 51, hi: int = 1000) -> dict:
     """One EmployerSearchRG POST → the raw employerSearchRG block (employerResults +
@@ -349,7 +362,8 @@ def _graph_candidate(emp: dict) -> dict:
 def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False,
                   tz_max_offset: int | None = None, known: set[int] | None = None,
                   ledger: dict | None = None, today: str | None = None,
-                  ignore_set: dict | None = None, verbose=True) -> list[dict]:
+                  ignore_set: dict | None = None, excluded: set[str] | None = None,
+                  verbose=True) -> list[dict]:
     """Walk the company directory, gate each card in code, accumulate keepers.
 
     Server already filtered size to 51-1000 (soft — it leaks ~20% out-of-band, so we re-check the
@@ -361,9 +375,10 @@ def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False
     skip ids already gated today / permanently ignored. Throttle-resilient: back off + re-bootstrap
     + retry the same page, like the jobs sweep."""
     known = known or set()
+    excluded = excluded or set()
     ignore_ids = {int(k) for k in ignore_set} if ignore_set else set()
     candidates: list[dict] = []
-    seen = scanned = leaked = 0
+    seen = scanned = leaked = excluded_n = 0
     kept_count = throttles = 0
     pg = 1
     while pg <= pages:
@@ -402,6 +417,18 @@ def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False
             # check IS the "exclude if no employee count" gate (Unknown/null fails it).
             if emp.get("size") not in GRAPH_IN_BAND:
                 leaked += 1
+                continue
+            # Soft industry filter: skip excluded sectors to spend crawl budget on the target pool.
+            # Logged to the ledger (not the permanent ignore list — it's a preference, not structural).
+            industry = (emp.get("primaryIndustry") or {}).get("industryName")
+            if industry in excluded:
+                excluded_n += 1
+                if verbose:
+                    print(f"  [drop-sector] E{eid} {emp.get('shortName'):<38} ({industry})")
+                if ledger is not None and today is not None:
+                    ledger[str(eid)] = {"name": emp.get("shortName"), "gatedOn": today,
+                                        "kept": False, "reason": "industry", "industry": industry,
+                                        "source": "graph"}
                 continue
             scanned += 1
             cand = _graph_candidate(emp)
@@ -742,9 +769,11 @@ def _run_graph(s, args, today, ledger, ignore_set, known):
     """Directory-discovery path (--graph). Pages browse-companies, gates in code, accumulates to
     candidates.json. No keyword sweep, no per-company overview fetch — the search response already
     carries size + HQ + ratings."""
+    excluded = set() if args.no_industry_filter else load_excluded_industries()
     gate = f"keep bands: {sorted(KEEP_BANDS)}" \
            + ("; US HQ only" if args.us_only else "") \
-           + (f"; HQ offset <= {args.tz_max_offset}h from Central" if args.tz_max_offset is not None else "")
+           + (f"; HQ offset <= {args.tz_max_offset}h from Central" if args.tz_max_offset is not None else "") \
+           + (f"; skipping {len(excluded)} industries" if excluded else "")
     skip = []
     if known:
         skip.append(f"{len(known)} gated today")
@@ -757,7 +786,7 @@ def _run_graph(s, args, today, ledger, ignore_set, known):
     new_candidates = stage_a_graph(
         s, pages=args.pages, limit=args.limit, us_only=args.us_only,
         tz_max_offset=args.tz_max_offset, known=known, ledger=ledger, today=today,
-        ignore_set=ignore_set)
+        ignore_set=ignore_set, excluded=excluded)
     save_ledger(ledger)
     save_ignore(ignore_set)
 
@@ -814,6 +843,10 @@ def main():
                          "job postings. Server-filters size to 51-1000; US-only/timezone applied in "
                          "code off the free HQ field. One POST = 10 companies WITH ratings, no "
                          "per-company fetch. --pages bounds the crawl (10 companies/page).")
+    ap.add_argument("--no-industry-filter", action="store_true",
+                    help="Disable the discovery industry exclude list (ref/exclude_industries.json). "
+                         "By default --graph skips services/legal/marketing/defense/healthcare/etc. "
+                         "to spend crawl budget on the target pool.")
     args = ap.parse_args()
 
     if args.sort is None:                       # mode-aware default
