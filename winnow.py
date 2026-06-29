@@ -40,6 +40,10 @@ TOLERANCE = 5           # completeness slack (mid-scrape drift, filter skew)
 THROTTLE_PAUSE = 12 * 60        # seconds to wait when we suspect a throttle (empty page)
 MAX_THROTTLE_RETRIES = 4
 PACE_MIN, PACE_MAX = 1.5, 3.5   # polite delay between page requests
+# Edge rate-limit (429/Security page) back-off under --retry. Observed window is
+# ~10-15 min; escalate so a stubborn limit gets progressively longer waits. The last
+# value repeats for any retries beyond the schedule.
+RATE_LIMIT_BACKOFF = [15 * 60, 20 * 60, 30 * 60]
 
 DATA_DIR = Path("data")
 RAW_DIR = Path("raw")           # raw API responses, persisted before parsing
@@ -159,13 +163,24 @@ def _payload(employer_id: int, dynamic_profile_id: int, page: int) -> dict:
     }
 
 
+class RateLimited(Exception):
+    """Glassdoor's edge/WAF rate limit — a 429 (or the HTML 'Security' page) served
+    UPSTREAM of the review API. Distinct from the empty-page in-company throttle:
+    this kills the request before any JSON, so it needs a global back-off + retry,
+    not a same-page resume. Surfaced so collect_reviews can wait it out under --retry."""
+
+
 def fetch_page(s: curl.Session, employer_id: int, dynamic_profile_id: int, page: int):
     """Return (reviews_list, employerReviews_block). Raises on hard HTTP failure."""
     r = s.post(REVIEWS_URL, json=_payload(employer_id, dynamic_profile_id, page), timeout=30)
     if r.status_code == 403:
         raise PermissionError("403")
+    # 429, or a 200/4xx HTML "Security" interstitial — both are the edge rate limit.
+    body = _safe(r)
+    if r.status_code == 429 or "Security |" in body or "<title>Security" in body:
+        raise RateLimited(f"page {page}: edge rate limit ({r.status_code})")
     if r.status_code != 200:
-        raise RuntimeError(f"reviews POST page {page} returned {r.status_code}: {_safe(r)}")
+        raise RuntimeError(f"reviews POST page {page} returned {r.status_code}: {body}")
     block = _json(r)["data"]["employerReviews"]
     return block.get("reviews", []), block
 
@@ -256,7 +271,8 @@ def normalize_review(rv: dict) -> dict:
 # --------------------------------------------------------------------------- #
 
 def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
-            max_pages: int | None = None, verbose: bool = True) -> dict:
+            max_pages: int | None = None, verbose: bool = True,
+            retry: int = 0) -> dict:
     """Paginate all reviews with reviewId dedup, completeness proof, throttle/resume.
 
     Returns {"reviews": [...raw...], "block": <page-1 employerReviews>,
@@ -275,6 +291,7 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
         if verbose:
             print(msg, flush=True)
 
+    rate_limit_hits = 0
     while True:
         try:
             reviews, block = fetch_page(s, employer_id, dynamic_profile_id, page)
@@ -284,6 +301,21 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
             s = new_session()
             throttle_events += 1
             reviews, block = fetch_page(s, employer_id, dynamic_profile_id, page)
+        except RateLimited as e:
+            # Edge rate limit. Without --retry this is fatal (old behavior). With it,
+            # wait out the ~10-15min window (escalating) and retry the SAME page, so
+            # a long scrape rides through Glassdoor's throttle instead of dying.
+            if rate_limit_hits >= retry:
+                if retry:
+                    log(f"  {e} — retries exhausted ({retry}); giving up")
+                raise
+            rate_limit_hits += 1
+            throttle_events += 1
+            wait = RATE_LIMIT_BACKOFF[min(rate_limit_hits - 1, len(RATE_LIMIT_BACKOFF) - 1)]
+            log(f"  {e} — retry {rate_limit_hits}/{retry}; waiting {wait//60}m + re-bootstrap")
+            time.sleep(wait)
+            s = new_session()
+            continue   # retry the SAME page; seen-set prevents double counting
 
         if page == 1:
             page1_block = block
@@ -381,6 +413,10 @@ def main():
     ap.add_argument("--employer-id", type=int, help="Skip name resolution; use this employerId")
     ap.add_argument("--dynamic-profile-id", type=int, help="Override dynamicProfileId")
     ap.add_argument("--max-pages", type=int, help="Stop after N pages (smoke test; yields partial)")
+    ap.add_argument("--retry", type=int, default=0, metavar="N",
+                    help="On a Glassdoor edge rate limit (429/Security page), wait out the "
+                         "window and retry the same page up to N times (default 0 = fail fast). "
+                         "Use for long scrapes that need to ride through throttling.")
     args = ap.parse_args()
 
     if not args.name and not args.employer_id:
@@ -401,7 +437,7 @@ def main():
     print(f"  dynamicProfileId = {dpid}")
 
     print(f"collecting reviews for {name} (E{employer_id}) …")
-    result = collect(s, employer_id, dpid, max_pages=args.max_pages)
+    result = collect(s, employer_id, dpid, max_pages=args.max_pages, retry=args.retry)
 
     doc = build_document(name, employer_id, dpid, result)
     DATA_DIR.mkdir(exist_ok=True)
