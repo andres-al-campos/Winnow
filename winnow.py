@@ -298,8 +298,14 @@ def normalize_review(rv: dict) -> dict:
 
 def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
             max_pages: int | None = None, verbose: bool = True,
-            retry: int = 0, on_event=None) -> dict:
+            retry: int = 0, on_event=None, cap_reviews: int | None = None) -> dict:
     """Paginate all reviews with reviewId dedup, completeness proof, throttle/resume.
+
+    cap_reviews: stop once we have at least this many of the NEWEST reviews. Reviews come
+    newest-first, so this captures the full recent window the analysis uses (analyze caps
+    at MAX_REVIEWS anyway), and skips the long tail — a huge company's old reviews cost
+    rate-limit budget but don't move the metrics (they converge by ~350; see QUESTIONS.md).
+    A cap stop is COMPLETE-for-analysis, unlike the smoke-test max_pages which is partial.
 
     Returns {"reviews": [...raw...], "block": <page-1 employerReviews>,
              "collection": {...self-report...}}.
@@ -312,6 +318,7 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
     throttle_events = 0
     expected = None
     page1_block = None
+    capped = False
 
     def log(msg):
         if verbose:
@@ -394,6 +401,13 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
             log(f"  complete: {len(seen)} >= {expected} - {TOLERANCE}")
             break
 
+        # Deliberate review cap: we have the full recent window the analysis will use.
+        # Stop here — the older tail doesn't change the metrics and costs rate-limit budget.
+        if cap_reviews and len(seen) >= cap_reviews:
+            capped = True
+            log(f"  cap reached: {len(seen)} >= {cap_reviews} newest (skipping older tail)")
+            break
+
         if not reviews:
             # empty page before checksum met => throttle, not real end (SPEC §6).
             if throttle_events >= MAX_THROTTLE_RETRIES:
@@ -413,8 +427,12 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
         page += 1
         time.sleep(random.uniform(PACE_MIN, PACE_MAX))
 
-    note = (f"{len(seen)} of {expected} expected "
-            f"({'within tolerance' if complete else 'INCOMPLETE'})")
+    if capped:
+        note = (f"{len(seen)} newest of {expected} (capped at {cap_reviews}; "
+                f"covers the analysis window, older tail skipped)")
+    else:
+        note = (f"{len(seen)} of {expected} expected "
+                f"({'within tolerance' if complete else 'INCOMPLETE'})")
     return {
         "reviews": raw_reviews,
         "block": page1_block,
@@ -422,7 +440,9 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
             "scrapedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "collectedReviewCount": len(seen),
             "expectedReviewCount": expected,
-            "complete": bool(complete),
+            # A cap stop is complete-for-analysis: we have the full recent window.
+            "complete": bool(complete or capped),
+            "capped": capped,
             "completenessNote": note,
             "pagesFetched": pages_fetched,
             "throttleEvents": throttle_events,

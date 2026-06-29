@@ -71,6 +71,12 @@ def scraped_path(employer_id: int) -> Path:
     return DATA_DIR / f"employer-{employer_id}.json"
 
 
+# Scrape this many of the NEWEST reviews per company — a margin over the analysis window
+# (analyze caps at max_reviews=350; metrics converge by ~350, so the older tail is wasted
+# rate-limit budget). Reno: 1121 reviews / 426s -> ~400 / ~90s with identical scores.
+SCRAPE_CAP = (analyze.MAX_REVIEWS or 350) + 50
+
+
 def scrape_one(s, employer_id: int, name: str, retry: int, on_event=None) -> Path | None:
     """Scrape one company to data/employer-<id>.json (reusing winnow's pieces).
     Returns the path on a complete scrape, None on failure (logged, not raised —
@@ -81,7 +87,7 @@ def scrape_one(s, employer_id: int, name: str, retry: int, on_event=None) -> Pat
     try:
         dpid = winnow.resolve_dynamic_profile_id(s, employer_id, name)
         result = winnow.collect(s, employer_id, dpid, retry=retry, verbose=False,
-                                on_event=on_event)
+                                on_event=on_event, cap_reviews=SCRAPE_CAP)
     except winnow.RateLimited:
         raise   # let the caller decide; retries are exhausted inside collect
     except Exception as e:
