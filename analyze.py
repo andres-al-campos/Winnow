@@ -217,6 +217,104 @@ def _avg_rating(reviews):
     return mean(v) if v else None
 
 
+# --------------------------------------------------------------------------- #
+# confidence helpers — every estimate should carry "...but trust me only this much"
+#
+# Pure stdlib (no numpy/scipy) so the engine stays portable. Each metric is a
+# different KIND of number, so each gets the right uncertainty tool:
+#   mean        -> _mean_ci          (a plain error bar)
+#   proportion  -> _wilson_ci        (error bar that behaves for %, near 0/100 and small n)
+#   difference  -> _shrink           (pull thin-sample estimates toward a prior)
+#   trend/time  -> _ols_trend        (best-fit line's slope + a p-value: is the trend real?)
+# --------------------------------------------------------------------------- #
+
+def _norm_cdf(z: float) -> float:
+    """Standard-normal CDF via erf. Good enough for p-values / CIs at our n."""
+    return 0.5 * (1 + math.erf(z / math.sqrt(2)))
+
+
+def _mean_ci(values, z: float = 1.96):
+    """95% confidence interval for a mean. Returns (mean, lo, hi, half_width, n).
+    Wide interval = few/scattered values = don't trust the point estimate."""
+    n = len(values)
+    if n < 2:
+        m = values[0] if n else None
+        return {"mean": m, "lo": m, "hi": m, "halfWidth": None, "n": n}
+    m = mean(values)
+    se = pstdev(values) / math.sqrt(n)          # standard error of the mean
+    hw = z * se
+    return {"mean": m, "lo": m - hw, "hi": m + hw, "halfWidth": hw, "n": n}
+
+
+def _wilson_ci(successes: int, n: int, z: float = 1.96):
+    """Wilson score interval for a proportion (the right error bar for a %). Stays
+    sensible near 0/1 and at small n, unlike the naive p ± z·sqrt(p(1-p)/n)."""
+    if n == 0:
+        return {"p": None, "lo": None, "hi": None, "halfWidth": None, "n": 0}
+    p = successes / n
+    denom = 1 + z * z / n
+    center = (p + z * z / (2 * n)) / denom
+    margin = (z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / denom
+    return {"p": p, "lo": center - margin, "hi": center + margin,
+            "halfWidth": margin, "n": n}
+
+
+def _shrink(value, n: int, prior: float, k: float = 50.0):
+    """Empirical-Bayes-style shrinkage: pull a small-n estimate toward `prior`.
+    estimate = (value·n + prior·k) / (n + k). k ≈ pseudo-observations of the prior:
+    with n >> k the data wins; with n << k it clings to the prior. Tames the wild
+    values thin samples throw off (the IMDb 'true Bayesian estimate' trick)."""
+    if value is None or n <= 0:
+        return None
+    return (value * n + prior * k) / (n + k)
+
+
+def _ols_trend(points):
+    """Ordinary-least-squares line through (time_years, rating) points.
+
+    Returns slope (stars/year), its standard error, t-stat, two-sided p, n, and the
+    span in years — or None if too few points. The p-value IS the per-company
+    confidence gate: p<0.05 = a real trend, high p = too scattered to claim direction.
+    Far better than split-half (uses every review, converges with less data, and
+    reports its own uncertainty)."""
+    n = len(points)
+    if n < 10:
+        return None
+    xs = [t for t, _ in points]
+    ys = [v for _, v in points]
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx == 0:                                  # all reviews same day — no time axis
+        return None
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    slope = sxy / sxx
+    intercept = my - slope * mx
+    sse = sum((y - (intercept + slope * x)) ** 2 for x, y in zip(xs, ys))
+    se = math.sqrt((sse / (n - 2)) / sxx) if n > 2 and sxx > 0 else float("inf")
+    t = slope / se if se > 0 else 0.0
+    p = 2 * (1 - _norm_cdf(abs(t)))
+    return {"slope": slope, "se": se, "t": t, "p": p, "n": n,
+            "spanYears": max(xs) - min(xs)}
+
+
+def _review_time_points(reviews):
+    """[(time_in_years, rating)] for dated, rated reviews — the input to _ols_trend."""
+    from datetime import date
+    pts = []
+    for r in reviews:
+        d = r.get("date")
+        rt = r.get("ratingOverall")
+        if not d or not isinstance(rt, (int, float)):
+            continue
+        try:
+            y, m, dd = (int(x) for x in d[:10].split("-"))
+            pts.append((date(y, m, dd).toordinal() / 365.25, rt))
+        except (ValueError, TypeError):
+            continue
+    return pts
+
+
 def leaver_gap(reviews) -> dict:
     """Average rating from people who LEFT vs those still there (isCurrentJob, 100%).
 
@@ -246,21 +344,62 @@ def leaver_gap(reviews) -> dict:
     }
 
 
-def trajectory(reviews) -> dict:
-    """Is the company rising or sliding? Recent-half vs older-half average (date, 100%).
+_TRAJ_SIG = 0.05    # p below this = a real trend we'll trust on the headline
 
-    A single average is a lagging blend that hides direction — a 4.2 sliding from 4.7
-    and a 4.2 climbing from 3.8 read identically. Sort by date, split in half, compare.
-    Most companies trend slightly down as they mature (~-0.3 norm), so the signal is
-    the deviation: a steep drop is a collapse in progress; a RISE is rare and strong.
+
+def _trend_block(reviews) -> dict:
+    """One OLS trend fit on a review set → slope/yr, p, significance, span. The p-value
+    is the per-company confidence gate; non-significant = 'trend not established'."""
+    out = {"slopePerYear": None, "p": None, "significant": False,
+           "spanYears": None, "n": 0, "direction": None, "_note": None}
+    reg = _ols_trend(_review_time_points(reviews))
+    if reg is None:
+        out["_note"] = "too few dated reviews to fit a trend"
+        return out
+    slope = reg["slope"]
+    out.update({"slopePerYear": round(slope, 3), "p": round(reg["p"], 4),
+                "significant": reg["p"] < _TRAJ_SIG,
+                "spanYears": round(reg["spanYears"], 1), "n": reg["n"]})
+    if reg["p"] < _TRAJ_SIG:
+        out["direction"] = "rising" if slope > 0 else "sliding"
+    else:
+        out["direction"] = "flat/unclear"
+        out["_note"] = "trend not established (p ≥ 0.05 — too scattered to call)"
+    return out
+
+
+def trajectory(reviews, all_reviews=None) -> dict:
+    """Is the company rising or sliding? OLS regression slope through (date, rating).
+
+    Two windows, because they answer different questions and can disagree:
+      RECENT (the headline) — fit on the analyzed window (~recent 350, ~3yr). 'Where is
+        it heading NOW' — the job-seeker's question.
+      LIFETIME — fit on the full review history (~up to 18yr). The whole arc. A company
+        rising recently but declining long-term (or vice versa) is a real, separable story.
+
+    The slope (stars/year) carries a p-value, so we know PER COMPANY whether the trend is
+    real or just scatter — significant (p<0.05) trends get the headline, the rest read
+    'trend not established'. This replaced split-half (which flipped sign as data grew;
+    splitHalfTrend kept for continuity, off the headline). Regression uses every review
+    and converges with far less data.
     """
+    recent = _trend_block(reviews)
+    out = dict(recent)   # headline = recent direction
+
+    if all_reviews is not None and len(all_reviews) > len(reviews):
+        out["lifetime"] = _trend_block(all_reviews)
+    else:
+        out["lifetime"] = recent   # nothing extra beyond the window
+
+    # legacy split-half on the recent window (kept visible; never the headline now)
     dated = sorted((r for r in reviews if r.get("date")), key=lambda r: r["date"])
-    if len(dated) < 10:
-        return {"trend": None, "olderAvg": None, "recentAvg": None, "_note": "too few dated reviews"}
-    h = len(dated) // 2
-    older_a, recent_a = _avg_rating(dated[:h]), _avg_rating(dated[h:])
-    trend = round(recent_a - older_a, 2) if (older_a is not None and recent_a is not None) else None
-    return {"trend": trend, "olderAvg": _rd(older_a, 2), "recentAvg": _rd(recent_a, 2)}
+    if len(dated) >= 10:
+        h = len(dated) // 2
+        oa, ra = _avg_rating(dated[:h]), _avg_rating(dated[h:])
+        if oa is not None and ra is not None:
+            out["splitHalfTrend"] = round(ra - oa, 2)
+            out["olderAvg"], out["recentAvg"] = _rd(oa, 2), _rd(ra, 2)
+    return out
 
 
 def subrating_cohort_gap(reviews, min_n: int = 8) -> dict:
@@ -574,7 +713,10 @@ def analyze(doc: dict) -> dict:
         "coherence": coherence(reviews, star_avg),
         "keywords": keyword_axis(reviews),
         "leaverGap": leaver_gap(reviews),
-        "trajectory": trajectory(reviews),
+        # trajectory gets BOTH windows: the capped recent set (current direction) and the
+        # full history (lifetime arc) — a company rising recently but declining long-term
+        # is a real, separable story.
+        "trajectory": trajectory(reviews, all_reviews),
         "subratingCohortGap": subrating_cohort_gap(reviews),
     }
 
@@ -643,21 +785,27 @@ def report(a: dict) -> str:
     # fields: what leavers say vs current staff, and which way the rating is moving.
     lg = a["leaverGap"]
     tj = a["trajectory"]
-    trend = tj.get("trend")
-    if trend is None:
-        traj_str = "—"
-    else:
-        arrow = ("↑↑" if trend > 0.3 else "↑" if trend > 0.1 else
-                 "↓↓" if trend < -0.3 else "↓" if trend < -0.1 else "→")
-        traj_str = f"{trend:+.2f} {arrow}  ({_fmt(tj.get('olderAvg'))} → {_fmt(tj.get('recentAvg'))})"
-    traj_flag = "   ⚠ SLIDING" if (trend is not None and trend < -0.6) else (
-        "   ★ RISING" if (trend is not None and trend > 0.1) else "")
+
+    def _trend_str(blk):
+        s = blk.get("slopePerYear")
+        if s is None:
+            return "—", ""
+        if not blk.get("significant"):
+            return (f"trend not established  (slope {s:+.2f}/yr, p={_fmt(blk.get('p'))}, n={blk.get('n')})", "")
+        arrow = ("↑↑" if s > 0.15 else "↑" if s > 0 else "↓↓" if s < -0.15 else "↓")
+        txt = f"{s:+.2f}★/yr {arrow}  (p={_fmt(blk.get('p'))}, {blk.get('spanYears')}y, n={blk.get('n')})"
+        flag = "   ⚠ SLIDING" if s < -0.10 else "   ★ RISING" if s > 0.05 else ""
+        return txt, flag
+
+    traj_str, traj_flag = _trend_str(tj)               # recent (headline)
+    life_str, _ = _trend_str(tj.get("lifetime") or {})  # lifetime arc
     gap = lg.get("gap")
     gap_flag = ("   ⚠ propped by current staff" if (gap is not None and gap > 1.5) else
                 "   ★ leavers still rate it high" if (gap is not None and gap < 1.0) else "")
     L.append(f"  🚪 leavers say       {_fmt(lg.get('exAvg'))} vs {_fmt(lg.get('currentAvg'))} current   "
              f"(gap {_fmt(gap)}; n={lg.get('exN')} left){gap_flag}")
-    L.append(f"  📈 trajectory        {traj_str}{traj_flag}")
+    L.append(f"  📈 trajectory recent {traj_str}{traj_flag}")
+    L.append(f"     · lifetime       {life_str}")
 
     h = a["distribution"]
     bars = "  ".join(f"{s}★ {h[s]}" for s in range(5, 0, -1))

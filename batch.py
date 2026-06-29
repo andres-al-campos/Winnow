@@ -136,9 +136,14 @@ def score_one(path: Path, names: dict | None = None) -> dict | None:
         "leaver_avg": lg.get("exAvg"),
         "current_avg": lg.get("currentAvg"),
         "leaver_gap": lg.get("gap"),
-        "trajectory": tj.get("trend"),
-        "traj_older": tj.get("olderAvg"),
-        "traj_recent": tj.get("recentAvg"),
+        # trajectory is now a regression slope (stars/yr) gated by significance.
+        # traj_sig flags whether to trust it; non-significant ones grey out in the UI.
+        "trajectory": tj.get("slopePerYear"),
+        "traj_sig": bool(tj.get("significant")),
+        "traj_p": tj.get("p"),
+        "traj_span": tj.get("spanYears"),
+        "traj_life": (tj.get("lifetime") or {}).get("slopePerYear"),
+        "traj_life_sig": bool((tj.get("lifetime") or {}).get("significant")),
         "jaggedness": n.get("jaggedness"),
     }
 
@@ -197,6 +202,7 @@ tr.sel td{background:var(--card);}
 .name{font-weight:500;}
 .pill{font-size:11px;padding:2px 8px;border-radius:10px;}
 .g{color:var(--good);}.b{color:var(--bad);}.w{color:var(--warn);}
+.mut{color:var(--mut);}.u{opacity:.6;}
 .gp{background:var(--goodbg);color:var(--good);}.bp{background:var(--badbg);color:var(--bad);}.wp{background:var(--warnbg);color:var(--warn);}
 .panel{width:260px;flex-shrink:0;background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:16px;position:sticky;top:16px;}
 .panel h2{font-size:16px;font-weight:500;margin:0;}
@@ -220,10 +226,12 @@ tr.sel td{background:var(--card);}
 const DATA = __DATA__;
 const fmtPct = v => v==null?"—":Math.round(v*100)+"%";
 const fmtNum = v => v==null?"—":(+v).toFixed(2);
-const arrow = t => t==null?"":t>0.3?"↑↑":t>0.1?"↑":t<-0.3?"↓↓":t<-0.1?"↓":"→";
+// trajectory is now a regression slope in stars/YEAR (~±0.3 scale), gated by significance.
+const arrow = t => t==null?"":t>0.15?"↑↑":t>0?"↑":t<-0.15?"↓↓":"↓";
 function verdict(r){
   if(r.spread!=null&&r.spread>0.15) return ["incoherent","wp"];
-  if(r.trajectory!=null&&r.trajectory<-0.6) return ["sliding","bp"];
+  // only flag sliding when the decline is statistically real
+  if(r.traj_sig&&r.trajectory!=null&&r.trajectory<-0.10) return ["sliding","bp"];
   if(r.leaver_gap!=null&&r.leaver_gap>1.5) return ["propped","bp"];
   if(r.avg>=4.4&&r.recommend>=0.85&&(r.leaver_gap==null||r.leaver_gap<1.0)&&r.keywords_green>=8) return ["outlier","gp"];
   return ["",""];
@@ -234,12 +242,23 @@ let sortKey="leaver_gap", selected=null;
 function sorted(){
   let rs=[...DATA];
   if(sortKey==="leaver_gap") rs.sort((a,b)=>(a[sortKey]??99)-(b[sortKey]??99));
-  else if(sortKey==="trajectory") rs.sort((a,b)=>(b[sortKey]??-99)-(a[sortKey]??-99));
+  else if(sortKey==="trajectory") rs.sort((a,b)=>{
+    // significant trends first (sorted by slope), then the "not established" ones
+    const av=a.traj_sig?a.trajectory:null, bv=b.traj_sig?b.trajectory:null;
+    return (bv??-99)-(av??-99);
+  });
   else rs.sort((a,b)=>(b[sortKey]??-99)-(a[sortKey]??-99));
   return rs;
 }
 function tdGap(v){if(v==null)return "—";const c=v<1.0?"g":v>1.5?"b":"";return `<span class="${c}">${fmtNum(v)}</span>`;}
-function tdTraj(t){if(t==null)return "—";const c=t<-0.6?"b":t>0.1?"g":"";return `<span class="${c}">${(t>0?"+":"")+t.toFixed(2)} ${arrow(t)}</span>`;}
+function tdTraj(r){
+  const t=r.trajectory;
+  if(t==null)return "—";
+  // not significant = the data can't establish a trend; show greyed "unclear", don't bold a direction
+  if(!r.traj_sig)return `<span class="mut" title="p=${r.traj_p} — trend not established">~ ${(t>0?"+":"")+t.toFixed(2)}<span class="u">?</span></span>`;
+  const c=t<-0.10?"b":t>0.05?"g":"";
+  return `<span class="${c}" title="${r.traj_span}y, p=${r.traj_p}">${(t>0?"+":"")+t.toFixed(2)}/yr ${arrow(t)}</span>`;
+}
 function render(){
   document.getElementById("count").textContent=DATA.length+" companies";
   document.getElementById("sorters").innerHTML=SORTS.map(([k,l])=>`<button class="${k===sortKey?'on':''}" onclick="setSort('${k}')">${l}</button>`).join(" ");
@@ -249,7 +268,7 @@ function render(){
     const vcell=vl?`<span class="pill ${vc}">${vl}</span>`:'<span style="color:var(--mut)">clean</span>';
     return `<tr class="row ${selected===r.name?'sel':''}" onclick="pick('${encodeURIComponent(r.name)}')">
       <td class="name">${r.name}</td><td>${r.avg??"—"}</td><td>${fmtPct(r.recommend)}</td>
-      <td>${tdGap(r.leaver_gap)}</td><td>${tdTraj(r.trajectory)}</td>
+      <td>${tdGap(r.leaver_gap)}</td><td>${tdTraj(r)}</td>
       <td>${r.keywords_green??"—"}/10</td><td>${vcell}</td></tr>`;
   }).join("");
 }
@@ -258,14 +277,18 @@ function pick(enc){
   const name=decodeURIComponent(enc); selected=name; render();
   const r=DATA.find(x=>x.name===name);
   const gapFlag=r.leaver_gap==null?"":r.leaver_gap<1.0?'<span class="g">★ still high</span>':r.leaver_gap>1.5?'<span class="b">⚠ propped</span>':"";
-  const trajFlag=r.trajectory==null?"":r.trajectory<-0.6?'<span class="b">⚠ sliding</span>':r.trajectory>0.1?'<span class="g">★ rising</span>':"";
+  // trajectory shows recent + lifetime slopes; only a SIGNIFICANT slope gets a direction word
+  const trendTxt=(s,sig,p)=>s==null?"—":(sig?`<b>${(s>0?"+":"")+s.toFixed(2)}★/yr</b> ${s>0?'<span class="g">rising</span>':'<span class="b">sliding</span>'}`:`<span class="mut">${(s>0?"+":"")+s.toFixed(2)}★/yr · trend not established (p=${p})</span>`);
+  const recentTxt=trendTxt(r.trajectory,r.traj_sig,r.traj_p);
+  const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
   const kws=(r.keywords||[]).slice(0,8).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
   document.getElementById("panel").innerHTML=`
     <h2>${r.name}</h2><div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>
     <div class="stats"><div class="stat"><div class="l">avg</div><div class="v">${r.avg??"—"}</div></div>
       <div class="stat"><div class="l">recommend</div><div class="v">${fmtPct(r.recommend)}</div></div></div>
     <div class="row2"><div class="l">leavers say</div><div>${fmtNum(r.leaver_avg)} vs ${fmtNum(r.current_avg)} current ${gapFlag}</div></div>
-    <div class="row2"><div class="l">trajectory</div><div>${fmtNum(r.traj_older)} → ${fmtNum(r.traj_recent)} ${trajFlag}</div></div>
+    <div class="row2"><div class="l">trajectory recent</div><div>${recentTxt}</div></div>
+    <div class="row2"><div class="l">· lifetime</div><div>${lifeTxt}</div></div>
     <div class="row2"><div class="l">coherence spread</div><div>${fmtPct(r.spread)}</div></div>
     <div class="row2"><div class="l">keywords ${r.keywords_green??"—"}/10 green</div><div>${kws}</div></div>`;
 }
