@@ -21,3 +21,4 @@ com.winnow.track.plist
 .DS_Store
 .claude/settings.local.json
 batch.csv
+winnow.html

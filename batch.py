@@ -93,17 +93,24 @@ def score_one(path: Path, names: dict | None = None) -> dict | None:
     co = a.get("company")
     eid = path.stem.replace("employer-", "")
     nm = (names or {}).get(eid) or (co.get("name") if isinstance(co, dict) else co) or path.stem
+    co_dict = co if isinstance(co, dict) else {}
     return {
         "name": nm,
+        "industry": co_dict.get("industry") or co_dict.get("industryName"),
         "reviews": a["reviewCount"],
         "avg": a["averageRating"],
         "recommend": c.get("recommendPositive"),
+        "ceo": c.get("ceoApprove"),
+        "outlook": c.get("outlookPositive"),
         "spread": c.get("spread"),
         "keywords_green": k.get("green"),
+        "keywords": [{"term": t["term"], "color": t["color"]} for t in (k.get("top") or [])],
         "leaver_avg": lg.get("exAvg"),
         "current_avg": lg.get("currentAvg"),
         "leaver_gap": lg.get("gap"),
         "trajectory": tj.get("trend"),
+        "traj_older": tj.get("olderAvg"),
+        "traj_recent": tj.get("recentAvg"),
         "jaggedness": n.get("jaggedness"),
     }
 
@@ -126,6 +133,126 @@ def write_table(rows, sort_key, out=OUT_CSV):
         for r in rows:
             w.writerow({c: r.get(c) for c in cols})
     return rows, cols
+
+
+OUT_HTML = Path("winnow.html")
+
+# Self-contained dashboard: ranked table + drill-down, data baked in as JSON. No server,
+# no network — open the file in any browser. Decoupled from the scrape (the published
+# artifact path), so it survives Glassdoor and never hits their API on a viewer's behalf.
+_HTML_TEMPLATE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Winnow — __N__ companies</title>
+<style>
+:root{--bg:#faf9f5;--card:#fff;--line:#e7e4dc;--ink:#1a1915;--mut:#6b6a64;
+--good:#0f6e56;--goodbg:#e1f5ee;--bad:#a32d2d;--badbg:#fcebeb;--warn:#854f0b;--warnbg:#faeeda;}
+@media(prefers-color-scheme:dark){:root{--bg:#1a1a18;--card:#26261f;--line:#3a3a33;--ink:#ece9e0;
+--mut:#a3a299;--good:#5dcaa5;--goodbg:#0f3a2e;--bad:#f09595;--badbg:#3a1717;--warn:#ef9f27;--warnbg:#3a2a0c;}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;}
+.wrap{max-width:1100px;margin:0 auto;padding:24px;}
+h1{font-size:20px;font-weight:500;margin:0 0 2px;}
+.sub{color:var(--mut);font-size:13px;margin-bottom:18px;}
+.bar{display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;}
+.bar span{font-size:13px;color:var(--mut);}
+button{font:13px sans-serif;padding:4px 12px;border:0.5px solid var(--line);background:var(--card);
+color:var(--ink);border-radius:8px;cursor:pointer;}
+button.on{border-color:var(--ink);font-weight:500;}
+.layout{display:flex;gap:16px;align-items:flex-start;}
+.tablewrap{flex:1;min-width:0;overflow-x:auto;}
+table{width:100%;border-collapse:collapse;font-size:13px;}
+th{text-align:left;font-weight:400;color:var(--mut);padding:7px 8px;cursor:pointer;white-space:nowrap;}
+td{padding:8px;border-top:0.5px solid var(--line);white-space:nowrap;}
+tr.row{cursor:pointer;}
+tr.row:hover td{background:var(--card);}
+tr.sel td{background:var(--card);}
+.name{font-weight:500;}
+.pill{font-size:11px;padding:2px 8px;border-radius:10px;}
+.g{color:var(--good);}.b{color:var(--bad);}.w{color:var(--warn);}
+.gp{background:var(--goodbg);color:var(--good);}.bp{background:var(--badbg);color:var(--bad);}.wp{background:var(--warnbg);color:var(--warn);}
+.panel{width:260px;flex-shrink:0;background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:16px;position:sticky;top:16px;}
+.panel h2{font-size:16px;font-weight:500;margin:0;}
+.panel .ind{font-size:12px;color:var(--mut);margin-bottom:14px;}
+.stats{display:flex;gap:8px;margin-bottom:14px;}
+.stat{flex:1;background:var(--bg);border-radius:8px;padding:9px;}
+.stat .l{font-size:11px;color:var(--mut);}
+.stat .v{font-size:20px;font-weight:500;}
+.row2{margin-bottom:10px;}
+.row2 .l{font-size:12px;color:var(--mut);margin-bottom:2px;}
+.kw{display:inline-block;font-size:11px;padding:2px 7px;border-radius:6px;margin:2px 2px 0 0;}
+.empty{color:var(--mut);font-size:13px;padding:40px 0;text-align:center;}
+</style></head><body><div class="wrap">
+<h1>Winnow</h1><div class="sub">__N__ companies through the lens — sort, then click a row to drill in.</div>
+<div class="bar"><span>sort</span><span id="sorters"></span><span style="margin-left:auto" id="count"></span></div>
+<div class="layout">
+  <div class="tablewrap"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
+  <div class="panel" id="panel"><div class="empty">Click a company to see its full read.</div></div>
+</div></div>
+<script>
+const DATA = __DATA__;
+const fmtPct = v => v==null?"—":Math.round(v*100)+"%";
+const fmtNum = v => v==null?"—":(+v).toFixed(2);
+const arrow = t => t==null?"":t>0.3?"↑↑":t>0.1?"↑":t<-0.3?"↓↓":t<-0.1?"↓":"→";
+function verdict(r){
+  if(r.spread!=null&&r.spread>0.15) return ["incoherent","wp"];
+  if(r.trajectory!=null&&r.trajectory<-0.6) return ["sliding","bp"];
+  if(r.leaver_gap!=null&&r.leaver_gap>1.5) return ["propped","bp"];
+  if(r.avg>=4.4&&r.recommend>=0.85&&(r.leaver_gap==null||r.leaver_gap<1.0)&&r.keywords_green>=8) return ["outlier","gp"];
+  return ["",""];
+}
+const COLS=[["name","company"],["avg","avg"],["recommend","rec"],["leaver_gap","leaver-gap"],["trajectory","trajectory"],["keywords_green","keywords"],["verdict","verdict"]];
+const SORTS=[["leaver_gap","leaver-gap"],["trajectory","trajectory"],["avg","avg"],["recommend","recommend"]];
+let sortKey="leaver_gap", selected=null;
+function sorted(){
+  let rs=[...DATA];
+  if(sortKey==="leaver_gap") rs.sort((a,b)=>(a[sortKey]??99)-(b[sortKey]??99));
+  else if(sortKey==="trajectory") rs.sort((a,b)=>(b[sortKey]??-99)-(a[sortKey]??-99));
+  else rs.sort((a,b)=>(b[sortKey]??-99)-(a[sortKey]??-99));
+  return rs;
+}
+function tdGap(v){if(v==null)return "—";const c=v<1.0?"g":v>1.5?"b":"";return `<span class="${c}">${fmtNum(v)}</span>`;}
+function tdTraj(t){if(t==null)return "—";const c=t<-0.6?"b":t>0.1?"g":"";return `<span class="${c}">${(t>0?"+":"")+t.toFixed(2)} ${arrow(t)}</span>`;}
+function render(){
+  document.getElementById("count").textContent=DATA.length+" companies";
+  document.getElementById("sorters").innerHTML=SORTS.map(([k,l])=>`<button class="${k===sortKey?'on':''}" onclick="setSort('${k}')">${l}</button>`).join(" ");
+  document.getElementById("thead").innerHTML="<tr>"+COLS.map(([k,l])=>`<th>${l}</th>`).join("")+"</tr>";
+  document.getElementById("tbody").innerHTML=sorted().map((r,i)=>{
+    const [vl,vc]=verdict(r);
+    const vcell=vl?`<span class="pill ${vc}">${vl}</span>`:'<span style="color:var(--mut)">clean</span>';
+    return `<tr class="row ${selected===r.name?'sel':''}" onclick="pick('${encodeURIComponent(r.name)}')">
+      <td class="name">${r.name}</td><td>${r.avg??"—"}</td><td>${fmtPct(r.recommend)}</td>
+      <td>${tdGap(r.leaver_gap)}</td><td>${tdTraj(r.trajectory)}</td>
+      <td>${r.keywords_green??"—"}/10</td><td>${vcell}</td></tr>`;
+  }).join("");
+}
+function setSort(k){sortKey=k;render();}
+function pick(enc){
+  const name=decodeURIComponent(enc); selected=name; render();
+  const r=DATA.find(x=>x.name===name);
+  const gapFlag=r.leaver_gap==null?"":r.leaver_gap<1.0?'<span class="g">★ still high</span>':r.leaver_gap>1.5?'<span class="b">⚠ propped</span>':"";
+  const trajFlag=r.trajectory==null?"":r.trajectory<-0.6?'<span class="b">⚠ sliding</span>':r.trajectory>0.1?'<span class="g">★ rising</span>':"";
+  const kws=(r.keywords||[]).slice(0,8).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
+  document.getElementById("panel").innerHTML=`
+    <h2>${r.name}</h2><div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>
+    <div class="stats"><div class="stat"><div class="l">avg</div><div class="v">${r.avg??"—"}</div></div>
+      <div class="stat"><div class="l">recommend</div><div class="v">${fmtPct(r.recommend)}</div></div></div>
+    <div class="row2"><div class="l">leavers say</div><div>${fmtNum(r.leaver_avg)} vs ${fmtNum(r.current_avg)} current ${gapFlag}</div></div>
+    <div class="row2"><div class="l">trajectory</div><div>${fmtNum(r.traj_older)} → ${fmtNum(r.traj_recent)} ${trajFlag}</div></div>
+    <div class="row2"><div class="l">coherence spread</div><div>${fmtPct(r.spread)}</div></div>
+    <div class="row2"><div class="l">keywords ${r.keywords_green??"—"}/10 green</div><div>${kws}</div></div>`;
+}
+render();
+</script></body></html>"""
+
+
+def write_html(rows, out=OUT_HTML):
+    rows = [r for r in rows if r]
+    payload = json.dumps(rows, ensure_ascii=False)
+    html = (_HTML_TEMPLATE
+            .replace("__DATA__", payload)
+            .replace("__N__", str(len(rows))))
+    out.write_text(html)
+    return out
 
 
 def print_table(rows, cols):
@@ -157,6 +284,8 @@ def main():
     ap.add_argument("--rescore-only", action="store_true",
                     help="Skip scraping; (re)build the table from whatever's in data/")
     ap.add_argument("--sort", default="avg", help="Column to rank by (default avg)")
+    ap.add_argument("--html", action="store_true",
+                    help="Also write winnow.html — a self-contained dashboard (table + drill-down)")
     args = ap.parse_args()
 
     if args.rescore_only:
@@ -166,6 +295,8 @@ def main():
         rows, cols = write_table(rows, args.sort)
         print_table(rows, cols)
         print(f"\n→ {OUT_CSV} ({len(rows)} companies)")
+        if args.html:
+            print(f"→ {write_html(rows)} (open in a browser)")
         return 0
 
     cands = load_candidates()
@@ -203,6 +334,8 @@ def main():
     print()
     print_table(all_rows, cols)
     print(f"\n→ {OUT_CSV} ({len(all_rows)} companies)")
+    if args.html:
+        print(f"→ {write_html(all_rows)} (open in a browser)")
     return 0
 
 
