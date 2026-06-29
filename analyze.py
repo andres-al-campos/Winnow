@@ -15,8 +15,8 @@ Axes:
   2. 5-star panel — time-clustering CV, current-employee%, sub-rating variance.
   3. Word count   — short glowing 5s vs the honest middle (padding tell).
   4. Coherence    — % recommend / CEO-approve / positive-outlook vs the star avg.
-  5. Keywords     — top-10 salient terms, colored by the star of the reviews they
-                    appear in (4-5 green / 1-3 red); composite N/10 green.
+  5. Keyword sentiment — top-10 salient terms, colored by the star of the reviews
+                    they appear in (4-5 green / 1-3 red); composite N/10 green.
   6. Gate         — refuse anything without collection.complete (a partial scrape
                     distorts the histogram and would false-flag a real company).
 
@@ -256,8 +256,10 @@ def keyword_axis(reviews) -> dict:
     colored top-N. This is the user's exact apartment-hunt judgment, recovered.
     """
     docfreq = Counter()
-    hi = Counter()  # appearances in 4-5 star reviews
-    lo = Counter()  # appearances in 1-3 star reviews
+    hi = Counter()       # appearances in 4-5 star reviews
+    lo = Counter()       # appearances in 1-3 star reviews
+    in_pros = Counter()  # appearances in a review's pros box
+    in_cons = Counter()  # appearances in a review's cons box
     for r in reviews:
         v = r.get("ratingOverall")
         if not isinstance(v, (int, float)):
@@ -266,6 +268,10 @@ def keyword_axis(reviews) -> dict:
         for t in _terms(_review_text(r)):
             docfreq[t] += 1
             bucket[t] += 1
+        for t in _terms(r.get("pros")):
+            in_pros[t] += 1
+        for t in _terms(r.get("cons")):
+            in_cons[t] += 1
 
     top = []
     green = red = neutral = 0
@@ -279,8 +285,14 @@ def keyword_axis(reviews) -> dict:
             color = "red"; red += 1
         else:
             color = "neutral"; neutral += 1
+        # box-share: where the term is voiced (pros vs cons). Usually tracks the
+        # star color; a DIVERGENCE (red by star, high pros-share) is a backhanded
+        # topic — only the unhappy bother to mention it, even approvingly.
+        pc = in_pros[term] + in_cons[term]
+        pros_share = round(in_pros[term] / pc, 3) if pc else None
         top.append({"term": term, "reviews": n, "hi": h, "lo": l,
-                    "greenShare": round(share, 3), "color": color})
+                    "greenShare": round(share, 3), "color": color,
+                    "prosShare": pros_share})
 
     colored = green + red
     return {
@@ -394,11 +406,11 @@ def report(a: dict) -> str:
 
     k = a["keywords"]
     L.append("")
-    L.append(f"  KEYWORDS          {k['compositeGreen']} green   (salient topics, colored by reviewer star)")
+    L.append(f"  KEYWORD SENTIMENT {k['compositeGreen']} green   (salient topics, colored by reviewer star)")
     for t in k["top"]:
         mark = {"green": "●", "red": "●", "neutral": "○"}[t["color"]]
         L.append(f"    {mark} {t['term']:16s} {_fmt(t['greenShare'], pct=True):>4}  "
-                 f"hi={t['hi']:<3} lo={t['lo']:<3}  {t['color']}")
+                 f"hi={t['hi']:<3} lo={t['lo']:<3}  in-pros {_fmt(t['prosShare'], pct=True):>4}  {t['color']}")
     return "\n".join(L)
 
 
