@@ -9,8 +9,10 @@
     "us_only": true,
     "tz_max_offset": 0,
     "_tz_note": "Keep US HQs at most this many hours EAST of Central (offset <= N). 0 = Central or west. null = no TZ gate.",
+    "min_rating": 4.5,
+    "_min_rating_note": "Server-side RATING_OVERALL floor \u2014 the magical-outlier shortlist IS this pool (high-average companies whose fakeness the engine then tests). 4.5 = ~337/industry for internet. null = no rating floor.",
     "sort": "rating",
-    "_sort_note": "rating | reviews \u2014 how candidates.json is ordered."
+    "_sort_note": "rating | reviews \u2014 how candidates.json is ordered locally."
   },
   "analysis": {
     "min_reviews": 50,
