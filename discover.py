@@ -65,6 +65,12 @@ ALL_BANDS = ["1 to 50", "51 to 200", "201 to 500", "501 to 1000",
 # gated today (kept OR dropped) is skipped by today's sweep so depth goes to NEW companies.
 SCAN_LEDGER = Path("intervals") / "scanned.json"
 
+# Permanent ignore list: companies dropped for a STRUCTURAL reason that won't change (wrong size
+# band, known-foreign HQ). Unlike the dated ledger (which only skips for today), these ids are
+# skipped on sight FOREVER — no point re-fetching Amazon to confirm it's still > 1000. Persists
+# across runs/days, lives next to the ledger.
+IGNORE_LIST = Path("intervals") / "ignored.json"
+
 
 def _today() -> str:
     """UTC date string (matches track.py's run-log convention)."""
@@ -78,6 +84,15 @@ def load_ledger(path: Path = SCAN_LEDGER) -> dict:
 def save_ledger(ledger: dict, path: Path = SCAN_LEDGER) -> None:
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps(ledger, indent=2, ensure_ascii=False))
+
+
+def load_ignore(path: Path = IGNORE_LIST) -> dict:
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def save_ignore(ignore_set: dict, path: Path = IGNORE_LIST) -> None:
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(ignore_set, indent=2, ensure_ascii=False))
 
 
 def gated_today(ledger: dict, today: str) -> set[int]:
@@ -237,6 +252,205 @@ def _role_from_listing(header: dict, job: dict) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# Graph discovery — the company DIRECTORY (browse-companies), not job postings
+# --------------------------------------------------------------------------- #
+# Structurally better than Stage A: Glassdoor's own company directory, queried directly. One POST
+# returns 10 companies WITH size + HQ + all 7 ratings — no per-company overview fetch. The size
+# filter runs server-side (corpus 955k → 260k at 51-1000), so we page a quarter-million, not a
+# million. Everything the server CAN'T filter (US-only, timezone) is done in code off the free HQ
+# field. Full request shape + the hard-won caveats are in VERIFY.md ("browse-companies CRACKED").
+
+GRAPH_URL = f"{BASE}/graph"
+
+# /graph is gated harder than the BFF: a normal session POST gets an empty-body 403 across every
+# impersonation profile. The gate is a PRESENCE check on `gd-csrf-token` — the value is irrelevant
+# (the page itself sends the literal string "undefined" and gets 200). See VERIFY.md.
+GRAPH_HEADERS = {
+    "content-type": "application/json",
+    "apollographql-client-name": "company-explorer-next",
+    "apollographql-client-version": "1.52.0",
+    "gd-csrf-token": "undefined",
+    "referer": f"{BASE}/Explore/browse-companies.htm",
+}
+
+# Size band → its inclusive employee-count range, for the EMPLOYEES_COUNT server filter. We send
+# ONE range spanning the kept bands (51-1000); the three KEEP_BANDS strings then guard the result
+# (the server filter is a soft bias that leaks ~20% out-of-band — see below).
+_BAND_BOUNDS = {"51 to 200": (51, 200), "201 to 500": (201, 500), "501 to 1000": (501, 1000)}
+
+# Only ask for what we gate/keep on. Fields beyond the page's default selection (size, headquarters,
+# the 6 sub-ratings) are exposed by the schema — confirmed by probing (VERIFY.md).
+_GRAPH_QUERY = (
+    "query EmployerSearchRG($employerSearchInput: EmployerSearchInput) { "
+    "employerSearchRG(employerSearchInput: $employerSearchInput) { "
+    "employerResults { employer { id shortName size headquarters "
+    "primaryIndustry { industryName } "
+    "ratings { overallRating careerOpportunitiesRating compensationAndBenefitsRating "
+    "cultureAndValuesRating diversityAndInclusionRating seniorManagementRating "
+    "workLifeBalanceRating } } } numOfPagesAvailable numOfRecordsAvailable } }"
+)
+
+GRAPH_IN_BAND = {f"{b} Employees" for b in KEEP_BANDS}   # exact `size` strings we keep
+
+
+def graph_search(s, page: int, lo: int = 51, hi: int = 1000) -> dict:
+    """One EmployerSearchRG POST → the raw employerSearchRG block (employerResults +
+    numOfRecordsAvailable + numOfPagesAvailable). Size is filtered server-side via the
+    EMPLOYEES_COUNT range. Raises _Throttled on an empty/unparseable body so the pager can
+    back off + retry (same recovery contract as the jobs path)."""
+    payload = [{
+        "operationName": "EmployerSearchRG",
+        "variables": {"employerSearchInput": {
+            "employerName": "",
+            "employerSearchRangeFilters": [
+                {"filterType": "EMPLOYEES_COUNT", "minInclusive": lo, "maxInclusive": hi}
+            ],
+            "industries": [], "location": None, "pageRequested": page,
+            "sectors": [], "jobTitle": "", "sGocIds": [],
+        }},
+        "query": _GRAPH_QUERY,
+    }]
+    r = s.post(GRAPH_URL, json=payload, headers=GRAPH_HEADERS, timeout=30)
+    try:
+        body = winnow._json(r)
+    except Exception as e:
+        raise _Throttled(f"HTTP {getattr(r, 'status_code', '?')}, unparseable /graph body") from e
+    try:
+        return body[0]["data"]["employerSearchRG"]
+    except (KeyError, IndexError, TypeError) as e:
+        raise _Throttled(f"HTTP {getattr(r, 'status_code', '?')}, no employerSearchRG in body") from e
+
+
+def _graph_candidate(emp: dict) -> dict:
+    """Shape one directory result into the candidate dict the checkpoint/emit expects. HQ → tz; the
+    7 ratings ride along as the multi-dimensional signal the analysis engine wants. No description
+    on first pass (winnow first, enrich survivors) — the field stays present-but-empty for the merge."""
+    hq = emp.get("headquarters")
+    size_raw = emp.get("size")
+    ind = (emp.get("primaryIndustry") or {}).get("industryName")
+    return {
+        "employerId": int(emp["id"]),
+        "name": emp.get("shortName"),
+        "sizeBand": _band(size_raw),
+        "sizeRaw": size_raw,
+        "hq": hq,
+        "tzOffsetFromCentral": tz_offset(hq),
+        "reviewCount": None,                 # not in the search response; backfilled later if needed
+        "confidence": "unknown",
+        "sector": None,
+        "industry": ind,
+        "ratings": emp.get("ratings"),       # overall + 6 sub-ratings — the winnow signal
+        "description": None,
+        "descriptionSource": None,
+        "website": None,
+    }
+
+
+def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False,
+                  tz_max_offset: int | None = None, known: set[int] | None = None,
+                  ledger: dict | None = None, today: str | None = None,
+                  ignore_set: dict | None = None, verbose=True) -> list[dict]:
+    """Walk the company directory, gate each card in code, accumulate keepers.
+
+    Server already filtered size to 51-1000 (soft — it leaks ~20% out-of-band, so we re-check the
+    `size` string). US-only and timezone have NO server filter (location is decorative — VERIFY.md),
+    so they're applied here off the free HQ field, same rules as the jobs Stage B: unknown HQ gets
+    the benefit of the doubt; only KNOWN-foreign is dropped by --us-only.
+
+    `pages` bounds the crawl (10 cards/page). `limit` stops after N keepers. `known`/`ignore_set`
+    skip ids already gated today / permanently ignored. Throttle-resilient: back off + re-bootstrap
+    + retry the same page, like the jobs sweep."""
+    known = known or set()
+    ignore_ids = {int(k) for k in ignore_set} if ignore_set else set()
+    candidates: list[dict] = []
+    seen = scanned = leaked = 0
+    kept_count = throttles = 0
+    pg = 1
+    while pg <= pages:
+        if limit is not None and kept_count >= limit:
+            if verbose:
+                print(f"  → reached --limit {limit} keepers; stopping the crawl")
+            break
+        try:
+            rg = graph_search(s, pg)
+        except _Throttled as t:
+            if throttles >= STAGE_A_THROTTLE_RETRIES:
+                if verbose:
+                    print(f"  page {pg}: still throttled after {throttles} retries ({t}); stopping")
+                break
+            throttles += 1
+            wait = STAGE_A_THROTTLE_PAUSE * throttles
+            if verbose:
+                print(f"  page {pg}: suspected throttle ({t}); re-bootstrap + retry in {wait}s "
+                      f"({throttles}/{STAGE_A_THROTTLE_RETRIES})")
+            time.sleep(wait)
+            s = winnow.new_session()
+            continue
+        results = rg.get("employerResults") or []
+        if pg == 1 and verbose:
+            print(f"  corpus in band: {rg.get('numOfRecordsAvailable'):,} companies "
+                  f"({rg.get('numOfPagesAvailable'):,} pages)")
+        for res in results:
+            emp = res.get("employer") or {}
+            if not emp.get("id"):
+                continue
+            seen += 1
+            eid = int(emp["id"])
+            if eid in known or eid in ignore_ids:    # already gated today / permanently ignored
+                continue
+            # Server size filter is soft — drop the out-of-band + Unknown/null leaks. This same
+            # check IS the "exclude if no employee count" gate (Unknown/null fails it).
+            if emp.get("size") not in GRAPH_IN_BAND:
+                leaked += 1
+                continue
+            scanned += 1
+            cand = _graph_candidate(emp)
+            status = hq_status(cand["hq"])           # 'us' | 'unknown' | 'foreign'
+            off = cand["tzOffsetFromCentral"]
+            us_ok = (not us_only) or status != "foreign"
+            tz_ok = (tz_max_offset is None) or status != "us" or off <= tz_max_offset
+            keep = us_ok and tz_ok
+
+            reason, permanent = None, False
+            if not keep:
+                if not us_ok:
+                    reason, permanent = "foreign", True
+                elif not tz_ok:
+                    reason, permanent = "tz", True
+
+            if verbose:
+                mark = {"foreign": "drop-intl", "tz": "drop-tz"}.get(reason, "KEEP")
+                rat = (cand["ratings"] or {}).get("overallRating")
+                print(f"  [{mark}] E{eid} {cand['name']:<38} {cand['sizeRaw'] or '?':<22} "
+                      f"hq={cand['hq'] or '?':<22} ★{rat}")
+
+            if keep:
+                kept_count += 1
+                candidates.append(cand)
+            if permanent and ignore_set is not None:
+                ignore_set[str(eid)] = {"name": cand["name"], "reason": reason,
+                                        "sizeBand": cand["sizeBand"], "hq": cand["hq"],
+                                        "firstSeen": today}
+            elif ledger is not None and today is not None:
+                ledger[str(eid)] = {
+                    "name": cand["name"], "gatedOn": today, "kept": keep, "reason": reason,
+                    "sizeBand": cand["sizeBand"], "hq": cand["hq"], "source": "graph",
+                }
+            if limit is not None and kept_count >= limit:
+                break
+        if not results:
+            if verbose:
+                print(f"  page {pg}: empty result set — end of directory")
+            break
+        pg += 1
+        time.sleep(1.2)
+    if verbose:
+        print(f"\n  scanned {scanned} in-band cards ({leaked} out-of-band leaks dropped), "
+              f"kept {len(candidates)}")
+    return candidates
+
+
+# --------------------------------------------------------------------------- #
 # HQ timezone
 # --------------------------------------------------------------------------- #
 
@@ -352,7 +566,8 @@ def _hq_matches(hq: str | None, want: str) -> bool:
 def stage_b(s, employers: dict[int, str], sort_by: str = "reviews",
             hq_in: str | None = None, us_only: bool = False,
             tz_max_offset: int | None = None, limit: int | None = None,
-            ledger: dict | None = None, today: str | None = None, verbose=True) -> list[dict]:
+            ledger: dict | None = None, today: str | None = None,
+            ignore_set: dict | None = None, verbose=True) -> list[dict]:
     """Gate each employer on size band (+ optional HQ/US/TZ), flag review confidence, enrich kept
     ones with a description. `employers` is {employerId: name}. Returns kept candidates.
 
@@ -390,27 +605,38 @@ def stage_b(s, employers: dict[int, str], sort_by: str = "reviews",
         rc = meta["reviewCount"]
         confidence = "low" if (rc is not None and rc < DUNBAR) else ("ok" if rc else "unknown")
 
-        if verbose:
+        # Drop reason + whether it's PERMANENT (a structural fact that won't change → ignore the id
+        # forever, never re-fetch) vs SOFT (we just couldn't resolve HQ → re-checkable later).
+        # A wrong size band, a KNOWN-foreign HQ, or a KNOWN too-east HQ are all structural.
+        reason, permanent = None, False
+        if not keep:
             if not in_band:
-                mark = "drop"
+                reason, permanent = "size", True
             elif not hq_ok:
-                mark = "drop-hq"      # right size, wrong HQ — only when --hq-in is set
+                reason, permanent = "hq", False        # --hq-in is a soft, query-specific gate
             elif not us_ok:
-                mark = "drop-intl"    # right size, non-US HQ — only when --us-only is set
+                reason, permanent = "foreign", True
             elif not tz_ok:
-                mark = "drop-tz"      # right size, too far east — only when --tz-max-offset is set
-            else:
-                mark = "KEEP"
+                reason, permanent = "tz", True
+
+        if verbose:
+            mark = {"size": "drop", "hq": "drop-hq", "foreign": "drop-intl",
+                    "tz": "drop-tz"}.get(reason, "KEEP")
             print(f"  [{mark}] E{eid} {name:<40} "
                   f"{meta['sizeRaw'] or '?':<22} hq={meta.get('hq') or '?':<18} reviews={rc} ({confidence})")
 
         if keep:
             kept_count += 1
-        # Record EVERY gated company (kept or dropped) in today's ledger so a deeper sweep doesn't
-        # re-fetch it. Only reached on a successful metadata fetch — a throttle above leaves it out.
-        if ledger is not None and today is not None:
+        # A permanent structural drop → the persistent ignore set, skipped on sight forever (Amazon
+        # won't shrink to 51-1000; a foreign HQ won't move). Everything else (kept, soft drops) goes
+        # to today's dated ledger so it isn't re-fetched today but stays re-checkable later.
+        if permanent and ignore_set is not None:
+            ignore_set[str(eid)] = {"name": name, "reason": reason,
+                                    "sizeBand": meta["sizeBand"], "hq": meta.get("hq"),
+                                    "firstSeen": today}
+        elif ledger is not None and today is not None:
             ledger[str(eid)] = {
-                "name": name, "gatedOn": today, "kept": keep,
+                "name": name, "gatedOn": today, "kept": keep, "reason": reason,
                 "sizeBand": meta["sizeBand"], "hq": meta.get("hq"),
                 "sector": meta.get("sector"), "reviewCount": rc,
             }
@@ -442,11 +668,14 @@ def stage_b(s, employers: dict[int, str], sort_by: str = "reviews",
 
 def _sort_candidates(candidates: list[dict], sort_by: str) -> None:
     """In-place sort for the checkpoint. 'tz' puts earlier-than-Central HQs first (unknown last);
-    'reviews' is a simple descending review count (most-to-judge first)."""
+    'rating' is descending overall star (graph path); 'reviews' is descending review count."""
     if sort_by == "tz":
         # earlier (more negative offset) first; unknown HQ → +inf so it sinks to the bottom
         candidates.sort(key=lambda c: (c["tzOffsetFromCentral"] is None,
                                        c["tzOffsetFromCentral"] if c["tzOffsetFromCentral"] is not None else 0))
+        return
+    if sort_by == "rating":
+        candidates.sort(key=lambda c: (c.get("ratings") or {}).get("overallRating") or 0, reverse=True)
         return
     candidates.sort(key=lambda c: c["reviewCount"] or 0, reverse=True)
 
@@ -464,6 +693,24 @@ def _tz_label(offset: int | None) -> str:
     return f" (CT{'−' if offset < 0 else '+'}{abs(offset)}h)"
 
 
+def _ratings_label(ratings: dict | None) -> str:
+    """Compact ratings line for the graph path: '★3.9 (cul 4.1 wlb 3.7 ...)'. The sub-ratings are
+    the multi-dimensional signal the analysis will lean on — show them at the checkpoint."""
+    if not ratings:
+        return "no ratings"
+    overall = ratings.get("overallRating")
+    subs = [
+        ("cul", ratings.get("cultureAndValuesRating")),
+        ("wlb", ratings.get("workLifeBalanceRating")),
+        ("comp", ratings.get("compensationAndBenefitsRating")),
+        ("car", ratings.get("careerOpportunitiesRating")),
+        ("mgmt", ratings.get("seniorManagementRating")),
+        ("dei", ratings.get("diversityAndInclusionRating")),
+    ]
+    detail = " ".join(f"{k} {v}" for k, v in subs if v is not None)
+    return f"★{overall}" + (f" ({detail})" if detail else "")
+
+
 def print_checkpoint(candidates: list[dict]):
     print("\n" + "=" * 78)
     print(f"HUMAN CHECKPOINT — {len(candidates)} candidates in the 100-1000 band")
@@ -473,7 +720,11 @@ def print_checkpoint(candidates: list[dict]):
         print(f"\n{i:>2}. {c['name']}{flag}")
         hq = f" | HQ {c['hq']}{_tz_label(c.get('tzOffsetFromCentral'))}" if c.get("hq") else ""
         size = c.get("sizeRaw") or c.get("sizeBand")
-        print(f"    E{c['employerId']} | {c['reviewCount']} reviews | {size}{hq}")
+        # Lead with whichever signal this candidate carries: review count (jobs path) or the
+        # overall rating (graph path, where review count isn't fetched on first pass).
+        rc = c.get("reviewCount")
+        lead = f"{rc} reviews" if rc is not None else _ratings_label(c.get("ratings"))
+        print(f"    E{c['employerId']} | {lead} | {size}{hq}")
         print(f"    {c.get('sector') or '?'} › {c.get('industry') or '?'}")
         if c.get("description"):
             print(f"    \"{c['description'][:140]}\" ({c['descriptionSource']})")
@@ -485,6 +736,44 @@ def print_checkpoint(candidates: list[dict]):
               f"(set PDL_API_KEY for better coverage — see .env.example).")
     print("\nReview candidates.json, remove any you don't want, then run the scrape per company:")
     print("    uv run python winnow.py --employer-id <id> --name <Name>")
+
+
+def _run_graph(s, args, today, ledger, ignore_set, known):
+    """Directory-discovery path (--graph). Pages browse-companies, gates in code, accumulates to
+    candidates.json. No keyword sweep, no per-company overview fetch — the search response already
+    carries size + HQ + ratings."""
+    gate = f"keep bands: {sorted(KEEP_BANDS)}" \
+           + ("; US HQ only" if args.us_only else "") \
+           + (f"; HQ offset <= {args.tz_max_offset}h from Central" if args.tz_max_offset is not None else "")
+    skip = []
+    if known:
+        skip.append(f"{len(known)} gated today")
+    if ignore_set:
+        skip.append(f"{len(ignore_set)} permanently ignored")
+    print(f"Graph discovery — company directory, up to {args.pages} pages "
+          f"(10 companies/page), {args.limit} keepers ({gate})"
+          + (f" [skipping {', '.join(skip)}]" if skip else ""))
+
+    new_candidates = stage_a_graph(
+        s, pages=args.pages, limit=args.limit, us_only=args.us_only,
+        tz_max_offset=args.tz_max_offset, known=known, ledger=ledger, today=today,
+        ignore_set=ignore_set)
+    save_ledger(ledger)
+    save_ignore(ignore_set)
+
+    existing = {str(c["employerId"]): c for c in _load_candidates()}
+    for c in new_candidates:
+        existing[str(c["employerId"])] = c
+    candidates = list(existing.values())
+    _sort_candidates(candidates, args.sort)
+    Path("candidates.json").write_text(json.dumps(candidates, indent=2, ensure_ascii=False))
+
+    print_checkpoint(candidates)
+    print(f"\n→ candidates.json ({len(candidates)} total; +{len(new_candidates)} new this run)")
+    print(f"  scan ledger: {SCAN_LEDGER} ({len(ledger)} gated) | "
+          f"ignore list: {IGNORE_LIST} ({len(ignore_set)} permanent)")
+    print("  Curate a watchlist.json from these, then track velocity over time: track.py")
+    return 0
 
 
 def main():
@@ -499,9 +788,10 @@ def main():
     ap.add_argument("--hq-in", default=None, metavar="CITY, ST",
                     help="True-local gate: keep only companies HQ'd here (e.g. 'Austin, TX'). "
                          "Useful with --national, since 'hiring in X' != 'X company'.")
-    ap.add_argument("--sort", choices=["reviews", "tz"], default="reviews",
-                    help="Checkpoint order: 'reviews' (default, most-to-judge first) or "
-                         "'tz' (HQ timezone, earlier/west of Central first; unknown HQ last)")
+    ap.add_argument("--sort", choices=["reviews", "tz", "rating"], default=None,
+                    help="Checkpoint order: 'reviews' (most-to-judge first), 'tz' (HQ timezone, "
+                         "earlier/west of Central first; unknown HQ last), or 'rating' (overall "
+                         "star, high first). Default: 'rating' for --graph, else 'reviews'.")
     ap.add_argument("--us-only", action="store_true",
                     help="Drop companies with a known-foreign HQ. Unknown/unresolved HQs get the "
                          "benefit of the doubt and are KEPT.")
@@ -509,19 +799,42 @@ def main():
                     help="Keep only US HQs at most N hours EAST of Central (offset <= N). "
                          "0 = Central or west, no east coast; +1 = through Eastern. "
                          "Unknown-HQ companies are KEPT (benefit of the doubt).")
-    ap.add_argument("--pages", type=int, default=5, help="Job result pages to scan (30 listings each)")
+    ap.add_argument("--pages", type=int, default=None, metavar="N",
+                    help="Hard ceiling on pages to scan. Jobs path: 30 listings/page (default 5). "
+                         "Graph path: 10 companies/page — defaults high enough that --limit drives, "
+                         "so you rarely need this. Set it to cap a deep crawl.")
     ap.add_argument("--limit", type=int, default=10, metavar="N",
                     help="Stop after N KEEPERS (companies passing the gate) this run (default 10). "
                          "At ~84%% drop, N=50 gates ~300 companies (~20 min). Run again for the "
                          "next N — the scan ledger skips ones already gated today.")
     ap.add_argument("--rescan", action="store_true",
                     help="Ignore the scan ledger — re-gate companies even if gated today.")
+    ap.add_argument("--graph", action="store_true",
+                    help="Discover from Glassdoor's company DIRECTORY (browse-companies) instead of "
+                         "job postings. Server-filters size to 51-1000; US-only/timezone applied in "
+                         "code off the free HQ field. One POST = 10 companies WITH ratings, no "
+                         "per-company fetch. --pages bounds the crawl (10 companies/page).")
     args = ap.parse_args()
+
+    if args.sort is None:                       # mode-aware default
+        args.sort = "rating" if args.graph else "reviews"
+    if args.pages is None:
+        # Jobs path: 5 pages (150 listings) is plenty. Graph path: let --limit drive — size the page
+        # ceiling generously from the keeper target (10 cards/page, ~50% survive size+geo gates), so
+        # the crawl stops on keepers, not on an arbitrary page cap. +20 pages of slack, min 50.
+        args.pages = 5 if not args.graph else max(50, args.limit * 3 + 20)
 
     s = winnow.new_session()
     today = _today()
     ledger = load_ledger()
-    known = set() if args.rescan else gated_today(ledger, today)
+    ignore_set = load_ignore()
+    # Permanently-ignored ids are skipped on sight in BOTH paths (structural drops never re-checked);
+    # today's-ledger ids are skipped unless --rescan. --rescan still honors the permanent ignore list.
+    ignore_ids = {int(k) for k in ignore_set}
+    known = ignore_ids | (set() if args.rescan else gated_today(ledger, today))
+
+    if args.graph:
+        return _run_graph(s, args, today, ledger, ignore_set, known)
 
     if args.national:
         loc_id = None
@@ -544,8 +857,9 @@ def main():
     print(f"\nStage B — gate {len(employers)} employers until {args.limit} keepers ({gate})")
     new_candidates = stage_b(s, employers, sort_by=args.sort, hq_in=args.hq_in,
                              us_only=args.us_only, tz_max_offset=args.tz_max_offset,
-                             limit=args.limit, ledger=ledger, today=today)
+                             limit=args.limit, ledger=ledger, today=today, ignore_set=ignore_set)
     save_ledger(ledger)
+    save_ignore(ignore_set)
 
     # Merge into candidates.json by id (incremental sweeps accumulate; don't clobber prior keepers).
     existing = {str(c["employerId"]): c for c in _load_candidates()}
