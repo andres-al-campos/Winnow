@@ -25,3 +25,9 @@ winnow.html
 batch_progress.log
 batch_status.json
 batch_run.log
+probe_*.log
+probe_recovery*.log
+refill_time.log
+probe_forward.log
+probe_slow.log
+probe_refill.log

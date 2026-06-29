@@ -39,11 +39,18 @@ PAGE_SIZE = 50          # confirmed working; 1/3 the requests of pageSize 10
 TOLERANCE = 5           # completeness slack (mid-scrape drift, filter skew)
 THROTTLE_PAUSE = 12 * 60        # seconds to wait when we suspect a throttle (empty page)
 MAX_THROTTLE_RETRIES = 4
-PACE_MIN, PACE_MAX = 1.5, 3.5   # polite delay between page requests
-# Edge rate-limit (429/Security page) back-off under --retry. Observed window is
-# ~10-15 min; escalate so a stubborn limit gets progressively longer waits. The last
-# value repeats for any retries beyond the schedule.
-RATE_LIMIT_BACKOFF = [15 * 60, 20 * 60, 30 * 60]
+# Rate limit MEASURED (probe_ratelimit.py / probe_recovery.py, 2026-06-29): the review
+# endpoint is an IP-scoped TOKEN BUCKET, capacity ~20 requests, refill ~6 req/min
+# (~1 token/10s). NOT a per-window "wait 15 min" limit (the old assumption) and NOT a
+# sustainable rate you can pace under indefinitely — 7.7/min still drained it. Fresh
+# sessions don't reset it; Retry-After comes back '0' (uninformative). So: pace at the
+# refill rate to avoid the wall, and when walled, a SHORT pause (a few tokens' worth)
+# clears it — not minutes.
+PACE_MIN, PACE_MAX = 9.0, 12.0  # ~6 req/min — at/below the measured refill rate
+# Walled = bucket empty. Refill is ~1 token/10s, so a short rest restores enough to
+# resume; escalate only mildly in case reputation degraded. Was [15m,20m,30m] (≈150x
+# the measured recovery) before the probe corrected it.
+RATE_LIMIT_BACKOFF = [90, 150, 300]
 
 DATA_DIR = Path("data")
 RAW_DIR = Path("raw")           # raw API responses, persisted before parsing
