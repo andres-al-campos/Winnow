@@ -359,15 +359,17 @@ def stage_b(s, employers: dict[int, str], sort_by: str = "reviews",
     sort_by: 'reviews' (most reviews first) or 'tz' (HQ timezone, earlier/west of Central first).
     us_only: drop any company with a KNOWN-foreign HQ (unknown HQ kept — benefit of the doubt).
     tz_max_offset: keep only US HQs at most this many hours EAST of Central (offset <= N).
-    limit: stop after this many NEW companies are gated this run (the 'scan 10, then 50' knob).
+    limit: stop after this many KEEPERS (companies that PASS the gate) are found this run — the
+    'find 50 candidates' knob. Dropped companies don't count against it (but are still ledgered,
+    so they aren't re-gated today). At ~84% drop, limit=50 means gating ~300 companies (~20 min).
     ledger/today: the dated scan ledger; every gated company (kept OR dropped) is recorded so the
     next sweep skips it today. A throttle/error mid-gate leaves the company unrecorded (retried)."""
     candidates = []
-    gated = 0
+    kept_count = 0
     for eid, name in employers.items():
-        if limit is not None and gated >= limit:
+        if limit is not None and kept_count >= limit:
             if verbose:
-                print(f"  → reached --limit {limit} new companies; stopping the gate")
+                print(f"  → reached --limit {limit} keepers; stopping the gate")
             break
         try:
             meta = fetch_metadata(s, eid, name)
@@ -402,9 +404,10 @@ def stage_b(s, employers: dict[int, str], sort_by: str = "reviews",
             print(f"  [{mark}] E{eid} {name:<40} "
                   f"{meta['sizeRaw'] or '?':<22} hq={meta.get('hq') or '?':<18} reviews={rc} ({confidence})")
 
+        if keep:
+            kept_count += 1
         # Record EVERY gated company (kept or dropped) in today's ledger so a deeper sweep doesn't
         # re-fetch it. Only reached on a successful metadata fetch — a throttle above leaves it out.
-        gated += 1
         if ledger is not None and today is not None:
             ledger[str(eid)] = {
                 "name": name, "gatedOn": today, "kept": keep,
@@ -508,8 +511,9 @@ def main():
                          "Unknown-HQ companies are KEPT (benefit of the doubt).")
     ap.add_argument("--pages", type=int, default=5, help="Job result pages to scan (30 listings each)")
     ap.add_argument("--limit", type=int, default=10, metavar="N",
-                    help="Gate at most N NEW companies this run (default 10). Run again to gate "
-                         "the next N — the scan ledger skips ones already done today.")
+                    help="Stop after N KEEPERS (companies passing the gate) this run (default 10). "
+                         "At ~84%% drop, N=50 gates ~300 companies (~20 min). Run again for the "
+                         "next N — the scan ledger skips ones already gated today.")
     ap.add_argument("--rescan", action="store_true",
                     help="Ignore the scan ledger — re-gate companies even if gated today.")
     args = ap.parse_args()
@@ -537,7 +541,7 @@ def main():
     gate = f"keep bands: {sorted(KEEP_BANDS)}" + (f"; HQ in '{args.hq_in}'" if args.hq_in else "") \
            + ("; US HQ only" if args.us_only else "") \
            + (f"; HQ offset <= {args.tz_max_offset}h from Central" if args.tz_max_offset is not None else "")
-    print(f"\nStage B — metadata gate on up to {args.limit} of {len(employers)} employers ({gate})")
+    print(f"\nStage B — gate {len(employers)} employers until {args.limit} keepers ({gate})")
     new_candidates = stage_b(s, employers, sort_by=args.sort, hq_in=args.hq_in,
                              us_only=args.us_only, tz_max_offset=args.tz_max_offset,
                              limit=args.limit, ledger=ledger, today=today)
