@@ -308,6 +308,13 @@ GRAPH_HEADERS = {
 # (the server filter is a soft bias that leaks ~20% out-of-band — see below).
 _BAND_BOUNDS = {"51 to 200": (51, 200), "201 to 500": (201, 500), "501 to 1000": (501, 1000)}
 
+# Server EMPLOYEES_COUNT range = the span of the KEEP_BANDS we actually want, so narrowing the
+# bands in ref/filter.json (e.g. to just 201-500) tightens the server request too instead of
+# over-fetching 51-1000 and discarding in code.
+_KEPT_BOUNDS = [_BAND_BOUNDS[b] for b in KEEP_BANDS if b in _BAND_BOUNDS]
+SIZE_LO = min(lo for lo, _ in _KEPT_BOUNDS) if _KEPT_BOUNDS else 51
+SIZE_HI = max(hi for _, hi in _KEPT_BOUNDS) if _KEPT_BOUNDS else 1000
+
 # Only ask for what we gate/keep on. Fields beyond the page's default selection (size, headquarters,
 # the 6 sub-ratings) are exposed by the schema — confirmed by probing (VERIFY.md).
 _GRAPH_QUERY = (
@@ -390,7 +397,8 @@ def _graph_candidate(emp: dict) -> dict:
 
 
 def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False,
-                  tz_max_offset: int | None = None, min_rating: float | None = None,
+                  tz_max_offset: int | None = None, tz_min_offset: int | None = None,
+                  min_rating: float | None = None,
                   known: set[int] | None = None,
                   ledger: dict | None = None, today: str | None = None,
                   ignore_set: dict | None = None, excluded: set[str] | None = None,
@@ -418,7 +426,7 @@ def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False
                 print(f"  → reached --limit {limit} keepers; stopping the crawl")
             break
         try:
-            rg = graph_search(s, pg, min_rating=min_rating)
+            rg = graph_search(s, pg, lo=SIZE_LO, hi=SIZE_HI, min_rating=min_rating)
         except _Throttled as t:
             if throttles >= STAGE_A_THROTTLE_RETRIES:
                 if verbose:
@@ -466,7 +474,9 @@ def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False
             status = hq_status(cand["hq"])           # 'us' | 'unknown' | 'foreign'
             off = cand["tzOffsetFromCentral"]
             us_ok = (not us_only) or status != "foreign"
-            tz_ok = (tz_max_offset is None) or status != "us" or off <= tz_max_offset
+            tz_ok = (status != "us") or (
+                ((tz_max_offset is None) or off <= tz_max_offset)
+                and ((tz_min_offset is None) or off >= tz_min_offset))
             keep = us_ok and tz_ok
 
             reason, permanent = None, False
@@ -751,6 +761,17 @@ def _tz_label(offset: int | None) -> str:
     return f" (CT{'−' if offset < 0 else '+'}{abs(offset)}h)"
 
 
+def _tz_band_label(lo: int | None, hi: int | None) -> str:
+    """One-line description of the HQ-timezone band for the gate banner."""
+    if lo is None and hi is None:
+        return ""
+    if lo is not None and hi is not None:
+        return f"; HQ offset {lo}..{hi}h from Central"
+    if hi is not None:
+        return f"; HQ offset <= {hi}h from Central"
+    return f"; HQ offset >= {lo}h from Central"
+
+
 def _ratings_label(ratings: dict | None) -> str:
     """Compact ratings line for the graph path: '★3.9 (cul 4.1 wlb 3.7 ...)'. The sub-ratings are
     the multi-dimensional signal the analysis will lean on — show them at the checkpoint."""
@@ -805,7 +826,7 @@ def _run_graph(s, args, today, ledger, ignore_set, known):
     gate = f"keep bands: {sorted(KEEP_BANDS)}" \
            + (f"; ★>={min_rating}" if min_rating is not None else "") \
            + ("; US HQ only" if args.us_only else "") \
-           + (f"; HQ offset <= {args.tz_max_offset}h from Central" if args.tz_max_offset is not None else "") \
+           + (_tz_band_label(args.tz_min_offset, args.tz_max_offset)) \
            + (f"; skipping {len(excluded)} industries" if excluded else "")
     skip = []
     if known:
@@ -818,7 +839,8 @@ def _run_graph(s, args, today, ledger, ignore_set, known):
 
     new_candidates = stage_a_graph(
         s, pages=args.pages, limit=args.limit, us_only=args.us_only,
-        tz_max_offset=args.tz_max_offset, min_rating=min_rating, known=known,
+        tz_max_offset=args.tz_max_offset, tz_min_offset=args.tz_min_offset,
+        min_rating=min_rating, known=known,
         ledger=ledger, today=today, ignore_set=ignore_set, excluded=excluded)
     save_ledger(ledger)
     save_ignore(ignore_set)
@@ -864,6 +886,10 @@ def main():
                     help="Keep only US HQs at most N hours EAST of Central (offset <= N). "
                          "0 = Central or west, no east coast; +1 = through Eastern. Unknown-HQ kept. "
                          "For --graph, defaults from ref/filter.json (discovery.tz_max_offset).")
+    ap.add_argument("--tz-min-offset", type=int, default=None, metavar="N",
+                    help="Keep only US HQs at least N hours from Central (offset >= N; west = negative). "
+                         "-1 = drop Pacific (-2) and further west. Pairs with --tz-max-offset to make a "
+                         "band. For --graph, defaults from ref/filter.json (discovery.tz_min_offset).")
     ap.add_argument("--pages", type=int, default=None, metavar="N",
                     help="Hard ceiling on pages to scan. Jobs path: 30 listings/page (default 5). "
                          "Graph path: 10 companies/page — defaults high enough that --limit drives, "
@@ -899,6 +925,8 @@ def main():
             args.us_only = disc.get("us_only", False)
         if args.tz_max_offset is None:
             args.tz_max_offset = disc.get("tz_max_offset")
+        if args.tz_min_offset is None:
+            args.tz_min_offset = disc.get("tz_min_offset")
         if args.min_rating is None:
             args.min_rating = disc.get("min_rating")
         elif args.min_rating == 0:               # explicit opt-out
