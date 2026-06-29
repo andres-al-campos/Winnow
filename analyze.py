@@ -495,26 +495,31 @@ def _fmt(x, pct=False, dash="—"):
     return f"{x:.0%}" if pct else f"{x}"
 
 
-# The two-number gut check, automated: high average AND high authenticity = the outlier.
-# Authenticity now uses the Momus POPUP formula (HIGHER = better). Bands match the
-# extension: >10 Good ('reviews appear genuine'), >4 Fair, else Poor. Anchored on
-# Ironclad (★4.56 / auth 13.7) and SonarSource (★2.9 / auth 8.1).
-AUTH_GOOD = 10       # at/above this the curve reads genuine
-AUTH_FAIR = 4        # below this it clusters at extremes (Poor)
+# The gut-check verdict, driven by the THREE signals that stayed legible across the
+# whole 2.9-4.7 range (12 companies): the star average, the recommend rate, the
+# coherence spread, and the keyword composite. The Momus popup scores
+# (distribution/authenticity) are NOT used here — on real high-rated companies they
+# overflow (100/jaggedness → 1019 on a smooth curve) and anti-correlate (auth 6.7 on
+# Zapier, the cleanest). They're kept in the report as detail, just off the headline.
 HIGH_AVG = 4.4       # the magical-outlier average floor
+HIGH_RECOMMEND = 0.85  # a genuine outlier carries the side-channels with the star
+WIDE_SPREAD = 0.15   # gap between recommend/CEO/outlook that trips the incoherence flag
+GREEN_OUTLIER = 8    # keyword composite (of 10) a real outlier clears
 
 
-def _auth_verdict(avg, auth, low_conf):
-    if auth is None or avg is None:
+def _verdict(avg, recommend, spread, green, low_conf):
+    """One-line read from the signals that work, in priority order."""
+    if avg is None:
         return ""
     if low_conf:
-        return "   ← too few reviews to trust; lean on coherence + keywords"
-    if avg >= HIGH_AVG and auth >= AUTH_GOOD:
-        return "   ← ★ MAGICAL OUTLIER: high average + genuine signature"
-    if auth < AUTH_FAIR:
-        return "   ← Poor: reviews cluster at extremes (gamed-looking)"
+        return "   ← too few reviews to trust the curve; lean on recommend% + keywords"
+    if spread is not None and spread > WIDE_SPREAD:
+        return "   ← ⚠ INCOHERENT: the dropdowns disagree with each other (propped-up tell)"
+    if (avg >= HIGH_AVG and recommend is not None and recommend >= HIGH_RECOMMEND
+            and green is not None and green >= GREEN_OUTLIER):
+        return "   ← ★ MAGICAL OUTLIER: high average, side-channels + topics all agree"
     if avg >= HIGH_AVG:
-        return "   ← high average, signature only Fair (some irregularity)"
+        return "   ← high average, but recommend%/keywords don't fully corroborate"
     return ""
 
 
@@ -525,24 +530,32 @@ def report(a: dict) -> str:
     window = f" (most-recent {a['analyzedWindow']} of {a['totalAvailable']})" if a.get("analyzedWindow") else ""
     L.append(f"{name}  —  {a['reviewCount']} reviews{window}")
 
-    # The two-number gut check, up top: high average + LOW authenticity score = the outlier.
+    # The gut-check window, up top: the three signals that read clean across the whole
+    # 2.9-4.7 range — avg, recommend%+spread, keyword composite. (The Momus popup scores
+    # moved down to NATURALNESS; they overflow/anti-correlate on real high-rated companies.)
     n = a["naturalness"]
-    auth = n.get("authenticity")
-    verdict = _auth_verdict(a.get("averageRating"), auth, n.get("lowConfidence"))
-    dist = n.get("distributionScore")
+    c = a["coherence"]
+    k = a["keywords"]
+    rec = c.get("recommendPositive")
+    spread = c.get("spread")
+    green = k.get("green")
+    verdict = _verdict(a.get("averageRating"), rec, spread, green, n.get("lowConfidence"))
     L.append("")
-    L.append(f"  ★ avg rating        {_fmt(a['averageRating'])}      (higher = better)")
-    L.append(f"  ⚖ authenticity      {_fmt(auth)}     (Momus 100/(jag×2★%); HIGHER = better){verdict}")
-    L.append(f"  ◈ distribution      {_fmt(dist)}     (Momus 100/jaggedness; HIGHER = smoother/more trustworthy)")
+    L.append(f"  ★ avg rating        {_fmt(a['averageRating'])}      (higher = better){verdict}")
+    L.append(f"  👍 recommend         {_fmt(rec, pct=True)}     (would-recommend rate; spread {_fmt(spread, pct=True)} between the 3 dials)")
+    L.append(f"  🟢 keywords          {k['compositeGreen']} green     (salient topics colored by reviewer star)")
     h = a["distribution"]
     bars = "  ".join(f"{s}★ {h[s]}" for s in range(5, 0, -1))
     L.append(f"  histogram           {bars}")
 
     L.append("")
     flag = "  ⚠ LOW CONFIDENCE" if n.get("lowConfidence") else ""
-    L.append(f"  NATURALNESS (the two scores' parts){flag}")
+    L.append(f"  NATURALNESS{flag}")
     if n.get("lowConfidence"):
-        L.append(f"    {n['_lowConfidenceNote']} — trust coherence + keyword sentiment instead")
+        L.append(f"    {n['_lowConfidenceNote']} — trust recommend% + keyword sentiment instead")
+    # Momus popup scores — kept for reference, demoted off the headline (overflow/anti-correlate on real data).
+    L.append(f"    distribution      {_fmt(n['distributionScore'])}   (Momus 100/jag; HIGHER=smoother — overflows on a very smooth curve)")
+    L.append(f"    authenticity      {_fmt(n['authenticity'])}   (Momus 100/(jag×2★%); HIGHER=better — noisy on high-rated companies)")
     L.append(f"    jaggedness        {_fmt(n['jaggedness'])}   (curve SD; low=smooth/natural, high=jagged/gamed)")
     L.append(f"    low-star %        {_fmt(n['lowStarPct'], pct=True)}   (share of 1-2★)")
     L.append(f"    two-star %        {_fmt(n['twoStarPct'], pct=True)}   (authenticity's penalty band)")
