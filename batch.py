@@ -350,6 +350,9 @@ def main():
                        employer_id=_eid, page=info["page"],
                        collected=info["collected"], expected=info["expected"],
                        scraped_this_run=scraped_this_run)
+            elif kind == "rate_limit_hints":
+                # The limiter revealed its own rules — log them so we stop guessing the shape.
+                log(f"    ⓘ rate-limit headers ({info.get('status')}): {info['hints']}")
             elif kind == "rate_limit_wait":
                 mins = info["remaining_s"] // 60
                 secs = info["remaining_s"] % 60

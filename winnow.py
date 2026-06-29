@@ -167,7 +167,21 @@ class RateLimited(Exception):
     """Glassdoor's edge/WAF rate limit — a 429 (or the HTML 'Security' page) served
     UPSTREAM of the review API. Distinct from the empty-page in-company throttle:
     this kills the request before any JSON, so it needs a global back-off + retry,
-    not a same-page resume. Surfaced so collect_reviews can wait it out under --retry."""
+    not a same-page resume. Surfaced so collect_reviews can wait it out under --retry.
+
+    Carries `status` and any rate-limit `hints` (Retry-After / X-RateLimit-* headers)
+    so the driver can LOG the limiter's own rules instead of us guessing the shape
+    (per-window vs per-minute). See QUESTIONS.md Q3."""
+
+    # Header names that, if present, reveal the limiter's shape directly.
+    HINT_HEADERS = ("retry-after", "x-ratelimit-limit", "x-ratelimit-remaining",
+                    "x-ratelimit-reset", "ratelimit-limit", "ratelimit-remaining",
+                    "ratelimit-reset", "x-rate-limit-limit", "x-rate-limit-reset")
+
+    def __init__(self, msg, status=None, hints=None):
+        super().__init__(msg)
+        self.status = status
+        self.hints = hints or {}
 
 
 def fetch_page(s: curl.Session, employer_id: int, dynamic_profile_id: int, page: int):
@@ -178,7 +192,12 @@ def fetch_page(s: curl.Session, employer_id: int, dynamic_profile_id: int, page:
     # 429, or a 200/4xx HTML "Security" interstitial — both are the edge rate limit.
     body = _safe(r)
     if r.status_code == 429 or "Security |" in body or "<title>Security" in body:
-        raise RateLimited(f"page {page}: edge rate limit ({r.status_code})")
+        # Scrape any rate-limit hint headers off the response before raising — these tell
+        # us whether the limiter is per-window or per-minute, which our backoff is guessing.
+        hdrs = {k.lower(): v for k, v in dict(getattr(r, "headers", {}) or {}).items()}
+        hints = {h: hdrs[h] for h in RateLimited.HINT_HEADERS if h in hdrs}
+        raise RateLimited(f"page {page}: edge rate limit ({r.status_code})",
+                          status=r.status_code, hints=hints)
     if r.status_code != 200:
         raise RuntimeError(f"reviews POST page {page} returned {r.status_code}: {body}")
     block = _json(r)["data"]["employerReviews"]
@@ -316,7 +335,21 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
             rate_limit_hits += 1
             throttle_events += 1
             wait = RATE_LIMIT_BACKOFF[min(rate_limit_hits - 1, len(RATE_LIMIT_BACKOFF) - 1)]
-            log(f"  {e} — retry {rate_limit_hits}/{retry}; waiting {wait//60}m + re-bootstrap")
+            # If the limiter told us how long to wait, honor it instead of guessing — and
+            # surface ALL its hint headers so we learn the shape (per-window vs per-minute).
+            hints = getattr(e, "hints", {}) or {}
+            if hints:
+                log(f"  rate-limit headers: {hints}")
+                emit("rate_limit_hints", hints=hints, status=getattr(e, "status", None))
+                ra = hints.get("retry-after")
+                try:
+                    server_wait = int(float(ra))
+                    if server_wait > 0:
+                        wait = server_wait
+                        log(f"  honoring Retry-After: {wait}s (overrides {RATE_LIMIT_BACKOFF[0]//60}m ladder)")
+                except (TypeError, ValueError):
+                    pass
+            log(f"  {e} — retry {rate_limit_hits}/{retry}; waiting {wait//60}m{wait%60:02d}s + re-bootstrap")
             # Sleep in 30s slices so a watcher can see the countdown shrink instead of a
             # silent 15-min gap — that's the difference between "rate-limited, waiting"
             # and "hung/dead" when you check the heartbeat.
