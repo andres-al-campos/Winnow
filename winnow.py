@@ -272,7 +272,7 @@ def normalize_review(rv: dict) -> dict:
 
 def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
             max_pages: int | None = None, verbose: bool = True,
-            retry: int = 0) -> dict:
+            retry: int = 0, on_event=None) -> dict:
     """Paginate all reviews with reviewId dedup, completeness proof, throttle/resume.
 
     Returns {"reviews": [...raw...], "block": <page-1 employerReviews>,
@@ -290,6 +290,10 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
     def log(msg):
         if verbose:
             print(msg, flush=True)
+
+    def emit(kind, **info):
+        if on_event:
+            on_event(kind, info)
 
     rate_limit_hits = 0
     while True:
@@ -313,7 +317,16 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
             throttle_events += 1
             wait = RATE_LIMIT_BACKOFF[min(rate_limit_hits - 1, len(RATE_LIMIT_BACKOFF) - 1)]
             log(f"  {e} — retry {rate_limit_hits}/{retry}; waiting {wait//60}m + re-bootstrap")
-            time.sleep(wait)
+            # Sleep in 30s slices so a watcher can see the countdown shrink instead of a
+            # silent 15-min gap — that's the difference between "rate-limited, waiting"
+            # and "hung/dead" when you check the heartbeat.
+            remaining = wait
+            while remaining > 0:
+                emit("rate_limit_wait", page=page, hit=rate_limit_hits,
+                     retry=retry, remaining_s=remaining)
+                slice_s = min(30, remaining)
+                time.sleep(slice_s)
+                remaining -= slice_s
             s = new_session()
             continue   # retry the SAME page; seen-set prevents double counting
 
@@ -334,6 +347,7 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
             raw_reviews.append(r)
 
         log(f"  page {page}: +{len(new)} new ({len(reviews)} returned) | total {len(seen)}/{expected}")
+        emit("page", page=page, collected=len(seen), expected=expected)
 
         complete = expected is not None and len(seen) >= expected - TOLERANCE
         if complete:

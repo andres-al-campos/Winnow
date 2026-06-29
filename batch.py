@@ -34,6 +34,27 @@ import analyze
 CANDIDATES = Path("candidates.json")
 DATA_DIR = Path("data")
 OUT_CSV = Path("batch.csv")
+PROGRESS_LOG = Path("batch_progress.log")  # append-only, timestamped — tail -f this
+STATUS_FILE = Path("batch_status.json")    # one-line snapshot of "where am I right now"
+
+
+def _now() -> str:
+    return time.strftime("%H:%M:%S")
+
+
+def log(msg: str) -> None:
+    """Print AND append to PROGRESS_LOG, so a backgrounded run is always watchable."""
+    line = f"{_now()}  {msg}"
+    print(line, flush=True)
+    with PROGRESS_LOG.open("a") as f:
+        f.write(line + "\n")
+
+
+def status(**fields) -> None:
+    """Overwrite STATUS_FILE with the current state — what the driver is doing right now.
+    Read this one file to know: working / waiting-on-rate-limit / done / dead."""
+    fields["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    STATUS_FILE.write_text(json.dumps(fields, indent=2))
 
 # Polite gap between companies (seconds). Below the per-page pace; the point is to not
 # hammer back-to-back. The rate-limit backoff (winnow --retry) handles the hard wall.
@@ -50,7 +71,7 @@ def scraped_path(employer_id: int) -> Path:
     return DATA_DIR / f"employer-{employer_id}.json"
 
 
-def scrape_one(s, employer_id: int, name: str, retry: int) -> Path | None:
+def scrape_one(s, employer_id: int, name: str, retry: int, on_event=None) -> Path | None:
     """Scrape one company to data/employer-<id>.json (reusing winnow's pieces).
     Returns the path on a complete scrape, None on failure (logged, not raised —
     one bad company shouldn't sink the batch)."""
@@ -59,7 +80,8 @@ def scrape_one(s, employer_id: int, name: str, retry: int) -> Path | None:
         return out
     try:
         dpid = winnow.resolve_dynamic_profile_id(s, employer_id, name)
-        result = winnow.collect(s, employer_id, dpid, retry=retry, verbose=False)
+        result = winnow.collect(s, employer_id, dpid, retry=retry, verbose=False,
+                                on_event=on_event)
     except winnow.RateLimited:
         raise   # let the caller decide; retries are exhausted inside collect
     except Exception as e:
@@ -303,28 +325,59 @@ def main():
     if args.limit:
         cands = cands[:args.limit]
     s = winnow.new_session()
-    print(f"batch: {len(cands)} candidates | retry={args.retry} | gap {GAP_MIN}-{GAP_MAX}s\n")
+    total = len(cands)
+    already = sum(1 for e in cands if scraped_path(e["employerId"]).exists())
+    PROGRESS_LOG.write_text("")  # fresh log per run
+    log(f"batch start: {total} candidates ({already} already cached) | "
+        f"retry={args.retry} | gap {GAP_MIN}-{GAP_MAX}s")
+    status(state="starting", total=total, done=already, scraped_this_run=0)
 
     rows = []
+    scraped_this_run = 0
     for i, e in enumerate(cands, 1):
         eid = e["employerId"]
         name = e.get("name") or f"employer-{eid}"
         existed = scraped_path(eid).exists()
-        print(f"[{i}/{len(cands)}] {name} (E{eid}){'  · cached' if existed else ''}")
+        log(f"[{i}/{total}] {name} (E{eid}){'  · cached' if existed else ''}")
+        status(state="cached" if existed else "scraping", i=i, total=total,
+               company=name, employer_id=eid, scraped_this_run=scraped_this_run)
+
+        def on_event(kind, info, _i=i, _name=name, _eid=eid):
+            # Heartbeat from inside winnow.collect — keeps STATUS_FILE live so a
+            # watcher can tell working/waiting/dead apart at a glance.
+            if kind == "page":
+                status(state="scraping", i=_i, total=total, company=_name,
+                       employer_id=_eid, page=info["page"],
+                       collected=info["collected"], expected=info["expected"],
+                       scraped_this_run=scraped_this_run)
+            elif kind == "rate_limit_wait":
+                mins = info["remaining_s"] // 60
+                secs = info["remaining_s"] % 60
+                status(state="RATE_LIMITED", i=_i, total=total, company=_name,
+                       employer_id=_eid, retry=f"{info['hit']}/{info['retry']}",
+                       waiting=f"{mins}m{secs:02d}s left", scraped_this_run=scraped_this_run)
+
         try:
-            path = scrape_one(s, eid, name, args.retry)
+            path = scrape_one(s, eid, name, args.retry, on_event=on_event)
         except winnow.RateLimited:
-            print("    ✗ rate limit survived all retries — stopping; rerun to resume "
-                  "(already-scraped companies are skipped).")
+            log("    ✗ rate limit survived all retries — stopping; rerun to resume "
+                "(already-scraped companies are skipped).")
+            status(state="STOPPED_RATE_LIMIT", i=i, total=total, company=name,
+                   scraped_this_run=scraped_this_run)
             break
         if path:
+            if not existed:
+                scraped_this_run += 1
             row = score_one(path, _name_map())
             if row:
                 rows.append(row)
-                print(f"    ✓ ★{row['avg']} | rec {row['recommend']} | "
-                      f"leaver-gap {row['leaver_gap']} | traj {row['trajectory']}")
-        if not existed and i < len(cands):
+                log(f"    ✓ ★{row['avg']} | rec {row['recommend']} | "
+                    f"leaver-gap {row['leaver_gap']} | traj {row['trajectory']}")
+        if not existed and i < total:
             time.sleep(random.uniform(GAP_MIN, GAP_MAX))
+
+    status(state="done", total=total, scraped_this_run=scraped_this_run,
+           on_disk=len(list(DATA_DIR.glob("employer-*.json"))))
 
     # Always (re)build the full table from everything on disk, not just this run's rows,
     # so a resumed/partial batch still emits the complete picture.

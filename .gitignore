@@ -22,3 +22,6 @@ com.winnow.track.plist
 .claude/settings.local.json
 batch.csv
 winnow.html
+batch_progress.log
+batch_status.json
+batch_run.log
