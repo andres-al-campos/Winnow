@@ -20,3 +20,4 @@ com.winnow.track.plist
 # macOS / editor
 .DS_Store
 .claude/settings.local.json
+batch.csv
