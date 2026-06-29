@@ -2,24 +2,27 @@
 """
 Winnow discovery — Stage A + Stage B (SPEC §3).
 
-Stage A: query Glassdoor's jobs endpoint for SWE roles in a location (or nationally), aggregate
-         by employer -> {employerId, name, openRoles, roles[]}. Retains EVERY role (title,
-         normalized title, short description fragment, ageInDays) so fit and hiring activity are
-         judgeable as the search broadens.
-Stage B: one cheap overview GET per employer -> size band + review count + sector/website + HQ.
-         Gate to the three Glassdoor size bands overlapping 100-1000 employees.
-         Do NOT drop on review count -- keep all, flag low-confidence (< Dunbar's 150).
-         Optional --hq-in <City, ST> gates to true-local (HQ), since "hiring in X" != "X company".
-         Derives hiring velocity (recency mix + rate + spread) and HQ timezone per company.
+Discovery's only job is to WINNOW the population down to companies inside the filter — it finds
+companies, nothing more. Hiring activity over time is measured later by track.py on the curated
+watchlist; reviews are read by winnow.py. Don't front-load either into discovery.
 
-Emits a candidate list to candidates.json for the human checkpoint. The approved list then
-feeds the review scrape (winnow.py).
+Stage A: query Glassdoor's jobs endpoint (a location, or nationally) and harvest the distinct
+         employer ids off the postings -> {employerId: name}. The jobs are discarded; they're just
+         how Glassdoor lets us find companies (there's no 'list companies' endpoint). A broad
+         multi-keyword sweep unions employers, because one keyword saturates on the same megacorps.
+Stage B: one cheap overview GET per employer -> size band + review count + sector/industry + HQ.
+         Gate to the three Glassdoor size bands overlapping 100-1000 employees; optional
+         --us-only / --tz-max-offset / --hq-in. Keep all on review count, flag low-confidence
+         (< Dunbar's 150). Every gated company (kept OR dropped) is recorded in a dated scan
+         ledger (intervals/scanned.json) so a deeper sweep skips it today.
 
-    uv run python discover.py                                # Austin (default)
-    uv run python discover.py --national                    # drop the location filter
-    uv run python discover.py --location "Denver"
-    uv run python discover.py --keyword "backend engineer" --pages 5 --sort roles
-    uv run python discover.py --sort tz                      # earlier-than-Central HQs first
+Emits an accumulating candidates.json for the human checkpoint. Curate the keepers into
+watchlist.json, then track.py / winnow.py take over.
+
+    uv run python discover.py                                   # Austin, gate 10 new (default)
+    uv run python discover.py --national --us-only --tz-max-offset 0   # US, Central-or-west
+    uv run python discover.py --limit 50                        # gate the next 50 new companies
+    uv run python discover.py --sort tz                         # earlier-than-Central HQs first
     uv run python discover.py --national --hq-in "Austin, TX"   # national search, Austin HQ only
 
 All endpoint shapes confirmed live (see VERIFY.md, probe runs 2 and 3).
@@ -32,6 +35,7 @@ import json
 import re
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import winnow   # reuse session/decoding helpers + the slugify
@@ -49,6 +53,31 @@ KEEP_BANDS = {"51 to 200", "201 to 500", "501 to 1000"}
 ALL_BANDS = ["1 to 50", "51 to 200", "201 to 500", "501 to 1000",
              "1001 to 5000", "5001 to 10000", "10000+"]
 
+# Dated scan ledger: employerId -> {name, gatedOn, kept, sizeBand, hq, sector, reviewCount}.
+# Lives next to track.py's interval store (intervals/ is already gitignored). It is discovery
+# bookkeeping — "who did the sweep already gate today" — NOT the curated watchlist.json. A company
+# gated today (kept OR dropped) is skipped by today's sweep so depth goes to NEW companies.
+SCAN_LEDGER = Path("intervals") / "scanned.json"
+
+
+def _today() -> str:
+    """UTC date string (matches track.py's run-log convention)."""
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def load_ledger(path: Path = SCAN_LEDGER) -> dict:
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def save_ledger(ledger: dict, path: Path = SCAN_LEDGER) -> None:
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(ledger, indent=2, ensure_ascii=False))
+
+
+def gated_today(ledger: dict, today: str) -> set[int]:
+    """Employer ids already gated in today's ledger — skipped on sight during the sweep."""
+    return {int(eid) for eid, rec in ledger.items() if rec.get("gatedOn") == today}
+
 
 # --------------------------------------------------------------------------- #
 # Stage A — jobs discovery
@@ -62,20 +91,49 @@ def resolve_location(s, term: str) -> int:
     return int(hits[0]["locationId"])
 
 
-TITLES_AT_CHECKPOINT = 5   # how many representative titles to print; ALL roles are retained
+# Broad "builds software" net. These are a net to surface distinct EMPLOYERS, not to match a
+# perfect role — a great org matters more than the exact title (see project notes). Seniority
+# variants are omitted on purpose: they surface the same companies with different listings.
+DEV_KEYWORDS = [
+    "software engineer", "software developer", "backend engineer", "full stack engineer",
+    "frontend engineer", "data engineer", "platform engineer", "sde",
+]
 
 
-def stage_a(s, keyword: str, location_id: int | None, pages: int, verbose=True) -> dict[int, dict]:
-    """Aggregate listings by employer, retaining every role for fit + velocity. Returns
-    {employerId: {name, openRoles, roles:[{title, normalized, fragment, ageInDays}]}}.
+def stage_a_sweep(s, keywords: list[str], location_id: int | None, pages: int,
+                  known_today: set[int] | None = None, verbose=True) -> dict[int, str]:
+    """Run Stage A for each keyword and UNION the discovered employers. Discovery's ONLY job is
+    to surface companies inside the filter — the jobs endpoint is just how Glassdoor lets us find
+    employer ids (there's no 'list companies' endpoint). We harvest {employerId: name} and discard
+    the postings; hiring activity is measured later by track.py on the curated watchlist, not here.
 
-    All roles are kept (not capped): the velocity proxies need every posting's age, and the
-    cap only ever bit on big companies the size gate drops anyway (measured: at a cap of 8, the
-    43% of listings lost were all 10000+-headcount giants). Checkpoint still shows just a few.
+    One keyword saturates on the same ~20 megacorps, so the mid-size companies only surface under
+    varied terms — hence the union. `known_today` (employer ids already gated today, from the
+    scan ledger) are skipped on sight so depth goes toward NEW companies, not re-reading giants."""
+    merged: dict[int, str] = {}
+    for kw in keywords:
+        if verbose:
+            print(f"\n  ── sweep keyword: '{kw}' ──")
+        part = stage_a(s, kw, location_id, pages, known_today=known_today, verbose=verbose)
+        merged.update(part)        # {id: name}; later keywords just add ids we hadn't seen
+        if verbose:
+            print(f"  ── union now {len(merged)} distinct new employers ──")
+    return merged
+
+
+def stage_a(s, keyword: str, location_id: int | None, pages: int,
+            known_today: set[int] | None = None, verbose=True) -> dict[int, str]:
+    """Harvest distinct employer ids from one keyword's job-search pages. Returns {employerId: name}.
+    The postings themselves are discarded — discovery only needs the company, not the jobs.
+
+    `known_today`: ids already gated in today's scan ledger; skipped so we don't re-discover the
+    same megacorps page after page. A genuinely-exhausted search returns data.jobListings=null with
+    an `errors` block (confirmed live) — distinct from a throttle (empty list, no errors).
 
     location_id=None drops the location filter (national search). Confirmed live: omitting the
     location keys entirely → 200; passing locationType:"" → 400 (see VERIFY.md probe run 3)."""
-    employers: dict[int, dict] = {}
+    known_today = known_today or set()
+    employers: dict[int, str] = {}
     total = None
     for pg in range(1, pages + 1):
         payload = {
@@ -89,21 +147,25 @@ def stage_a(s, keyword: str, location_id: int | None, pages: int, verbose=True) 
             payload["locationType"] = "CITY"
         r = s.post(JOBS_URL, json=payload, timeout=25)
         jl = winnow._json(r)["data"]["jobListings"]
+        if jl is None:             # exhausted (null + errors block) — genuinely no more results
+            if verbose:
+                print(f"  page {pg}: end of results (jobListings=null)")
+            break
         total = jl.get("totalJobsCount", total)
         listings = jl.get("jobListings", [])
         for item in listings:
-            jv = item.get("jobview", {})
-            header = jv.get("header", {})
+            header = item.get("jobview", {}).get("header", {})
             emp = header.get("employer") or {}
             eid = emp.get("id")
             name = emp.get("name") or header.get("employerNameFromSearch")
             if not eid or not name:
                 continue
-            rec = employers.setdefault(int(eid), {"name": name, "openRoles": 0, "roles": []})
-            rec["openRoles"] += 1
-            rec["roles"].append(_role_from_listing(header, jv.get("job", {})))
+            eid = int(eid)
+            if eid in known_today:     # already gated today (kept OR dropped) — skip, no re-fetch
+                continue
+            employers.setdefault(eid, name)
         if verbose:
-            print(f"  page {pg}: {len(listings)} listings | {len(employers)} distinct employers so far")
+            print(f"  page {pg}: {len(listings)} listings | {len(employers)} new employers so far")
         if not listings:
             break
         time.sleep(1.2)
@@ -134,35 +196,8 @@ def _role_from_listing(header: dict, job: dict) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# derived signals — hiring velocity + timezone
+# HQ timezone
 # --------------------------------------------------------------------------- #
-
-def hiring_velocity(roles: list[dict]) -> dict:
-    """Derive a hiring-activity picture from the postings' ages. Glassdoor exposes only LIVE
-    jobs (every listing comes back expired=False — no closed/expired reqs, no per-company hiring
-    history; confirmed live, VERIFY.md probe run 3). So this is 'how active is hiring right now',
-    not a true open→close velocity. Three cuts:
-      - recency mix: how many open roles posted in the last 7 / 30 / 90 days
-      - rolesPerWeek: openRoles over the span from oldest to newest posting (a crude rate)
-      - spread: oldest / newest posting age, so a tight burst reads differently than stale reqs
-    """
-    ages = [r["ageInDays"] for r in roles if isinstance(r.get("ageInDays"), int)]
-    n = len(roles)
-    if not ages:
-        return {"posted7": 0, "posted30": 0, "posted90": 0,
-                "oldestDays": None, "newestDays": None, "rolesPerWeek": None}
-    oldest, newest = max(ages), min(ages)
-    # span from first to last posting; floor at 1 week so a single-day burst isn't divide-by-zero
-    span_weeks = max((oldest - newest) / 7.0, 1.0)
-    return {
-        "posted7": sum(1 for a in ages if a <= 7),
-        "posted30": sum(1 for a in ages if a <= 30),
-        "posted90": sum(1 for a in ages if a <= 90),
-        "oldestDays": oldest,
-        "newestDays": newest,
-        "rolesPerWeek": round(n / span_weeks, 1),
-    }
-
 
 # US state/abbrev → hours offset from Central (negative = west/earlier, positive = east/later).
 # Coarse on purpose: state granularity, standard offsets, ignores the AZ/DST nuance. Enough to
@@ -189,6 +224,20 @@ def tz_offset(hq: str | None) -> int | None:
         return None
     state = hq.rsplit(",", 1)[1].strip().upper()
     return _TZ_OFFSET_FROM_CENTRAL.get(state)
+
+
+def hq_status(hq: str | None) -> str:
+    """Three-way HQ classification used by the gates so 'unknown' gets the benefit of the doubt
+    while 'known foreign' can still be excluded:
+      'us'      — resolves to a US state (tz_offset is not None)
+      'unknown' — no usable HQ string at all (missing, or no 'City, REGION' shape)
+      'foreign' — has a 'City, REGION' shape but REGION isn't a US state (e.g. 'Bengaluru, India')
+    """
+    if tz_offset(hq) is not None:
+        return "us"
+    if not hq or "," not in hq:
+        return "unknown"
+    return "foreign"
 
 
 # --------------------------------------------------------------------------- #
@@ -259,25 +308,42 @@ def _hq_matches(hq: str | None, want: str) -> bool:
     return all(part.strip() in h for part in want.lower().split(",") if part.strip())
 
 
-def stage_b(s, employers: dict[int, dict], sort_by: str = "reviews",
-            hq_in: str | None = None, us_only: bool = False, verbose=True) -> list[dict]:
-    """Attach metadata, gate on size band (+ optional HQ), flag confidence. Returns kept candidates.
-    sort_by: 'reviews' (most reviews first), 'roles' (most open roles), or 'tz' (HQ timezone,
-    earlier/west of Central first; unknown-HQ companies sort last).
-    us_only: drop any company whose HQ doesn't resolve to a US state (tz_offset is the US test)."""
+def stage_b(s, employers: dict[int, str], sort_by: str = "reviews",
+            hq_in: str | None = None, us_only: bool = False,
+            tz_max_offset: int | None = None, limit: int | None = None,
+            ledger: dict | None = None, today: str | None = None, verbose=True) -> list[dict]:
+    """Gate each employer on size band (+ optional HQ/US/TZ), flag review confidence, enrich kept
+    ones with a description. `employers` is {employerId: name}. Returns kept candidates.
+
+    sort_by: 'reviews' (most reviews first) or 'tz' (HQ timezone, earlier/west of Central first).
+    us_only: drop any company with a KNOWN-foreign HQ (unknown HQ kept — benefit of the doubt).
+    tz_max_offset: keep only US HQs at most this many hours EAST of Central (offset <= N).
+    limit: stop after this many NEW companies are gated this run (the 'scan 10, then 50' knob).
+    ledger/today: the dated scan ledger; every gated company (kept OR dropped) is recorded so the
+    next sweep skips it today. A throttle/error mid-gate leaves the company unrecorded (retried)."""
     candidates = []
-    for eid, rec in employers.items():
+    gated = 0
+    for eid, name in employers.items():
+        if limit is not None and gated >= limit:
+            if verbose:
+                print(f"  → reached --limit {limit} new companies; stopping the gate")
+            break
         try:
-            meta = fetch_metadata(s, eid, rec["name"])
+            meta = fetch_metadata(s, eid, name)
         except Exception as e:
             if verbose:
-                print(f"  E{eid} {rec['name']}: metadata fetch failed ({e}); skipped")
+                print(f"  E{eid} {name}: metadata fetch failed ({e}); skipped (not recorded — retried next run)")
             continue
 
+        off = tz_offset(meta.get("hq"))
+        status = hq_status(meta.get("hq"))     # 'us' | 'unknown' | 'foreign'
         in_band = meta["sizeBand"] in KEEP_BANDS
         hq_ok = _hq_matches(meta.get("hq"), hq_in) if hq_in else True
-        us_ok = (tz_offset(meta.get("hq")) is not None) if us_only else True
-        keep = in_band and hq_ok and us_ok
+        # Unknown HQ gets the benefit of the doubt — kept, not silently dropped (winnow the whole
+        # pile). Only a KNOWN-foreign HQ is excluded by --us-only; the TZ gate only judges US HQs.
+        us_ok = (not us_only) or status != "foreign"
+        tz_ok = (tz_max_offset is None) or status != "us" or off <= tz_max_offset
+        keep = in_band and hq_ok and us_ok and tz_ok
         rc = meta["reviewCount"]
         confidence = "low" if (rc is not None and rc < DUNBAR) else ("ok" if rc else "unknown")
 
@@ -288,21 +354,31 @@ def stage_b(s, employers: dict[int, dict], sort_by: str = "reviews",
                 mark = "drop-hq"      # right size, wrong HQ — only when --hq-in is set
             elif not us_ok:
                 mark = "drop-intl"    # right size, non-US HQ — only when --us-only is set
+            elif not tz_ok:
+                mark = "drop-tz"      # right size, too far east — only when --tz-max-offset is set
             else:
                 mark = "KEEP"
-            print(f"  [{mark}] E{eid} {rec['name']:<40} "
+            print(f"  [{mark}] E{eid} {name:<40} "
                   f"{meta['sizeRaw'] or '?':<22} hq={meta.get('hq') or '?':<18} reviews={rc} ({confidence})")
 
+        # Record EVERY gated company (kept or dropped) in today's ledger so a deeper sweep doesn't
+        # re-fetch it. Only reached on a successful metadata fetch — a throttle above leaves it out.
+        gated += 1
+        if ledger is not None and today is not None:
+            ledger[str(eid)] = {
+                "name": name, "gatedOn": today, "kept": keep,
+                "sizeBand": meta["sizeBand"], "hq": meta.get("hq"),
+                "sector": meta.get("sector"), "reviewCount": rc,
+            }
+
         if keep:
-            desc = enrich.describe(rec["name"], website=meta.get("website"))
+            desc = enrich.describe(name, website=meta.get("website"))
             hq = meta.get("hq")
             candidates.append({
                 "employerId": eid,
-                "name": rec["name"],
-                "openRoles": rec["openRoles"],
-                "roles": rec.get("roles", []),
-                "velocity": hiring_velocity(rec.get("roles", [])),
+                "name": name,
                 "sizeBand": meta["sizeBand"],
+                "sizeRaw": meta.get("sizeRaw"),
                 "hq": hq,
                 "tzOffsetFromCentral": tz_offset(hq),
                 "reviewCount": rc,
@@ -322,14 +398,13 @@ def stage_b(s, employers: dict[int, dict], sort_by: str = "reviews",
 
 def _sort_candidates(candidates: list[dict], sort_by: str) -> None:
     """In-place sort for the checkpoint. 'tz' puts earlier-than-Central HQs first (unknown last);
-    'roles'/'reviews' are simple descending counts."""
+    'reviews' is a simple descending review count (most-to-judge first)."""
     if sort_by == "tz":
         # earlier (more negative offset) first; unknown HQ → +inf so it sinks to the bottom
         candidates.sort(key=lambda c: (c["tzOffsetFromCentral"] is None,
                                        c["tzOffsetFromCentral"] if c["tzOffsetFromCentral"] is not None else 0))
         return
-    key = (lambda c: c["openRoles"]) if sort_by == "roles" else (lambda c: c["reviewCount"] or 0)
-    candidates.sort(key=key, reverse=True)
+    candidates.sort(key=lambda c: c["reviewCount"] or 0, reverse=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -345,24 +420,6 @@ def _tz_label(offset: int | None) -> str:
     return f" (CT{'−' if offset < 0 else '+'}{abs(offset)}h)"
 
 
-def representative_titles(roles: list[dict], n: int = TITLES_AT_CHECKPOINT) -> list[str]:
-    """A few distinct role titles for the checkpoint — dedup on normalized title so we show
-    variety ('Backend Engineer', 'Platform Engineer') rather than five near-identical postings."""
-    seen, out = set(), []
-    for r in roles:
-        title = r.get("title")
-        if not title:
-            continue
-        key = (r.get("normalized") or title).lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(title)
-        if len(out) >= n:
-            break
-    return out
-
-
 def print_checkpoint(candidates: list[dict]):
     print("\n" + "=" * 78)
     print(f"HUMAN CHECKPOINT — {len(candidates)} candidates in the 100-1000 band")
@@ -371,17 +428,9 @@ def print_checkpoint(candidates: list[dict]):
         flag = "  ⚠ thin" if c["confidence"] == "low" else ""
         print(f"\n{i:>2}. {c['name']}{flag}")
         hq = f" | HQ {c['hq']}{_tz_label(c.get('tzOffsetFromCentral'))}" if c.get("hq") else ""
-        print(f"    E{c['employerId']} | {c['reviewCount']} reviews | {c['openRoles']} open roles | "
-              f"{c['sizeBand']} employees{hq}")
+        size = c.get("sizeRaw") or c.get("sizeBand")
+        print(f"    E{c['employerId']} | {c['reviewCount']} reviews | {size}{hq}")
         print(f"    {c.get('sector') or '?'} › {c.get('industry') or '?'}")
-        v = c.get("velocity") or {}
-        if v.get("newestDays") is not None:
-            rate = f"{v['rolesPerWeek']}/wk" if v.get("rolesPerWeek") is not None else "?"
-            print(f"    velocity: {v['posted7']} in 7d, {v['posted30']} in 30d, {v['posted90']} in 90d "
-                  f"| {rate} | freshest {v['newestDays']}d, oldest {v['oldestDays']}d")
-        titles = representative_titles(c.get("roles", []), TITLES_AT_CHECKPOINT)
-        if titles:
-            print(f"    hiring: {', '.join(titles)}")
         if c.get("description"):
             print(f"    \"{c['description'][:140]}\" ({c['descriptionSource']})")
     print("\n" + "-" * 78)
@@ -396,23 +445,38 @@ def print_checkpoint(candidates: list[dict]):
 
 def main():
     ap = argparse.ArgumentParser(description="Discover + gate SWE companies (Stage A+B).")
-    ap.add_argument("--keyword", default="software engineer", help="Job search keyword")
+    ap.add_argument("--keyword", default=None,
+                    help="Single job-search keyword (overrides the default broad dev sweep)")
+    ap.add_argument("--keywords", nargs="+", default=None, metavar="KW",
+                    help="Explicit keyword list to sweep + union (default: broad dev sweep)")
     ap.add_argument("--location", default="Austin", help="Location term (default Austin)")
     ap.add_argument("--national", action="store_true",
                     help="Drop the location filter — search nationwide (overrides --location)")
     ap.add_argument("--hq-in", default=None, metavar="CITY, ST",
                     help="True-local gate: keep only companies HQ'd here (e.g. 'Austin, TX'). "
                          "Useful with --national, since 'hiring in X' != 'X company'.")
-    ap.add_argument("--sort", choices=["reviews", "roles", "tz"], default="reviews",
-                    help="Checkpoint order: 'reviews' (default), 'roles' (most open roles), or "
+    ap.add_argument("--sort", choices=["reviews", "tz"], default="reviews",
+                    help="Checkpoint order: 'reviews' (default, most-to-judge first) or "
                          "'tz' (HQ timezone, earlier/west of Central first; unknown HQ last)")
     ap.add_argument("--us-only", action="store_true",
-                    help="Drop companies whose HQ doesn't resolve to a US state (excludes foreign "
-                         "and unknown-HQ companies)")
+                    help="Drop companies with a known-foreign HQ. Unknown/unresolved HQs get the "
+                         "benefit of the doubt and are KEPT.")
+    ap.add_argument("--tz-max-offset", type=int, default=None, metavar="N",
+                    help="Keep only US HQs at most N hours EAST of Central (offset <= N). "
+                         "0 = Central or west, no east coast; +1 = through Eastern. "
+                         "Unknown-HQ companies are KEPT (benefit of the doubt).")
     ap.add_argument("--pages", type=int, default=5, help="Job result pages to scan (30 listings each)")
+    ap.add_argument("--limit", type=int, default=10, metavar="N",
+                    help="Gate at most N NEW companies this run (default 10). Run again to gate "
+                         "the next N — the scan ledger skips ones already done today.")
+    ap.add_argument("--rescan", action="store_true",
+                    help="Ignore the scan ledger — re-gate companies even if gated today.")
     args = ap.parse_args()
 
     s = winnow.new_session()
+    today = _today()
+    ledger = load_ledger()
+    known = set() if args.rescan else gated_today(ledger, today)
 
     if args.national:
         loc_id = None
@@ -422,19 +486,39 @@ def main():
         if args.location.lower() != "austin":
             loc_id = resolve_location(s, args.location)
         scope = f"{args.location} (loc {loc_id})"
-    print(f"Stage A — '{args.keyword}' jobs {scope}, {args.pages} pages")
-    employers = stage_a(s, args.keyword, loc_id, args.pages)
+    keywords = args.keywords or ([args.keyword] if args.keyword else DEV_KEYWORDS)
+    kw_label = keywords[0] if len(keywords) == 1 else f"{len(keywords)}-keyword dev sweep"
+    print(f"Stage A — {kw_label} jobs {scope}, {args.pages} pages/keyword"
+          + (f" (skipping {len(known)} already gated today)" if known else ""))
+    employers = stage_a_sweep(s, keywords, loc_id, args.pages, known_today=known)
+    print(f"\n→ Stage A union: {len(employers)} NEW distinct employers across {len(keywords)} keyword(s)")
 
     gate = f"keep bands: {sorted(KEEP_BANDS)}" + (f"; HQ in '{args.hq_in}'" if args.hq_in else "") \
-           + ("; US HQ only" if args.us_only else "")
-    print(f"\nStage B — metadata gate on {len(employers)} employers ({gate})")
-    candidates = stage_b(s, employers, sort_by=args.sort, hq_in=args.hq_in, us_only=args.us_only)
+           + ("; US HQ only" if args.us_only else "") \
+           + (f"; HQ offset <= {args.tz_max_offset}h from Central" if args.tz_max_offset is not None else "")
+    print(f"\nStage B — metadata gate on up to {args.limit} of {len(employers)} employers ({gate})")
+    new_candidates = stage_b(s, employers, sort_by=args.sort, hq_in=args.hq_in,
+                             us_only=args.us_only, tz_max_offset=args.tz_max_offset,
+                             limit=args.limit, ledger=ledger, today=today)
+    save_ledger(ledger)
 
+    # Merge into candidates.json by id (incremental sweeps accumulate; don't clobber prior keepers).
+    existing = {str(c["employerId"]): c for c in _load_candidates()}
+    for c in new_candidates:
+        existing[str(c["employerId"])] = c
+    candidates = list(existing.values())
+    _sort_candidates(candidates, args.sort)
     Path("candidates.json").write_text(json.dumps(candidates, indent=2, ensure_ascii=False))
+
     print_checkpoint(candidates)
-    print(f"\n→ candidates.json ({len(candidates)} companies)")
+    print(f"\n→ candidates.json ({len(candidates)} total; +{len(new_candidates)} new this run)")
+    print(f"  scan ledger: {SCAN_LEDGER} ({len(ledger)} companies gated; today's are skipped next run)")
     print("  Curate a watchlist.json from these, then track velocity over time: track.py")
     return 0
+
+
+def _load_candidates(path: Path = Path("candidates.json")) -> list[dict]:
+    return json.loads(path.read_text()) if path.exists() else []
 
 
 if __name__ == "__main__":
