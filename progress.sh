@@ -2,9 +2,9 @@
 # Watch the running Winnow batch. Reads the heartbeat files the batch writes
 # (batch_status.json + batch_progress.log) and reprints every few seconds.
 #
-#   ./progress.sh          # live auto-refreshing summary (Ctrl-C to stop watching)
+#   ./progress.sh          # follow the raw progress log (tail -f) — the default feed
+#   ./progress.sh watch    # live auto-refreshing summary panel (Ctrl-C to stop watching)
 #   ./progress.sh once     # print current state once and exit
-#   ./progress.sh log      # follow the raw progress log (tail -f)
 #
 # Stopping the watcher never stops the batch — they're separate processes.
 
@@ -39,10 +39,9 @@ print(f"on disk: {len([f for f in os.listdir('data') if f.startswith('employer-'
 PY
 }
 
-case "${1:-watch}" in
+case "${1:-log}" in
   once) summary ;;
-  log)  tail -f "$LOG" ;;
-  watch|*)
+  watch)
     while true; do
       clear
       echo "Winnow batch  ·  $(date '+%H:%M:%S')  ·  Ctrl-C to stop watching (batch keeps running)"
@@ -53,4 +52,7 @@ case "${1:-watch}" in
       [ -f "$LOG" ] && tail -6 "$LOG" | sed 's/^/  /'
       sleep 5
     done ;;
+  log|*)
+    [ -f "$LOG" ] || { echo "no $LOG yet — is the batch running?"; exit 1; }
+    tail -f "$LOG" ;;
 esac
