@@ -182,15 +182,18 @@ def enrich_descriptions(eid_names: dict, force: bool = False) -> dict:
 def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
               hires: dict | None = None) -> dict | None:
     """Run the analysis engine; flatten the bits the batch table needs."""
+    doc = json.loads(path.read_text())
+    eid = path.stem.replace("employer-", "")
+    co = doc.get("company")
+    # the real name lives in candidates.json (names), not the slug in the data file — resolve it first
+    # so the keyword salience can strip the company's own name from its top terms.
+    nm = (names or {}).get(eid) or (co.get("name") if isinstance(co, dict) else co) or path.stem
     try:
-        a = analyze.analyze(json.loads(path.read_text()))
+        a = analyze.analyze(doc, company_name=nm)
     except analyze.NotComplete:
         return None
     n, c, k = a["naturalness"], a["coherence"], a["keywords"]
     lg, tj = a["leaverGap"], a["trajectory"]
-    co = a.get("company")
-    eid = path.stem.replace("employer-", "")
-    nm = (names or {}).get(eid) or (co.get("name") if isinstance(co, dict) else co) or path.stem
     co_dict = co if isinstance(co, dict) else {}
     desc = (descs or {}).get(eid) or {}
     hire = (hires or {}).get(eid) or {}
@@ -318,7 +321,6 @@ tr.sel td{background:var(--card);}
 .row2{margin-bottom:10px;}
 .row2 .l{font-size:12px;color:var(--mut);margin-bottom:2px;}
 .kw{display:inline-block;font-size:11px;padding:2px 7px;border-radius:6px;margin:2px 2px 0 0;}
-.kw.more{cursor:pointer;color:var(--mut);border:1px dashed var(--mut);}
 .empty{color:var(--mut);font-size:13px;padding:40px 0;text-align:center;}
 </style></head><body><div class="wrap">
 <h1>Winnow</h1><div class="sub">__N__ companies through the lens — sort, then click a row to drill in.</div>
@@ -436,22 +438,17 @@ function pick(enc){
   const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
   const kws=(r.keywords||[]).slice(0,8).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
   const descTxt=r.description?`<div class="desc">${esc(r.description)}</div>`:"";
-  // open roles — show EVERY open title, greening the ones I'd take (core/adjacent), the rest neutral.
-  // Relevant titles sort first (built that way in hiring.summarize), so a collapsed list leads with
-  // what matters. Collapse past HIRE_SHOWN with a clickable "+N more". '—' = not checked.
+  // open roles — show EVERY open title always (no collapse), greening the ones I'd take
+  // (core/adjacent), the rest grey. Relevant titles sort first (built that way in hiring.summarize),
+  // so the green leads. '—' = not checked.
   let hireTxt;
-  const HIRE_SHOWN=8;
   if(r.hire_total==null) hireTxt='<span class="mut">not checked</span>';
   else if(!r.hire_total) hireTxt='<span class="mut">0 open roles</span>';
   else {
     const all=r.hire_all||[];
-    const chip=o=>`<span class="kw ${o.tier?'gp':'np'}">${esc(o.t)}</span>`;
-    const head=all.slice(0,HIRE_SHOWN).map(chip).join("");
-    const rest=all.slice(HIRE_SHOWN);
-    const more=rest.length
-      ?`<span class="kw more" onclick="this.outerHTML='${rest.map(chip).join("").replace(/'/g,"\\'")}'">+${rest.length} more</span>`:"";
+    const chips=all.map(o=>`<span class="kw ${o.tier?'gp':'np'}">${esc(o.t)}</span>`).join("");
     const note=`<span class="mut"> (${r.hire_core||0} core · ${r.hire_adjacent||0} adj of ${r.hire_total} open)</span>`;
-    hireTxt=head+more+note;
+    hireTxt=chips+note;
   }
   document.getElementById("panel").innerHTML=`
     <h2>${r.name}</h2><div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>${descTxt}

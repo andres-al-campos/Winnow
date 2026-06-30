@@ -578,42 +578,194 @@ _STOP = set((
 _WORD = re.compile(r"[a-zA-Z][a-zA-Z'\-]+")
 KEYWORD_MARGIN = 0.10  # within this of a 50/50 split -> neutral, not a confident color
 TOP_KEYWORDS = 10
+IDF_CACHE = Path("keyword_idf.json")   # corpus document-frequency, built once over all data/*.json
 
 
-def _terms(text: str):
-    return {w for w in (m.lower() for m in _WORD.findall(text or ""))
-            if len(w) > 2 and w not in _STOP}
+def _tokens(text: str) -> list[str]:
+    """Lowercased word tokens, in order (kept for bigram adjacency). Stop/short words become None
+    so a bigram can't bridge across one ('great the management' won't yield 'great management')."""
+    out = []
+    for m in _WORD.findall(text or ""):
+        w = m.lower()
+        out.append(w if len(w) > 2 and w not in _STOP else None)
+    return out
 
 
-def keyword_axis(reviews) -> dict:
-    """Top-N salient terms colored by the STAR of the reviews they appear in.
+def _terms(text: str) -> set[str]:
+    """The salient terms in one document: unigrams + adjacent bigrams (both non-stop). A SET, so
+    document-frequency counts a term once per review regardless of repeats."""
+    toks = _tokens(text)
+    terms = {t for t in toks if t}
+    for a, b in zip(toks, toks[1:]):
+        if a and b:
+            terms.add(f"{a} {b}")
+    return terms
 
-    Salience = document frequency across reviews. Color = share of a term's
-    appearances in 4-5 star reviews (green) vs 1-3 star (red); a near-even split
-    (within KEYWORD_MARGIN of 0.5) reads neutral. Composite = green count over the
-    colored top-N. This is the user's exact apartment-hunt judgment, recovered.
+
+def _cap_tally(text: str, total: Counter, capped: Counter) -> None:
+    """Count, per term, how often its words appear Capitalized vs total — the proper-noun tell.
+    Sentence-initial words are capitalized too, so we DON'T count a word that starts a sentence
+    (follows ., !, ?, or is the very first token) to avoid false positives on real topic words."""
+    raw = _WORD.findall(text or "")
+    if not raw:
+        return
+    # mark which raw tokens are sentence-initial (preceded by sentence-ending punctuation)
+    initial = [False] * len(raw)
+    # crude but effective: a token is sentence-initial if the char before it in text is . ! ? or it's first
+    idx = 0
+    pos = 0
+    for i, tok in enumerate(raw):
+        j = (text or "").find(tok, pos)
+        pos = j + len(tok)
+        prev = (text or "")[max(0, j - 2):j].strip()
+        initial[i] = (i == 0) or prev.endswith((".", "!", "?"))
+    lowered = [t.lower() for t in raw]
+    for i, (rawtok, low) in enumerate(zip(raw, lowered)):
+        if len(low) <= 2 or low in _STOP:
+            continue
+        total[low] += 1
+        if rawtok[0].isupper() and not initial[i]:
+            capped[low] += 1
+
+
+def _load_idf() -> dict:
+    """Corpus document-frequency {term: #companies it appears in}, or {} if not built yet."""
+    if not IDF_CACHE.exists():
+        return {}
+    try:
+        return json.loads(IDF_CACHE.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def build_idf(data_dir: Path = Path("data"), min_companies: int = 2) -> dict:
+    """Document-frequency of every term across all scraped companies — the salience background.
+    A term seen in 1 company only is dropped (min_companies): too rare to score reliably, and
+    usually a proper noun. One 'document' = one company (union of its review terms)."""
+    df: Counter = Counter()
+    n = 0
+    for f in sorted(data_dir.glob("employer-*.json")):
+        try:
+            doc = json.loads(f.read_text())
+        except (json.JSONDecodeError, OSError):
+            continue
+        reviews = doc.get("reviews") or []
+        if not reviews:
+            continue
+        n += 1
+        seen: set[str] = set()
+        for r in reviews:
+            seen |= _terms(_review_text(r))
+        for t in seen:
+            df[t] += 1
+    idf = {"_companies": n, "df": {t: c for t, c in df.items() if c >= min_companies}}
+    IDF_CACHE.write_text(json.dumps(idf, separators=(",", ":")))
+    return idf
+
+
+def _name_words(company_name: str | None) -> set[str]:
+    """Lowercased significant words from the company name + common suffixes, to strip self-reference
+    (a company's own name is its single most 'distinctive' term but says nothing about working there)."""
+    if not company_name:
+        return set()
+    drop = {"inc", "llc", "ltd", "corp", "co", "group", "company", "technologies", "software",
+            "labs", "systems", "solutions", "the"}
+    words = {w for w in re.findall(r"[a-zA-Z]+", company_name.lower()) if len(w) > 2 and w not in drop}
+    return words
+
+
+def keyword_axis(reviews, idf: dict | None = None, company_name: str | None = None) -> dict:
+    """Top-N SALIENT terms (unigrams + bigrams) colored by the STAR of the reviews they appear in.
+
+    Salience, not raw frequency: a term's in-company document-frequency weighted by how RARE it is
+    across the whole scraped corpus (idf). Bland-but-common words ('working', 'company', "it's")
+    appear everywhere, so their idf weight is ~0 and they fall out on their own — no stoplist arms
+    race. Distinctive topics ('burnout', 'equity', 'work life') float to the top. Bigrams compete in
+    the same ranked list and only win when the pair beats its parts; overlapping ones are de-duped.
+
+    Color = share of a term's appearances in 4-5 star reviews (green) vs 1-3 star (red); a near-even
+    split (within KEYWORD_MARGIN of 0.5) reads neutral. Composite = green count over the colored top-N.
     """
+    idf = idf or _load_idf()
+    df_bg = idf.get("df") or {}
+    n_co = idf.get("_companies") or 0
+    import math
+    # idf weight: log(N / df). A term in every company -> ~0; a term in few -> high. Unknown term
+    # (not in the corpus background, e.g. a brand-new scrape) gets a mid weight so it isn't nuked.
+    def weight(term: str) -> float:
+        if not n_co:
+            return 1.0                      # no corpus yet -> behave like plain frequency
+        d = df_bg.get(term)
+        if d is None:
+            return math.log(n_co / 1.0) * 0.5   # unseen across corpus: half-credit, don't favor noise
+        return math.log(n_co / (d + 0.5))
+
     docfreq = Counter()
     hi = Counter()       # appearances in 4-5 star reviews
     lo = Counter()       # appearances in 1-3 star reviews
     in_pros = Counter()  # appearances in a review's pros box
     in_cons = Counter()  # appearances in a review's cons box
+    cap_total = Counter()    # per-word total non-sentence-initial occurrences
+    cap_upper = Counter()    # ...of which were Capitalized -> proper-noun tell
     for r in reviews:
         v = r.get("ratingOverall")
         if not isinstance(v, (int, float)):
             continue
         bucket = hi if round(v) >= 4 else lo
-        for t in _terms(_review_text(r)):
+        text = _review_text(r)
+        for t in _terms(text):
             docfreq[t] += 1
             bucket[t] += 1
         for t in _terms(r.get("pros")):
             in_pros[t] += 1
         for t in _terms(r.get("cons")):
             in_cons[t] += 1
+        _cap_tally(text, cap_total, cap_upper)
+
+    name_words = _name_words(company_name)
+
+    def is_proper(term: str) -> bool:
+        """A term is a proper noun (drop it) if ANY of its words is the company's own name, or is
+        capitalized in >60% of its non-sentence-initial uses with enough evidence to be sure."""
+        for w in term.split():
+            if w in name_words:
+                return True
+            tot = cap_total.get(w, 0)
+            if tot >= 4 and cap_upper.get(w, 0) / tot > 0.6:
+                return True
+        return False
+
+    # rank a wide candidate pool by salience = in-company docfreq * corpus-rarity weight, then drop
+    # proper nouns (names/places/brands) and de-dup overlapping unigram/bigram pairs before top-N.
+    scored = [(t, f * weight(t)) for t, f in docfreq.items() if f >= 2 and not is_proper(t)]
+    scored.sort(key=lambda tf: tf[1], reverse=True)
+    def _stem(w: str) -> str:
+        """Crude singular: drop a trailing plural 's' so 'walker'/'walkers', 'dog'/'dogs' and
+        'leave'/'leaves' collapse to one slot. Just the bare '-s' (not '-es') so 'leaves'->'leave'
+        matches, not 'leav'. Not linguistically perfect — only enough to kill plural twins."""
+        if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+            return w[:-1]
+        return w
+
+    chosen: list[str] = []
+    taken_words: set[str] = set()   # stems already represented, so plural twins don't double up
+    for term, _s in scored:
+        words = term.split()
+        stems = [_stem(w) for w in words]
+        # skip if this term's (stemmed) words are already represented by an earlier, higher-salience
+        # pick: a bigram whose both stems are taken, or a unigram whose stem is taken.
+        if len(stems) == 2 and stems[0] in taken_words and stems[1] in taken_words:
+            continue
+        if len(stems) == 1 and stems[0] in taken_words:
+            continue
+        chosen.append(term)
+        taken_words.update(stems)
+        if len(chosen) >= TOP_KEYWORDS:
+            break
 
     top = []
     green = red = neutral = 0
-    for term, freq in docfreq.most_common(TOP_KEYWORDS):
+    for term in chosen:
         h, l = hi[term], lo[term]
         n = h + l
         share = h / n if n else 0.0
@@ -654,7 +806,7 @@ class NotComplete(Exception):
     """Raised when a review file isn't a complete scrape — scoring it would lie."""
 
 
-def analyze(doc: dict) -> dict:
+def analyze(doc: dict, company_name: str | None = None) -> dict:
     coll = doc.get("collection") or {}
     if not coll.get("complete"):
         note = coll.get("completenessNote") or "no completeness record"
@@ -714,7 +866,7 @@ def analyze(doc: dict) -> dict:
         },
         "wordCountByStar": avg_word_count_by_star(reviews),
         "coherence": coherence(reviews, star_avg),
-        "keywords": keyword_axis(reviews),
+        "keywords": keyword_axis(reviews, company_name=company_name),
         "leaverGap": leaver_gap(reviews),
         # trajectory gets BOTH windows: the capped recent set (current direction) and the
         # full history (lifetime arc) — a company rising recently but declining long-term
@@ -892,10 +1044,20 @@ def _resolve(path_arg: str) -> Path:
 
 def main():
     ap = argparse.ArgumentParser(description="Score a complete Glassdoor review file for fakeness.")
-    ap.add_argument("file", help="data/<slug>.json (or just <slug>)")
+    ap.add_argument("file", nargs="?", help="data/<slug>.json (or just <slug>)")
     ap.add_argument("--json", metavar="PATH", nargs="?", const="",
                     help="also write the analysis as JSON (default analysis/<slug>.json)")
+    ap.add_argument("--build-idf", action="store_true",
+                    help="(Re)build the keyword salience corpus from all data/*.json, then exit")
     args = ap.parse_args()
+
+    if args.build_idf:
+        idf = build_idf()
+        print(f"built {IDF_CACHE}: {idf['_companies']} companies, {len(idf['df'])} terms "
+              f"(≥2 companies). Salient keywords now rank by corpus rarity.")
+        return
+    if not args.file:
+        ap.error("file is required (or use --build-idf)")
 
     path = _resolve(args.file)
     try:
