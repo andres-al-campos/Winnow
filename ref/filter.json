@@ -38,7 +38,8 @@
     "poison_domains": ["structural", "civil", "mechanical", "manufacturing", "electrical", "hvac",
                        "sales", "field", "cnc", "industrial", "chemical", "process",
                        "network admin", "systems admin", "database admin", "architectural",
-                       "architecture |", "data center"],
+                       "architecture |", "data center", "scada", "plc", "bas service",
+                       "bas project", "controls engineer"],
     "exclude": ["structural engineer", "civil engineer", "mechanical engineer", "sales engineer",
                 "field engineer", "engineering manager", "director", "engineer"],
     "_exclude_note": "exclude is matched EXACTLY against the normalized title (bare 'engineer' is too ambiguous to ever match core/adjacent, but isn't worth poisoning — it just won't have a role_token+domain_token pair either) and wins over everything on a tie. poison_domains is the general-purpose version of the same idea for the token matcher: a poison word anywhere in the title vetoes core/adjacent even if a role+domain pair also matched."

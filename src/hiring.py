@@ -54,9 +54,18 @@ ROLES = load_roles()
 def _has_token(text: str, tokens: list[str]) -> bool:
     """Word-boundary match, not raw substring — "process" must not hit "processing", "field" must
     not hit "battlefield"-style compounds. Tokens may themselves be multi-word phrases ("full stack",
-    "site reliability"); \\b around the whole phrase still does the right thing. An optional trailing
-    "s" is allowed so plural postings ("Software Engineers") still match a singular token."""
-    return any(re.search(rf"\b{re.escape(tok)}s?\b", text) for tok in tokens)
+    "site reliability"); \\b around the whole phrase still does the right thing. The token's own
+    trailing "s" (if any) is made optional so both "Software Engineer" and "Software Engineers"
+    match a singular role_token, and both "Systems Engineer" and "System Engineer" match a
+    token that's already written plural ("systems")."""
+    def pattern(tok: str) -> str:
+        stem = tok[:-1] if tok.endswith("s") else tok
+        # \b only fires at a word/non-word transition, so it never anchors right before a token
+        # that starts with punctuation (".net" stays unmatched against "\b\.net\b" — there's no
+        # word char on either side of the leading "."). Use lookaround instead of \b on that edge.
+        lead = r"(?<![\w.])" if stem[:1] in ".-" else r"\b"
+        return rf"{lead}{re.escape(stem)}s?\b"
+    return any(re.search(pattern(tok), text) for tok in tokens)
 
 
 def classify(normalized: str | None, title: str | None, roles: dict = ROLES) -> str | None:
