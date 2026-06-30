@@ -306,6 +306,7 @@ tr.sel td{background:var(--card);}
 .g{color:var(--good);}.b{color:var(--bad);}.w{color:var(--warn);}
 .mut{color:var(--mut);}.u{opacity:.6;}
 .gp{background:var(--goodbg);color:var(--good);}.bp{background:var(--badbg);color:var(--bad);}.wp{background:var(--warnbg);color:var(--warn);}
+.np{background:var(--line);color:var(--mut);}
 .panel{width:260px;flex-shrink:0;background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:16px;position:sticky;top:16px;}
 .panel h2{font-size:16px;font-weight:500;margin:0;}
 .panel .ind{font-size:12px;color:var(--mut);margin-bottom:8px;}
@@ -444,7 +445,7 @@ function pick(enc){
   else if(!r.hire_total) hireTxt='<span class="mut">0 open roles</span>';
   else {
     const all=r.hire_all||[];
-    const chip=o=>`<span class="kw ${o.tier?'gp':''}">${esc(o.t)}</span>`;
+    const chip=o=>`<span class="kw ${o.tier?'gp':'np'}">${esc(o.t)}</span>`;
     const head=all.slice(0,HIRE_SHOWN).map(chip).join("");
     const rest=all.slice(HIRE_SHOWN);
     const more=rest.length
@@ -456,7 +457,7 @@ function pick(enc){
     <h2>${r.name}</h2><div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>${descTxt}
     <div class="stats"><div class="stat"><div class="l">avg</div><div class="v">${tdAvg(r)}</div></div>
       <div class="stat"><div class="l">recommend</div><div class="v">${fmtPct(r.recommend)}</div></div></div>
-    <div class="row2"><div class="l">open roles for me</div><div>${hireTxt}</div></div>
+    <div class="row2"><div class="l">open roles</div><div>${hireTxt}</div></div>
     <div class="row2"><div class="l">leavers say</div><div>${fmtNum(r.leaver_avg)} vs ${fmtNum(r.current_avg)} current ${gapFlag}</div></div>
     <div class="row2"><div class="l">trajectory recent</div><div>${recentTxt}</div></div>
     <div class="row2"><div class="l">· lifetime</div><div>${lifeTxt}</div></div>
