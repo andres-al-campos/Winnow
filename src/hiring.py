@@ -6,17 +6,22 @@ one jobs call per company (employerId-scoped, confirmed live in VERIFY.md) vs a 
 That makes "is it hiring my roles?" the right FIRST heuristic after the filter, before the
 expensive scrape.
 
-This module classifies a company's CURRENT open roles against the tiers in ref/filter.json:
-  core     — my target titles (software/back-end/front-end/data engineer, SDE, ...)
-  adjacent — same-skill roles I'd take (ML/mobile/solutions/devops/security engineer, ...)
-  exclude  — false friends (structural/civil/mechanical, sales/field engineer, manager, bare
-             "engineer") — exclude wins on a tie.
+This module classifies a company's CURRENT open roles against the rules in ref/filter.json. Rather
+than enumerating every phrasing of a software title (an ever-growing, ever-incomplete list), it
+matches CONCEPTS: a title is core/adjacent if it pairs a role_token (engineer, developer, analyst,
+architect, programmer, administrator) with a domain_token (software, cloud, data, infrastructure,
+...) in either order — "Java Developer", "Senior Systems Engineer", "GMS Application Engineer Sr."
+all match without being named individually. phrase_core/phrase_adjacent handle short titles a token
+pair can't catch (e.g. "sde"). poison_domains vetoes a match even when a role+domain pair hits —
+"Manufacturing Engineer" and "CNC Programmer" stay excluded without per-title entries. exclude
+(exact normalized-title match) wins over everything on a tie.
 
 Matched on Glassdoor's `normalizedJobTitle` (clean canonical titles), so the tiers stay reliable.
 Results are cached (hiring.json) like descriptions so the dashboard reads them with no network.
 """
 
 import json
+import re
 from pathlib import Path
 
 import track
@@ -26,27 +31,41 @@ FILTER_FILE = Path(__file__).resolve().parent.parent / "ref" / "filter.json"
 HIRING_CACHE = Path("var") / "hiring.json"   # employerId -> {core, adjacent, titles, total, checkedOn}
 HIRING_CACHE.parent.mkdir(exist_ok=True)
 
-_DEFAULT_ROLES = {"core": [], "adjacent": [], "exclude": []}
+_DEFAULT_ROLES = {
+    "role_tokens": [], "core_domain_tokens": [], "adjacent_domain_tokens": [],
+    "phrase_core": [], "phrase_adjacent": [], "poison_domains": [], "exclude": [],
+}
+_LIST_KEYS = tuple(_DEFAULT_ROLES.keys())
 
 
 def load_roles(path: Path = FILTER_FILE) -> dict:
-    """The role tiers from ref/filter.json (core/adjacent/exclude), lowercased for matching."""
+    """The role-matching rules from ref/filter.json, lowercased for matching."""
     roles = dict(_DEFAULT_ROLES)
     if path.exists():
         block = json.loads(path.read_text()).get("roles", {})
-        for tier in ("core", "adjacent", "exclude"):
-            roles[tier] = [t.lower() for t in block.get(tier, [])]
+        for key in _LIST_KEYS:
+            roles[key] = [t.lower() for t in block.get(key, [])]
     return roles
 
 
 ROLES = load_roles()
 
 
+def _has_token(text: str, tokens: list[str]) -> bool:
+    """Word-boundary match, not raw substring — "process" must not hit "processing", "field" must
+    not hit "battlefield"-style compounds. Tokens may themselves be multi-word phrases ("full stack",
+    "site reliability"); \\b around the whole phrase still does the right thing. An optional trailing
+    "s" is allowed so plural postings ("Software Engineers") still match a singular token."""
+    return any(re.search(rf"\b{re.escape(tok)}s?\b", text) for tok in tokens)
+
+
 def classify(normalized: str | None, title: str | None, roles: dict = ROLES) -> str | None:
     """Tier one posting by its normalized title: 'core' | 'adjacent' | None (irrelevant/excluded).
 
     Exclude wins first (a 'structural engineer' is never core just because it contains 'engineer').
-    Match is exact-on-normalized when possible, else a word-boundary-ish substring on the raw title.
+    Then poison_domains vetoes (manufacturing/civil/mechanical/... anywhere in the title). Then
+    exact phrase matches, then the token pair: a role_token (engineer/developer/...) co-occurring
+    with a domain_token, in either order, on either the normalized or raw title.
     """
     norm = (normalized or "").lower().strip()
     raw = (title or "").lower()
@@ -55,11 +74,18 @@ def classify(normalized: str | None, title: str | None, roles: dict = ROLES) -> 
     # itself. A loose substring here would let bare "engineer" wipe out every real match.
     if norm in roles["exclude"]:
         return None
-    # Core/adjacent: exact on the canonical normalized title first, then a substring on either field.
-    if norm in roles["core"] or any(k in norm or k in raw for k in roles["core"]):
+    if _has_token(norm, roles["poison_domains"]) or _has_token(raw, roles["poison_domains"]):
+        return None
+    if _has_token(norm, roles["phrase_core"]) or _has_token(raw, roles["phrase_core"]):
         return "core"
-    if norm in roles["adjacent"] or any(k in norm or k in raw for k in roles["adjacent"]):
+    if _has_token(norm, roles["phrase_adjacent"]) or _has_token(raw, roles["phrase_adjacent"]):
         return "adjacent"
+    has_role = _has_token(norm, roles["role_tokens"]) or _has_token(raw, roles["role_tokens"])
+    if has_role:
+        if _has_token(norm, roles["core_domain_tokens"]) or _has_token(raw, roles["core_domain_tokens"]):
+            return "core"
+        if _has_token(norm, roles["adjacent_domain_tokens"]) or _has_token(raw, roles["adjacent_domain_tokens"]):
+            return "adjacent"
     return None
 
 
