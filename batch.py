@@ -321,6 +321,10 @@ tr.sel td{background:var(--card);}
 .row2{margin-bottom:10px;}
 .row2 .l{font-size:12px;color:var(--mut);margin-bottom:2px;}
 .kw{display:inline-block;font-size:11px;padding:2px 7px;border-radius:6px;margin:2px 2px 0 0;}
+.roles{max-height:108px;overflow-y:auto;margin-bottom:2px;}
+.roles::-webkit-scrollbar{width:8px;}
+.roles::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px;}
+.roles::-webkit-scrollbar-track{background:transparent;}
 .empty{color:var(--mut);font-size:13px;padding:40px 0;text-align:center;}
 </style></head><body><div class="wrap">
 <h1>Winnow</h1><div class="sub">__N__ companies through the lens — sort, then click a row to drill in.</div>
@@ -448,7 +452,8 @@ function pick(enc){
     const all=r.hire_all||[];
     const chips=all.map(o=>`<span class="kw ${o.tier?'gp':'np'}">${esc(o.t)}</span>`).join("");
     const note=`<span class="mut"> (${r.hire_core||0} core · ${r.hire_adjacent||0} adj of ${r.hire_total} open)</span>`;
-    hireTxt=chips+note;
+    // scroll past a few rows of chips so a 40-role company can't balloon the card; green sorts first.
+    hireTxt=`<div class="roles">${chips}</div>${note}`;
   }
   document.getElementById("panel").innerHTML=`
     <h2>${r.name}</h2><div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>${descTxt}
