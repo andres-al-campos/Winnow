@@ -27,7 +27,7 @@
         <string>track.py</string>
     </array>
 
-    <!-- run from the repo root so track.py finds watchlist.json + writes intervals/ here -->
+    <!-- run from the repo root so track.py finds var/watchlist.json + writes intervals/ here -->
     <key>WorkingDirectory</key>
     <string>__WINNOW_REPO_PATH__</string>
 

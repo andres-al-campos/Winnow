@@ -32,11 +32,14 @@ import winnow
 import analyze
 import hiring
 
-CANDIDATES = Path("candidates.json")
+VAR_DIR = Path("var")
+VAR_DIR.mkdir(exist_ok=True)
+(VAR_DIR / "logs").mkdir(exist_ok=True)
+CANDIDATES = VAR_DIR / "candidates.json"
 DATA_DIR = Path("data")
-OUT_CSV = Path("batch.csv")
-PROGRESS_LOG = Path("batch_progress.log")  # append-only, timestamped — tail -f this
-STATUS_FILE = Path("batch_status.json")    # one-line snapshot of "where am I right now"
+OUT_CSV = VAR_DIR / "batch.csv"
+PROGRESS_LOG = VAR_DIR / "logs" / "batch_progress.log"  # append-only, timestamped — tail -f this
+STATUS_FILE = VAR_DIR / "batch_status.json"    # one-line snapshot of "where am I right now"
 
 
 def _now() -> str:
@@ -135,7 +138,7 @@ def _name_map():
             if e.get("name")}
 
 
-DESC_CACHE = Path("descriptions.json")  # employerId -> {description, source}; keyless enrich, cached
+DESC_CACHE = VAR_DIR / "descriptions.json"  # employerId -> {description, source}; keyless enrich, cached
 
 
 def _describe_map() -> dict:
@@ -269,7 +272,7 @@ def write_table(rows, sort_key, out=OUT_CSV):
     return rows, cols
 
 
-OUT_HTML = Path("winnow.html")
+OUT_HTML = VAR_DIR / "winnow.html"
 
 # Self-contained dashboard: ranked table + drill-down, data baked in as JSON. No server,
 # no network — open the file in any browser. Decoupled from the scrape (the published

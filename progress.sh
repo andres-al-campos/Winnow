@@ -10,8 +10,8 @@
 
 cd "$(dirname "$0")" || exit 1   # run from the repo root regardless of CWD
 
-STATUS=batch_status.json
-LOG=batch_progress.log
+STATUS=var/batch_status.json
+LOG=var/logs/batch_progress.log
 
 summary() {
   if [ ! -f "$STATUS" ]; then

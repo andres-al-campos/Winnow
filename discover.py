@@ -91,6 +91,9 @@ KEEP_BANDS = set(FILTER["discovery"]["size_bands"])
 ALL_BANDS = ["1 to 50", "51 to 200", "201 to 500", "501 to 1000",
              "1001 to 5000", "5001 to 10000", "10000+"]
 
+CANDIDATES = Path("var") / "candidates.json"
+CANDIDATES.parent.mkdir(exist_ok=True)
+
 # Dated scan ledger: employerId -> {name, gatedOn, kept, sizeBand, hq, sector, reviewCount}.
 # Lives next to track.py's interval store (intervals/ is already gitignored). It is discovery
 # bookkeeping — "who did the sweep already gate today" — NOT the curated watchlist.json. A company
@@ -868,7 +871,7 @@ def _run_graph(s, args, today, ledger, ignore_set, known):
             existing[str(c["employerId"])] = c
         merged = list(existing.values())
         _sort_candidates(merged, args.sort)
-        Path("candidates.json").write_text(json.dumps(merged, indent=2, ensure_ascii=False))
+        CANDIDATES.write_text(json.dumps(merged, indent=2, ensure_ascii=False))
         return merged
 
     def _checkpoint(new_so_far: list[dict]) -> None:
@@ -1017,7 +1020,7 @@ def main():
         existing[str(c["employerId"])] = c
     candidates = list(existing.values())
     _sort_candidates(candidates, args.sort)
-    Path("candidates.json").write_text(json.dumps(candidates, indent=2, ensure_ascii=False))
+    CANDIDATES.write_text(json.dumps(candidates, indent=2, ensure_ascii=False))
 
     print_checkpoint(candidates)
     print(f"\n→ candidates.json ({len(candidates)} total; +{len(new_candidates)} new this run)")
@@ -1026,7 +1029,7 @@ def main():
     return 0
 
 
-def _load_candidates(path: Path = Path("candidates.json")) -> list[dict]:
+def _load_candidates(path: Path = CANDIDATES) -> list[dict]:
     return json.loads(path.read_text()) if path.exists() else []
 
 

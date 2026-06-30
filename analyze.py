@@ -578,7 +578,8 @@ _STOP = set((
 _WORD = re.compile(r"[a-zA-Z][a-zA-Z'\-]+")
 KEYWORD_MARGIN = 0.10  # within this of a 50/50 split -> neutral, not a confident color
 TOP_KEYWORDS = 10
-IDF_CACHE = Path("keyword_idf.json")   # corpus document-frequency, built once over all data/*.json
+IDF_CACHE = Path("var") / "keyword_idf.json"   # corpus document-frequency, built once over all data/*.json
+IDF_CACHE.parent.mkdir(exist_ok=True)
 
 
 def _tokens(text: str) -> list[str]:
