@@ -284,7 +284,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 --mut:#a3a299;--good:#5dcaa5;--goodbg:#0f3a2e;--bad:#f09595;--badbg:#3a1717;--warn:#ef9f27;--warnbg:#3a2a0c;}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;}
-.wrap{max-width:1100px;margin:0 auto;padding:24px;}
+.wrap{max-width:1240px;margin:0 auto;padding:24px;}
 h1{font-size:20px;font-weight:500;margin:0 0 2px;}
 .sub{color:var(--mut);font-size:13px;margin-bottom:18px;}
 .bar{display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;}

@@ -726,9 +726,11 @@ def keyword_axis(reviews, idf: dict | None = None, company_name: str | None = No
 
     def is_proper(term: str) -> bool:
         """A term is a proper noun (drop it) if ANY of its words is the company's own name, or is
-        capitalized in >60% of its non-sentence-initial uses with enough evidence to be sure."""
+        capitalized in >60% of its non-sentence-initial uses with enough evidence to be sure.
+        Possessives count: "heap's" is the company "Heap", so strip a trailing 's before matching."""
         for w in term.split():
-            if w in name_words:
+            bare = w[:-2] if w.endswith("'s") else w.rstrip("'")
+            if w in name_words or bare in name_words:
                 return True
             tot = cap_total.get(w, 0)
             if tot >= 4 and cap_upper.get(w, 0) / tot > 0.6:
@@ -743,20 +745,25 @@ def keyword_axis(reviews, idf: dict | None = None, company_name: str | None = No
         """Crude singular: drop a trailing plural 's' so 'walker'/'walkers', 'dog'/'dogs' and
         'leave'/'leaves' collapse to one slot. Just the bare '-s' (not '-es') so 'leaves'->'leave'
         matches, not 'leav'. Not linguistically perfect — only enough to kill plural twins."""
+        if w.endswith("'s"):
+            w = w[:-2]
         if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
             return w[:-1]
         return w
 
+    def _stems(term: str) -> set[str]:
+        """The set of normalized sub-word stems in a term. Splits BOTH spaces and hyphens, so
+        'virtual-first' (one token) and 'virtual first' (a bigram) reduce to the same {virtual,
+        first} and dedup against each other."""
+        return {_stem(w) for w in re.split(r"[\s\-]+", term) if w}
+
     chosen: list[str] = []
-    taken_words: set[str] = set()   # stems already represented, so plural twins don't double up
+    taken_words: set[str] = set()   # stems already represented, so plural/hyphen twins don't double up
     for term, _s in scored:
-        words = term.split()
-        stems = [_stem(w) for w in words]
-        # skip if this term's (stemmed) words are already represented by an earlier, higher-salience
-        # pick: a bigram whose both stems are taken, or a unigram whose stem is taken.
-        if len(stems) == 2 and stems[0] in taken_words and stems[1] in taken_words:
-            continue
-        if len(stems) == 1 and stems[0] in taken_words:
+        stems = _stems(term)
+        # skip if every (stemmed) word in this term is already represented by an earlier, higher-
+        # salience pick — covers plural twins, hyphen variants, and bigram/unigram overlaps.
+        if stems and stems <= taken_words:
             continue
         chosen.append(term)
         taken_words.update(stems)
