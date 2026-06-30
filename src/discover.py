@@ -51,7 +51,7 @@ LOCATION_URL = f"{BASE}/findPopularLocationAjax.htm"
 # candidate IS (size bands, geo, sort, excluded industries) and the analysis thresholds. Edit the
 # file, not the code. Loaded once; CLI flags override per-run. Falls back to baked-in defaults if
 # the file is missing so the module still imports.
-FILTER_FILE = Path(__file__).parent / "ref" / "filter.json"
+FILTER_FILE = Path(__file__).resolve().parent.parent / "ref" / "filter.json"
 _FILTER_DEFAULTS = {
     "discovery": {"size_bands": ["51 to 200", "201 to 500", "501 to 1000"],
                   "us_only": True, "tz_max_offset": 0, "sort": "rating"},
@@ -98,13 +98,13 @@ CANDIDATES.parent.mkdir(exist_ok=True)
 # Lives next to track.py's interval store (intervals/ is already gitignored). It is discovery
 # bookkeeping — "who did the sweep already gate today" — NOT the curated watchlist.json. A company
 # gated today (kept OR dropped) is skipped by today's sweep so depth goes to NEW companies.
-SCAN_LEDGER = Path("intervals") / "scanned.json"
+SCAN_LEDGER = Path("data") / "intervals" / "scanned.json"
 
 # Permanent ignore list: companies dropped for a STRUCTURAL reason that won't change (wrong size
 # band, known-foreign HQ). Unlike the dated ledger (which only skips for today), these ids are
 # skipped on sight FOREVER — no point re-fetching Amazon to confirm it's still > 1000. Persists
 # across runs/days, lives next to the ledger.
-IGNORE_LIST = Path("intervals") / "ignored.json"
+IGNORE_LIST = Path("data") / "intervals" / "ignored.json"
 
 
 def _today() -> str:

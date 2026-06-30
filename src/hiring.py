@@ -22,7 +22,7 @@ from pathlib import Path
 import track
 import winnow
 
-FILTER_FILE = Path(__file__).parent / "ref" / "filter.json"
+FILTER_FILE = Path(__file__).resolve().parent.parent / "ref" / "filter.json"
 HIRING_CACHE = Path("var") / "hiring.json"   # employerId -> {core, adjacent, titles, total, checkedOn}
 HIRING_CACHE.parent.mkdir(exist_ok=True)
 

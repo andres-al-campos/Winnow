@@ -52,8 +52,8 @@ PACE_MIN, PACE_MAX = 9.0, 12.0  # ~6 req/min — at/below the measured refill ra
 # the measured recovery) before the probe corrected it.
 RATE_LIMIT_BACKOFF = [90, 150, 300]
 
-DATA_DIR = Path("data")
-RAW_DIR = Path("raw")           # raw API responses, persisted before parsing
+DATA_DIR = Path("data") / "reviews"
+RAW_DIR = Path("data") / "raw"           # raw API responses, persisted before parsing
 
 
 # --------------------------------------------------------------------------- #

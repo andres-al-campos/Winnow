@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # import winnow from the repo root
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))  # import winnow from src/
 import winnow
 
 # A known-good employer to page against. Heap (E1234... ) — any id with many pages works;

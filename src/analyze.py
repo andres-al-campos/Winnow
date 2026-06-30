@@ -35,13 +35,13 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean, pstdev
 
-DATA_DIR = Path("data")
-ANALYSIS_DIR = Path("analysis")
+DATA_DIR = Path("data") / "reviews"
+ANALYSIS_DIR = Path("data") / "analysis"
 
 # Analysis thresholds come from the shared filter file (ref/filter.json), so discovery and analysis
 # agree on what counts. min_reviews: below it, the naturalness/jaggedness axis is low-confidence.
 # max_reviews: analyze only the most-recent N (fetch is newest-first → current signature + bounded).
-FILTER_FILE = Path(__file__).parent / "ref" / "filter.json"
+FILTER_FILE = Path(__file__).resolve().parent.parent / "ref" / "filter.json"
 _ANALYSIS_DEFAULTS = {"min_reviews": 50, "max_reviews": 350}
 
 
@@ -639,7 +639,7 @@ def _load_idf() -> dict:
         return {}
 
 
-def build_idf(data_dir: Path = Path("data"), min_companies: int = 2) -> dict:
+def build_idf(data_dir: Path = DATA_DIR, min_companies: int = 2) -> dict:
     """Document-frequency of every term across all scraped companies — the salience background.
     A term seen in 1 company only is dropped (min_companies): too rare to score reliably, and
     usually a proper noun. One 'document' = one company (union of its review terms)."""

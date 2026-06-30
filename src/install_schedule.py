@@ -15,7 +15,7 @@ import shutil
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent
+REPO = Path(__file__).resolve().parent.parent
 TEMPLATE = REPO / "launchd" / "com.winnow.track.plist.example"
 OUT = REPO / "launchd" / "com.winnow.track.plist"
 

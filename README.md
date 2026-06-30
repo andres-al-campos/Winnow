@@ -36,7 +36,7 @@ discover.py  →  var/candidates.json  →  batch.py  →  var/batch.csv + var/w
 ```
 
 Generated/runtime files (candidate pool, caches, the dashboard, logs) live under `var/` —
-gitignored, rebuildable from `data/` + a re-scrape. Source stays at the repo root.
+gitignored, rebuildable from `data/reviews/` + a re-scrape. Source stays at the repo root.
 
 The filter that defines a candidate lives in one file, [`ref/filter.json`](ref/filter.json) —
 edit that, not the code. It's the single source of truth for both discovery (what to look for) and
@@ -48,8 +48,8 @@ Walk Glassdoor's company directory and keep only companies inside the filter: si
 timezone range, rating floor, with excluded industries skipped.
 
 ```bash
-uv run python discover.py --graph --limit 60     # 60 fresh candidates under ref/filter.json
-uv run python discover.py --graph --min-rating 4.5
+uv run python src/discover.py --graph --limit 60     # 60 fresh candidates under ref/filter.json
+uv run python src/discover.py --graph --min-rating 4.5
 ```
 
 Writes `var/candidates.json`. Glassdoor's server-side size and rating filters are *soft* (they leak
@@ -62,9 +62,9 @@ The main entry point. For each candidate: pull its reviews (`winnow.py`), score 
 (`analyze.py`), and emit one comparable table across the whole pool.
 
 ```bash
-uv run python batch.py --limit 100 --html        # scrape + score 100, write the dashboard
-uv run python batch.py --rescore-only --html     # no scraping; rebuild the table from data/
-uv run python batch.py --sort leaver_gap         # rank by the trust signal, not the average
+uv run python src/batch.py --limit 100 --html        # scrape + score 100, write the dashboard
+uv run python src/batch.py --rescore-only --html     # no scraping; rebuild the table from data/reviews/
+uv run python src/batch.py --sort leaver_gap         # rank by the trust signal, not the average
 ```
 
 - **`var/batch.csv`** — the ranked table.
@@ -91,8 +91,8 @@ at a glance:
 ### 3. Score one company — `winnow.py` → `analyze.py`
 
 ```bash
-uv run python winnow.py "SonarSource"            # → data/<slug>.json (full reviews)
-uv run python analyze.py data/sonarsource.json   # → the six-axis report
+uv run python src/winnow.py "SonarSource"                     # → data/reviews/<slug>.json (full reviews)
+uv run python src/analyze.py data/reviews/sonarsource.json    # → the six-axis report
 ```
 
 `winnow.py` paginates the reviews endpoint with dedup, completeness self-reporting, and
@@ -136,8 +136,8 @@ changes over time (ramping up, freezing, ghost-churning). Three layers, each ign
 above, so a dashboard can be added without touching collection.
 
 ```bash
-uv run python track.py     # fold a var/watchlist.json into the interval store
-uv run python diff.py      # per-category + company-wide velocity (--json for structured output)
+uv run python src/track.py     # fold a var/watchlist.json into the interval store
+uv run python src/diff.py      # per-category + company-wide velocity (--json for structured output)
 ```
 
 `track.py` is the only part that hits Glassdoor; `diff.py` derives every metric from the store with
@@ -149,15 +149,17 @@ The tracker surfaces the evidence and lets you judge. Details in [`docs/VERIFY.m
 
 | Path | Role |
 | --- | --- |
-| `winnow.py` | Reviews collector + shared session/decoding helpers |
-| `analyze.py` | The fakeness-detection engine (six axes, zero network) |
-| `discover.py` | Walk the directory, gate to the filter → `var/candidates.json` |
-| `batch.py` | Scrape + score the pool → `var/batch.csv` + `var/winnow.html` |
+| `src/` | All source — every command below runs as `uv run python src/<name>.py` |
+| `src/winnow.py` | Reviews collector + shared session/decoding helpers |
+| `src/analyze.py` | The fakeness-detection engine (six axes, zero network) |
+| `src/discover.py` | Walk the directory, gate to the filter → `var/candidates.json` |
+| `src/batch.py` | Scrape + score the pool → `var/batch.csv` + `var/winnow.html` |
 | `progress.sh` | Live view of a running batch (working / waiting / dead) |
-| `enrich.py` | Keyless company descriptions (website + Wikipedia chain) |
-| `track.py`, `diff.py` | Hiring-velocity collection + analysis (secondary) |
-| `install_schedule.py` | launchd plist for scheduled tracking |
+| `src/enrich.py` | Keyless company descriptions (website + Wikipedia chain) |
+| `src/track.py`, `src/diff.py` | Hiring-velocity collection + analysis (secondary) |
+| `src/install_schedule.py` | launchd plist for scheduled tracking |
 | `launchd/` | The plist template + the generated, machine-specific plist (gitignored) |
+| `data/` | `reviews/` (scraped, parsed) + `raw/` (pre-parse API responses) + `analysis/` (scored output) + `intervals/` (hiring-velocity store) — all gitignored |
 | `var/` | Generated/runtime files — candidate pool, caches, dashboard, heartbeat, logs (gitignored) |
 | `ref/` | `filter.json` (the candidate definition) + `industries.json` |
 | `probes/` | Throwaway diagnostics that proved the endpoint shapes |

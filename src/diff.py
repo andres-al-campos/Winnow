@@ -37,7 +37,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-INTERVAL_DIR = Path("intervals")
+INTERVAL_DIR = Path("data") / "intervals"
 MA_WINDOW = 7        # days; the moving-average window over the run-date series
 
 

@@ -24,10 +24,10 @@
         <string>__UV_PATH__</string>
         <string>run</string>
         <string>python</string>
-        <string>track.py</string>
+        <string>src/track.py</string>
     </array>
 
-    <!-- run from the repo root so track.py finds var/watchlist.json + writes intervals/ here -->
+    <!-- run from the repo root so track.py finds var/watchlist.json + writes data/intervals/ here -->
     <key>WorkingDirectory</key>
     <string>__WINNOW_REPO_PATH__</string>
 
@@ -41,9 +41,9 @@
     </dict>
 
     <key>StandardOutPath</key>
-    <string>__WINNOW_REPO_PATH__/intervals/track.log</string>
+    <string>__WINNOW_REPO_PATH__/data/intervals/track.log</string>
     <key>StandardErrorPath</key>
-    <string>__WINNOW_REPO_PATH__/intervals/track.err.log</string>
+    <string>__WINNOW_REPO_PATH__/data/intervals/track.err.log</string>
 
     <key>RunAtLoad</key>
     <false/>

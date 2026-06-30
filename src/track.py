@@ -39,7 +39,7 @@ import winnow
 from discover import JOBS_URL, _role_from_listing
 
 WATCHLIST = Path("var") / "watchlist.json"
-INTERVAL_DIR = Path("intervals")
+INTERVAL_DIR = Path("data") / "intervals"
 RUNS_FILE = INTERVAL_DIR / "runs.json"
 
 PACE = 1.5                 # polite delay between employer fetches

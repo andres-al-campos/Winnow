@@ -15,7 +15,7 @@ RETRY="${2:-6}"
 ts() { date '+%H:%M:%S'; }
 
 echo "[$(ts)] PHASE 1 — discover --graph --limit $LIMIT"
-uv run python discover.py --graph --limit "$LIMIT"
+uv run python src/discover.py --graph --limit "$LIMIT"
 rc=$?
 echo "[$(ts)] PHASE 1 done (exit $rc)"
 if [ "$rc" -ne 0 ]; then
@@ -25,5 +25,5 @@ if [ "$rc" -ne 0 ]; then
 fi
 
 echo "[$(ts)] PHASE 2 — batch: gate + scrape unscraped (retry $RETRY)"
-uv run python batch.py --retry "$RETRY" --html
+uv run python src/batch.py --retry "$RETRY" --html
 echo "[$(ts)] PHASE 2 done (exit $?) — all finished"

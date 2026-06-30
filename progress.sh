@@ -15,7 +15,7 @@ LOG=var/logs/batch_progress.log
 
 summary() {
   if [ ! -f "$STATUS" ]; then
-    echo "no $STATUS yet — is the batch running? (uv run python batch.py ...)"
+    echo "no $STATUS yet — is the batch running? (uv run python src/batch.py ...)"
     return
   fi
   python3 - "$STATUS" <<'PY'
@@ -34,7 +34,7 @@ if d.get("waiting"):
     line += f"  |  {d['waiting']}"
 line += f"  |  scraped this run: {d.get('scraped_this_run','?')}"
 print(line)
-print(f"on disk: {len([f for f in os.listdir('data') if f.startswith('employer-')]) if os.path.isdir('data') else 0} companies"
+print(f"on disk: {len([f for f in os.listdir('data/reviews') if f.startswith('employer-')]) if os.path.isdir('data/reviews') else 0} companies"
       f"   ·   heartbeat {age}s ago" + ("   ⚠ STALE (>120s) — batch may have died" if age > 120 else ""))
 PY
 }
