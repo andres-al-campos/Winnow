@@ -30,6 +30,8 @@ hiring.json
 batch_progress.log
 batch_status.json
 batch_run.log
+overnight.log
+discover_overnight.log
 probe_*.log
 probe_recovery*.log
 refill_time.log
