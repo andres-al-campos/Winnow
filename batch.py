@@ -80,6 +80,16 @@ def scraped_path(employer_id: int) -> Path:
 SCRAPE_CAP = analyze.FILTER.get("scrape_cap", (analyze.MAX_REVIEWS or 350) + 50)
 REVIEW_FLOOR = analyze.MIN_REVIEWS    # skip thin companies after 1 request, not a full scrape
 
+# The discovery rating floor (ref/filter.json discovery.min_rating). The server's RATING_OVERALL
+# filter is soft and leaks sub-floor companies; discovery now re-checks in code, but the table
+# also drops any sub-floor leakers already on disk so the artifact always matches the filter.
+def _min_rating() -> float | None:
+    f = analyze.FILTER_FILE
+    if f.exists():
+        return json.loads(f.read_text()).get("discovery", {}).get("min_rating")
+    return None
+MIN_RATING = _min_rating()
+
 
 class SkippedThin(Exception):
     """Company fell below the review floor on page 1 — scraped 1 request, skipped."""
@@ -141,6 +151,7 @@ def score_one(path: Path, names: dict | None = None) -> dict | None:
         "industry": co_dict.get("industry") or co_dict.get("industryName"),
         "reviews": a["reviewCount"],
         "avg": a["averageRating"],
+        "published": a.get("publishedRating"),  # Glassdoor's own number — the filter gate
         "recommend": c.get("recommendPositive"),
         "ceo": c.get("ceoApprove"),
         "outlook": c.get("outlookPositive"),
@@ -170,9 +181,25 @@ _NUMERIC = ("avg", "recommend", "keywords_green", "leaver_avg", "leaver_gap",
 
 def write_table(rows, sort_key, out=OUT_CSV):
     rows = [r for r in rows if r]
+    # Drop sub-floor leakers: Glassdoor's soft RATING_OVERALL filter lets a few sub-4.0 companies
+    # slip onto disk. The table is the artifact, so it gates on the PUBLISHED rating (the filter's
+    # number), not the recomputed window average. Falls back to avg when published is missing.
+    if MIN_RATING is not None:
+        kept = []
+        for r in rows:
+            gate = r.get("published")
+            if gate is None:
+                gate = r.get("avg")
+            if gate is None or gate >= MIN_RATING:
+                kept.append(r)
+        dropped = len(rows) - len(kept)
+        if dropped:
+            print(f"  (dropped {dropped} sub-★{MIN_RATING} leaker"
+                  f"{'s' if dropped != 1 else ''} — soft server filter)")
+        rows = kept
     if sort_key in _NUMERIC:
         rows.sort(key=lambda r: (r.get(sort_key) is None, -(r.get(sort_key) or 0)))
-    cols = ["name", "reviews", "avg", "recommend", "spread", "keywords_green",
+    cols = ["name", "reviews", "published", "avg", "recommend", "spread", "keywords_green",
             "leaver_avg", "current_avg", "leaver_gap", "trajectory", "jaggedness"]
     with out.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
@@ -265,6 +292,14 @@ function sorted(){
   return rs;
 }
 function tdGap(v){if(v==null)return "—";const c=v<1.0?"g":v>1.5?"b":"";return `<span class="${c}">${fmtNum(v)}</span>`;}
+// Lead with Glassdoor's published rating (the filter gate); when the Winnow recompute over the
+// recent window diverges (capped companies), show it small alongside — that gap IS the signal.
+function tdAvg(r){
+  const p=r.published, w=r.avg;
+  if(p==null) return w==null?"—":(""+w);
+  if(w!=null && w!==p) return `${p} <span class="mut" title="Winnow recompute over recent window">(${w})</span>`;
+  return ""+p;
+}
 function tdTraj(r){
   const t=r.trajectory;
   if(t==null)return "—";
@@ -281,7 +316,7 @@ function render(){
     const [vl,vc]=verdict(r);
     const vcell=vl?`<span class="pill ${vc}">${vl}</span>`:'<span style="color:var(--mut)">clean</span>';
     return `<tr class="row ${selected===r.name?'sel':''}" onclick="pick('${encodeURIComponent(r.name)}')">
-      <td class="name">${r.name}</td><td>${r.avg??"—"}</td><td>${fmtPct(r.recommend)}</td>
+      <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${fmtPct(r.recommend)}</td>
       <td>${tdGap(r.leaver_gap)}</td><td>${tdTraj(r)}</td>
       <td>${r.keywords_green??"—"}/10</td><td>${vcell}</td></tr>`;
   }).join("");
@@ -298,7 +333,7 @@ function pick(enc){
   const kws=(r.keywords||[]).slice(0,8).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
   document.getElementById("panel").innerHTML=`
     <h2>${r.name}</h2><div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>
-    <div class="stats"><div class="stat"><div class="l">avg</div><div class="v">${r.avg??"—"}</div></div>
+    <div class="stats"><div class="stat"><div class="l">avg</div><div class="v">${tdAvg(r)}</div></div>
       <div class="stat"><div class="l">recommend</div><div class="v">${fmtPct(r.recommend)}</div></div></div>
     <div class="row2"><div class="l">leavers say</div><div>${fmtNum(r.leaver_avg)} vs ${fmtNum(r.current_avg)} current ${gapFlag}</div></div>
     <div class="row2"><div class="l">trajectory recent</div><div>${recentTxt}</div></div>
@@ -390,6 +425,7 @@ def main():
             # Heartbeat from inside winnow.collect — keeps STATUS_FILE live so a
             # watcher can tell working/waiting/dead apart at a glance.
             if kind == "page":
+                on_event._logged_wait = False  # a page landed — next wall logs its backoff afresh
                 status(state="scraping", i=_i, total=total, company=_name,
                        employer_id=_eid, page=info["page"],
                        collected=info["collected"], expected=info["expected"],
@@ -398,8 +434,14 @@ def main():
                 # The limiter revealed its own rules — log them so we stop guessing the shape.
                 log(f"    ⓘ rate-limit headers ({info.get('status')}): {info['hints']}")
             elif kind == "rate_limit_wait":
-                mins = info["remaining_s"] // 60
-                secs = info["remaining_s"] % 60
+                rem = info["remaining_s"]
+                mins, secs = rem // 60, rem % 60
+                # Log the wait the first time we see it (the heartbeat fires every 30s slice; we
+                # only want one line in the feed, at the top of the backoff, not a line per slice).
+                if not getattr(on_event, "_logged_wait", False):
+                    log(f"    ⏳ rate-limited — backing off {mins}m{secs:02d}s "
+                        f"(retry {info['hit']}/{info['retry']}), then re-bootstrapping")
+                    on_event._logged_wait = True
                 status(state="RATE_LIMITED", i=_i, total=total, company=_name,
                        employer_id=_eid, retry=f"{info['hit']}/{info['retry']}",
                        waiting=f"{mins}m{secs:02d}s left", scraped_this_run=scraped_this_run)
@@ -424,7 +466,14 @@ def main():
             row = score_one(path, _name_map())
             if row:
                 rows.append(row)
-                log(f"    ✓ ★{row['avg']} | rec {row['recommend']} | "
+                pub, rec_avg = row.get("published"), row["avg"]
+                # Lead with Glassdoor's published rating (what the 4.0 filter gates on); show the
+                # Winnow-recomputed window average only when it diverges (capped companies).
+                if pub is not None and rec_avg is not None and pub != rec_avg:
+                    avg_str = f"★{pub} (Winnow {rec_avg})"
+                else:
+                    avg_str = f"★{pub if pub is not None else rec_avg}"
+                log(f"    ✓ {avg_str} | rec {row['recommend']} | "
                     f"leaver-gap {row['leaver_gap']} | traj {row['trajectory']}")
         if not existed and i < total:
             time.sleep(random.uniform(GAP_MIN, GAP_MAX))
