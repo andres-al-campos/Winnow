@@ -202,6 +202,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
     hire = (hires or {}).get(eid) or {}
     return {
         "name": nm,
+        "eid": eid,
         "industry": co_dict.get("industry") or co_dict.get("industryName"),
         "description": desc.get("description"),    # keyless enrich, cached (blank when no clean match)
         # hiring: relevant open roles right now (employerId-scoped jobs call, cached). The point of
@@ -338,13 +339,30 @@ tr.sel td{background:var(--card);}
 .roles::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px;}
 .roles::-webkit-scrollbar-track{background:transparent;}
 .empty{color:var(--mut);font-size:13px;padding:40px 0;text-align:center;}
+.back{display:inline-block;color:var(--mut);text-decoration:none;font-size:13px;margin-bottom:14px;}
+.back:hover{color:var(--ink);}
+.detail{max-width:880px;margin:0 auto;}
+.detail h1{font-size:24px;margin:0 0 2px;}
+.dgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:18px 0;}
+.dstat{background:var(--card);border:0.5px solid var(--line);border-radius:10px;padding:12px;}
+.dstat .l{font-size:11px;color:var(--mut);margin-bottom:4px;}
+.dstat .v{font-size:18px;font-weight:500;}
+.dstat .sub{font-size:11px;color:var(--mut);margin-top:2px;}
+.section{margin:22px 0;}
+.section h3{font-size:13px;font-weight:500;color:var(--mut);text-transform:uppercase;letter-spacing:.03em;margin:0 0 10px;}
+.badge{display:inline-block;font-size:12px;padding:3px 10px;border-radius:8px;margin-right:8px;}
+.rfilters{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap;}
+.rfilters button{font-size:12px;padding:3px 10px;}
+.review{border-top:0.5px solid var(--line);padding:12px 0;}
+.review:first-child{border-top:0;}
+.review .meta{font-size:12px;color:var(--mut);margin-bottom:6px;display:flex;gap:8px;align-items:center;}
+.review .stars{color:var(--warn);font-weight:500;}
+.review .txt{font-size:13px;line-height:1.6;}
+.review .txt b{font-weight:500;}
+.review .txt .neg{color:var(--bad);}
 </style></head><body><div class="wrap">
-<h1>Winnow</h1><div class="sub">__N__ companies through the lens — sort, then click a row to drill in.</div>
-<div class="bar"><span class="hint">click a column header to sort</span><span style="margin-left:auto" id="count"></span></div>
-<div class="layout">
-  <div class="tablewrap"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
-  <div class="panel" id="panel"><div class="empty">Click a company to see its full read.</div></div>
-</div></div>
+<div id="app"></div>
+</div>
 <script>
 const DATA = __DATA__;
 const fmtPct = v => v==null?"—":Math.round(v*100)+"%";
@@ -374,6 +392,7 @@ const COLS=[
   ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict",null,0],
 ];
 let sortKey="leaver_gap", sortDir=1, selected=null;
+const byName = name => DATA.find(x=>x.name===name);
 function cmp(a,b,key){
   // nulls always sink to the bottom regardless of direction
   const av=a[key], bv=b[key];
@@ -427,7 +446,14 @@ function tdHire(r){
   const adj=r.hire_adjacent?`<span class="mut">${r.hire_core?" · ":""}${r.hire_adjacent}a</span>`:"";
   return `<span title="${esc(t)}">${core}${adj}</span>`;
 }
-function render(){
+function renderTable(){
+  document.getElementById("app").innerHTML=`
+<h1>Winnow</h1><div class="sub">${DATA.length} companies through the lens — sort, then click a row to drill in.</div>
+<div class="bar"><span class="hint">click a column header to sort</span><span style="margin-left:auto" id="count"></span></div>
+<div class="layout">
+  <div class="tablewrap"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
+  <div class="panel" id="panel"><div class="empty">Click a company to see its full read.</div></div>
+</div>`;
   document.getElementById("count").textContent=DATA.length+" companies";
   // Headers ARE the sort controls: click to sort, click again to flip; active one shows ▲/▼.
   document.getElementById("thead").innerHTML="<tr>"+COLS.map(([l,key])=>{
@@ -444,12 +470,16 @@ function render(){
       <td>${r.keywords_green??"—"}/10</td><td>${tdHire(r)}</td><td>${vcell}</td></tr>`;
   }).join("");
 }
+function render(){ renderTable(); }
 function pick(enc){
-  const name=decodeURIComponent(enc); selected=name; render();
-  const r=DATA.find(x=>x.name===name);
+  const name=decodeURIComponent(enc); selected=name;
+  document.querySelectorAll("tr.row").forEach(tr=>tr.classList.remove("sel"));
+  const idx=sorted().findIndex(x=>x.name===name);
+  if(idx>=0) document.querySelectorAll("tr.row")[idx]?.classList.add("sel");
+  const r=byName(name);
   const gapFlag=r.leaver_gap==null?"":r.leaver_gap>-1.0?'<span class="g">★ still high</span>':r.leaver_gap<-1.5?'<span class="b">⚠ propped</span>':"";
   // trajectory shows recent + lifetime slopes; only a SIGNIFICANT slope gets a direction word
-  const trendTxt=(s,sig,p)=>s==null?"—":(sig?`<b>${(s>0?"+":"")+s.toFixed(2)}★/yr</b> ${s>0?'<span class="g">rising</span>':'<span class="b">sliding</span>'}`:`<span class="mut">${(s>0?"+":"")+s.toFixed(2)}★/yr · trend not established (p=${p})</span>`);
+  const trendTxt=(s,sig,p)=>s==null?"—":(sig?`<b>${(s>0?"+":"")+s.toFixed(2)}★/yr</b> ${s>0?'<span class="g">rising</span>':'<span class="b">sliding</span>'}`:`<span class="mut">${(s>0?"+":"")+s.toFixed(2)}★/yr · trend not established${p!=null?` (p=${p})`:""}</span>`);
   const recentTxt=trendTxt(r.trajectory,r.traj_sig,r.traj_p);
   const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
   const kws=(r.keywords||[]).slice(0,8).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
@@ -478,7 +508,117 @@ function pick(enc){
     <div class="row2"><div class="l">keywords ${r.keywords_green??"—"}/10 green</div><div>${kws}</div></div>
     <a href="#company=${enc}" class="more">Full breakdown + reviews →</a>`;
 }
-render();
+
+// --- detail page ----------------------------------------------------------
+let reviewCache={}, reviewFilter=null;   // reviewCache: eid -> reviews array (fetched once per session)
+function bandColor(band){
+  if(!band) return "";
+  if(band.startsWith("far below")) return "b";
+  if(band.startsWith("below")) return "w";
+  if(band.startsWith("far above")) return "g";
+  return "";
+}
+async function renderDetail(name){
+  const r=byName(name);
+  if(!r){ document.getElementById("app").innerHTML='<a href="#" class="back">← back</a><div class="empty">Unknown company.</div>'; return; }
+  const gapFlag=r.leaver_gap==null?"":r.leaver_gap>-1.0?'<span class="g">★ still high</span>':r.leaver_gap<-1.5?'<span class="b">⚠ propped</span>':"";
+  const trendTxt=(s,sig,p)=>s==null?"—":(sig?`<b>${(s>0?"+":"")+s.toFixed(2)}★/yr</b> ${s>0?'<span class="g">rising</span>':'<span class="b">sliding</span>'}`:`<span class="mut">${(s>0?"+":"")+s.toFixed(2)}★/yr · trend not established${p!=null?` (p=${p})`:""}</span>`);
+  const recentTxt=trendTxt(r.trajectory,r.traj_sig,r.traj_p);
+  const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
+  const kws=(r.keywords||[]).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
+  const descTxt=r.description?`<div class="desc">${esc(r.description)}</div>`:"";
+  let hireTxt;
+  if(r.hire_total==null) hireTxt='<span class="mut">not checked</span>';
+  else if(!r.hire_total) hireTxt='<span class="mut">0 open roles</span>';
+  else {
+    const chips=(r.hire_all||[]).map(o=>`<span class="kw ${o.tier?'gp':'np'}">${esc(o.t)}</span>`).join("");
+    hireTxt=`<div class="roles" style="max-height:none">${chips}</div><div class="mut" style="font-size:12px;margin-top:4px">${r.hire_core||0} core · ${r.hire_adjacent||0} adjacent of ${r.hire_total} open</div>`;
+  }
+  const burstTxt=r.burst_count==null?"—":r.burst_flagged
+    ?`<span class="badge bp">templated burst detected</span><span class="mut">${r.burst_count} review-volume burst${r.burst_count===1?"":"s"} found</span>`
+    :`<span class="mut">${r.burst_count} burst${r.burst_count===1?"":"s"} found, none templated</span>`;
+  const lengthTxt=r.length_ratio==null?'<span class="mut">not enough reviews in both groups</span>'
+    :`<span class="${bandColor(r.length_band)}">${r.length_band}</span> <span class="mut">(${r.length_percentile!=null?r.length_percentile+"th pct, ":""}5★/floor ratio ${r.length_ratio})</span>`;
+
+  document.getElementById("app").innerHTML=`
+<a href="#" class="back">← back to table</a>
+<div class="detail">
+  <h1>${r.name}</h1>
+  <div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>
+  ${descTxt}
+  <div class="dgrid">
+    <div class="dstat"><div class="l">rating</div><div class="v">${tdAvg(r)}</div></div>
+    <div class="dstat"><div class="l">recommend</div><div class="v">${fmtPct(r.recommend)}</div></div>
+    <div class="dstat"><div class="l">ceo approve</div><div class="v">${fmtPct(r.ceo)}</div></div>
+    <div class="dstat"><div class="l">outlook</div><div class="v">${fmtPct(r.outlook)}</div></div>
+    <div class="dstat"><div class="l">coherence spread</div><div class="v">${fmtPct(r.spread)}</div><div class="sub">${r.spread!=null&&r.spread>0.15?"incoherent":"consistent"}</div></div>
+    <div class="dstat"><div class="l">leaver gap</div><div class="v">${fmtNum(r.leaver_gap)}</div><div class="sub">${gapFlag||"—"}</div></div>
+  </div>
+
+  <div class="section"><h3>Trajectory</h3>
+    <div class="row2"><div class="l">recent</div><div>${recentTxt}</div></div>
+    <div class="row2"><div class="l">lifetime</div><div>${lifeTxt}</div></div>
+  </div>
+
+  <div class="section"><h3>Trust signals</h3>
+    <div class="row2"><div class="l">leavers say</div><div>${fmtNum(r.leaver_avg)} vs ${fmtNum(r.current_avg)} current ${gapFlag}</div></div>
+    <div class="row2"><div class="l">burst uniformity</div><div>${burstTxt}</div></div>
+    <div class="row2"><div class="l">5★ length vs own floor</div><div>${lengthTxt}</div></div>
+  </div>
+
+  <div class="section"><h3>Open roles</h3>${hireTxt}</div>
+
+  <div class="section"><h3>Keywords</h3><div>${kws}</div></div>
+
+  <div class="section"><h3>Reviews</h3>
+    <div id="reviewsBox"><div class="empty">Loading reviews…</div></div>
+  </div>
+</div>`;
+  loadReviews(r);
+}
+async function loadReviews(r){
+  if(!r.eid){ document.getElementById("reviewsBox").innerHTML='<div class="empty">No review data linked for this company.</div>'; return; }
+  try{
+    if(!reviewCache[r.eid]){
+      const res=await fetch(`data/reviews/employer-${r.eid}.json`);
+      if(!res.ok) throw new Error(res.status);
+      const doc=await res.json();
+      reviewCache[r.eid]=doc.reviews||[];
+    }
+    reviewFilter=null;
+    renderReviews(r.eid);
+  }catch(e){
+    document.getElementById("reviewsBox").innerHTML='<div class="empty">Couldn\\'t load reviews (served over file://? run dashboard.sh instead).</div>';
+  }
+}
+function renderReviews(eid){
+  const all=reviewCache[eid]||[];
+  const stars=[5,4,3,2,1];
+  const counts=Object.fromEntries(stars.map(s=>[s,all.filter(x=>x.ratingOverall===s).length]));
+  const list=(reviewFilter==null?all:all.filter(x=>x.ratingOverall===reviewFilter)).slice(0,100);
+  const filterBtns=`<button class="${reviewFilter==null?'on':''}" onclick="reviewFilter=null;renderReviews('${eid}')">all (${all.length})</button>`+
+    stars.map(s=>`<button class="${reviewFilter===s?'on':''}" onclick="reviewFilter=${s};renderReviews('${eid}')">${s}★ (${counts[s]||0})</button>`).join("");
+  const rows=list.map(rv=>{
+    const date=rv.date||"";
+    const status=rv.isCurrentJob?"current":"former";
+    const title=esc(rv.jobTitle||"");
+    const txt=[rv.summary?`<b>${esc(rv.summary)}</b>`:"",
+               rv.pros?`<div>+ ${esc(rv.pros)}</div>`:"",
+               rv.cons?`<div class="neg">− ${esc(rv.cons)}</div>`:""].filter(Boolean).join("");
+    return `<div class="review"><div class="meta"><span class="stars">${rv.ratingOverall}★</span><span>${date}</span><span>${status}</span><span>${title}</span></div><div class="txt">${txt}</div></div>`;
+  }).join("") || '<div class="empty">No reviews in this filter.</div>';
+  document.getElementById("reviewsBox").innerHTML=`<div class="rfilters">${filterBtns}</div>${rows}${list.length<((reviewFilter==null?all.length:counts[reviewFilter])||0)?`<div class="mut" style="font-size:12px;margin-top:8px">showing first 100</div>`:""}`;
+}
+
+// --- router ----------------------------------------------------------------
+function route(){
+  const h=location.hash;
+  const m=h.match(/^#company=(.+)$/);
+  if(m) renderDetail(decodeURIComponent(m[1]));
+  else renderTable();
+}
+window.addEventListener("hashchange", route);
+route();
 </script></body></html>"""
 
 
