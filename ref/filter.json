@@ -22,6 +22,17 @@
     "scrape_cap": 700,
     "_scrape_cap_note": "Scrape this many newest reviews per company (>= max_reviews). The recent headline uses max_reviews; the LIFETIME trajectory uses the full scraped set, so this needs depth for the long-arc fit. 700 covers ~10-15yr for most companies; the ~6 ultra-high-volume giants (busy universities) still get a truncated lifetime but keep every other signal. null = scrape full history (slow on giants)."
   },
+  "roles": {
+    "_note": "Is the company hiring something I could actually take? Matched against Glassdoor's normalizedJobTitle (clean canonical titles). A jobs call is cheap (1 request) vs a review scrape (~63s), so this is the FIRST heuristic after the filter — check hiring before spending the expensive scrape. Tier each match: core = my target, adjacent = same skills, exclude = false friends. Edit these lists as real titles come back.",
+    "core": ["software engineer", "back end engineer", "front end engineer",
+             "full stack engineer", "data engineer", "platform engineer", "sde", "software developer"],
+    "adjacent": ["machine learning engineer", "mobile engineer", "solutions engineer",
+                 "devops engineer", "site reliability engineer", "security engineer",
+                 "data scientist", "backend developer", "frontend developer"],
+    "exclude": ["structural engineer", "civil engineer", "mechanical engineer", "sales engineer",
+                "field engineer", "engineering manager", "director", "engineer"],
+    "_exclude_note": "Dropped on purpose: structural/civil/mechanical (physical PE, not software), sales/field engineer (customer-facing, not building), engineering manager + director (IC roles only), and bare 'engineer' (too ambiguous — could be anything). Exclude wins over core/adjacent on a tie."
+  },
   "exclude_industries": [
     "Legal",
     "Aerospace & Defense",
