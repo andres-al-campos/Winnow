@@ -71,8 +71,15 @@ uv run python src/batch.py --sort leaver_gap         # rank by the trust signal,
 ```
 
 - **`var/batch.csv`** — the ranked table.
-- **`winnow.html`** — a self-contained dashboard (ranked list + per-company drill-down), data
-  baked in as JSON. No server, no network: open it in any browser, and it never calls Glassdoor.
+- **`winnow.html`** — a self-contained dashboard (ranked list, per-company drill-down panel, and a
+  full insights page per company with its review browser). Scores are baked in as JSON; it never
+  calls Glassdoor. The review browser fetches `data/reviews/employer-*.json` on demand, so open it
+  via `./dashboard.sh` rather than double-clicking the file — browsers block `fetch()` over `file://`.
+
+```bash
+./dashboard.sh         # serve + open winnow.html (plug and play)
+./dashboard.sh stop    # stop the local server
+```
 
 A thin company (below the review floor) is detected on page 1 and skipped after a single request,
 so the scrape budget goes to review-rich companies first. The table gates on Glassdoor's
@@ -157,6 +164,7 @@ The tracker surfaces the evidence and lets you judge. Details in [`docs/VERIFY.m
 | `src/analyze.py` | The fakeness-detection engine (six axes, zero network) |
 | `src/discover.py` | Walk the directory, gate to the filter → `var/candidates.json` |
 | `src/batch.py` | Scrape + score the pool → `var/batch.csv` + `winnow.html` |
+| `dashboard.sh` | Serve + open `winnow.html` (needed for the lazy-loaded review browser) |
 | `progress.sh` | Live view of a running batch (working / waiting / dead) |
 | `src/enrich.py` | Keyless company descriptions (website + Wikipedia chain) |
 | `src/track.py`, `src/diff.py` | Hiring-velocity collection + analysis (secondary) |
