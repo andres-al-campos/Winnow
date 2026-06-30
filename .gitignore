@@ -8,11 +8,13 @@ __pycache__/
 # Winnow data outputs
 data/
 raw/
+analysis/
 probe_out/
 candidates.json
 intervals/
 watchlist.json
 com.winnow.track.plist
+scratch_backup/
 
 # Env / secrets
 .env

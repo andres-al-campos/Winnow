@@ -6,14 +6,17 @@ rate limit (fast refill). Those want opposite strategies: wait out a window vs. 
 the steady pace. This fires requests at a fixed cadence, timestamps each, and on the first
 wall dumps the limiter's own headers (Retry-After / X-RateLimit-*) — see QUESTIONS.md Q3.
 
-  uv run python probe_ratelimit.py --rps 0.5 --max 80      # ~1 req / 2s, up to 80 reqs
+  uv run python probes/probe_ratelimit.py --rps 0.5 --max 80      # ~1 req / 2s, up to 80 reqs
 
 Read the output: requests-until-wall ÷ elapsed-seconds = the actual req/min at the wall.
 If a short Retry-After comes back, it's per-minute and our 15m backoff is over-waiting.
 """
 import argparse
+import sys
 import time
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # import winnow from the repo root
 import winnow
 
 # A known-good employer to page against. Heap (E1234... ) — any id with many pages works;
