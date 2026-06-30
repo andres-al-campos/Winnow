@@ -178,23 +178,31 @@ def band_for_percentile(pct):
 # driver
 # --------------------------------------------------------------------------- #
 
-def analyze_company(path: Path, high_star=5, floor_stars=(1, 2), corpus_ratios=None,
+def analyze_reviews(reviews, high_star=5, floor_stars=(1, 2), corpus_ratios=None,
                      min_per_group=MIN_PER_GROUP):
-    doc = json.loads(path.read_text())
-    reviews = doc.get("reviews") or []
-    name = doc.get("employer", {}).get("name") or path.stem
-
+    """Same pipeline as analyze_company, but takes reviews already in memory —
+    for callers (analyze.py) that have already loaded and capped the review set."""
     gap = length_gap(reviews, high_star=high_star, floor_stars=floor_stars,
                       min_per_group=min_per_group)
     if gap is None:
-        return name, None
+        return None
 
     high = _word_counts(reviews, {high_star})
     floor = _word_counts(reviews, set(floor_stars))
     perm_p = _permutation_p(high, floor, gap["ratio"])
     pct = percentile_rank(corpus_ratios, gap["ratio"]) if corpus_ratios else None
 
-    return name, {"gap": gap, "perm_p": perm_p, "percentile": pct, "band": band_for_percentile(pct)}
+    return {"gap": gap, "perm_p": perm_p, "percentile": pct, "band": band_for_percentile(pct)}
+
+
+def analyze_company(path: Path, high_star=5, floor_stars=(1, 2), corpus_ratios=None,
+                     min_per_group=MIN_PER_GROUP):
+    doc = json.loads(path.read_text())
+    reviews = doc.get("reviews") or []
+    name = doc.get("employer", {}).get("name") or path.stem
+    result = analyze_reviews(reviews, high_star=high_star, floor_stars=floor_stars,
+                              corpus_ratios=corpus_ratios, min_per_group=min_per_group)
+    return name, result
 
 
 def _fmt(x, nd=3):

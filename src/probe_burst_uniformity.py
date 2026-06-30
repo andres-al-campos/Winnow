@@ -212,15 +212,14 @@ def tag_case(stats, perm_p):
 # driver
 # --------------------------------------------------------------------------- #
 
-def analyze_company(path: Path, star=5, window_days=WINDOW_DAYS, p_cutoff=0.01,
+def analyze_reviews(reviews, star=5, window_days=WINDOW_DAYS, p_cutoff=0.01,
                      lookback_days=LOOKBACK_DAYS):
-    doc = json.loads(path.read_text())
-    reviews = doc.get("reviews") or []
-    name = doc.get("employer", {}).get("name") or path.stem
+    """Same pipeline as analyze_company, but takes reviews already in memory —
+    for callers (analyze.py) that have already loaded and capped the review set."""
     bursts = find_bursts(reviews, star=star, window_days=window_days, p_cutoff=p_cutoff,
                           lookback_days=lookback_days)
     if not bursts:
-        return name, []
+        return []
 
     same_star = [r for r in reviews if r.get("ratingOverall") == star]
     out = []
@@ -244,6 +243,16 @@ def analyze_company(path: Path, star=5, window_days=WINDOW_DAYS, p_cutoff=0.01,
             "perm_p": perm_p,
             "case": tag_case(stats, perm_p),
         })
+    return out
+
+
+def analyze_company(path: Path, star=5, window_days=WINDOW_DAYS, p_cutoff=0.01,
+                     lookback_days=LOOKBACK_DAYS):
+    doc = json.loads(path.read_text())
+    reviews = doc.get("reviews") or []
+    name = doc.get("employer", {}).get("name") or path.stem
+    out = analyze_reviews(reviews, star=star, window_days=window_days, p_cutoff=p_cutoff,
+                           lookback_days=lookback_days)
     return name, out
 
 
