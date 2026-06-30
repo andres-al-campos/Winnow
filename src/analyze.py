@@ -881,6 +881,47 @@ def analyze(doc: dict, company_name: str | None = None) -> dict:
         # is a real, separable story.
         "trajectory": trajectory(reviews, all_reviews),
         "subratingCohortGap": subrating_cohort_gap(reviews),
+        "burstUniformity": _burst_uniformity(reviews),
+        "lengthByStar": _length_by_star(reviews),
+    }
+
+
+def _burst_uniformity(reviews) -> dict:
+    """Wraps probe_burst_uniformity.analyze_reviews(): any Case 2 ("TEMPLATED")
+    burst means flagged=True. Lazy import avoids a circular import — that probe
+    imports helpers FROM this module at its own module level. Seeded locally so
+    the permutation test is reproducible per call, matching the probe's own
+    CLI (--seed, default 0) rather than relying on ambient RNG state."""
+    import random
+    from probe_burst_uniformity import analyze_reviews as _burst_analyze
+    random.seed(0)
+    bursts = _burst_analyze(reviews)
+    flagged = [b for b in bursts if b["case"].startswith("Case 2")]
+    return {
+        "flagged": bool(flagged),
+        "burstCount": len(bursts),
+        "flaggedCount": len(flagged),
+    }
+
+
+def _length_by_star(reviews) -> dict | None:
+    """Wraps probe_length_by_star.analyze_reviews(): reports the high/floor word-count
+    ratio and its percentile against the corpus cache (var/length_ratio_corpus.json),
+    built separately via `probe_length_by_star.py --rebuild-corpus`. Returns None — not
+    a flag — if the cache hasn't been built yet or the company doesn't have enough
+    reviews in both groups; this axis never exonerates or auto-flags (see probe docstring).
+    Seeded locally for the same reproducibility reason as _burst_uniformity above."""
+    import random
+    from probe_length_by_star import analyze_reviews as _length_analyze, _load_corpus_ratios
+    random.seed(0)
+    corpus = _load_corpus_ratios()
+    result = _length_analyze(reviews, corpus_ratios=corpus)
+    if result is None:
+        return None
+    return {
+        "ratio": _rd(result["gap"]["ratio"]),
+        "percentile": _rd(result["percentile"], 1),
+        "band": result["band"],
     }
 
 
