@@ -3,8 +3,8 @@
 Generate the launchd plist for the daily tracker, with this machine's real paths filled in.
 
 Resolves `uv` and the repo root at runtime (no hardcoded paths in the committed template), writes
-com.winnow.track.plist (gitignored), and prints the two-line load command. Re-run after moving the
-repo. Does NOT load the agent itself — it prints the command so you stay in control.
+launchd/com.winnow.track.plist (gitignored), and prints the two-line load command. Re-run after
+moving the repo. Does NOT load the agent itself — it prints the command so you stay in control.
 
     uv run python install_schedule.py
 """
@@ -16,8 +16,8 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
-TEMPLATE = REPO / "com.winnow.track.plist.example"
-OUT = REPO / "com.winnow.track.plist"
+TEMPLATE = REPO / "launchd" / "com.winnow.track.plist.example"
+OUT = REPO / "launchd" / "com.winnow.track.plist"
 
 
 def resolve_uv() -> str:

@@ -157,6 +157,7 @@ The tracker surfaces the evidence and lets you judge. Details in [`docs/VERIFY.m
 | `enrich.py` | Keyless company descriptions (website + Wikipedia chain) |
 | `track.py`, `diff.py` | Hiring-velocity collection + analysis (secondary) |
 | `install_schedule.py` | launchd plist for scheduled tracking |
+| `launchd/` | The plist template + the generated, machine-specific plist (gitignored) |
 | `var/` | Generated/runtime files — candidate pool, caches, dashboard, heartbeat, logs (gitignored) |
 | `ref/` | `filter.json` (the candidate definition) + `industries.json` |
 | `probes/` | Throwaway diagnostics that proved the endpoint shapes |

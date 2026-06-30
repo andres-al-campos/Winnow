@@ -2,9 +2,9 @@
 <!--
   Daily hiring-velocity tracker (09:00 local). launchd needs ABSOLUTE paths, so this is a template:
   install_schedule.py fills the __PLACEHOLDER__ values with your machine's paths and writes
-  com.winnow.track.plist (gitignored — machine-specific). Then:
+  launchd/com.winnow.track.plist (gitignored — machine-specific). Then:
 
-      cp com.winnow.track.plist ~/Library/LaunchAgents/
+      cp launchd/com.winnow.track.plist ~/Library/LaunchAgents/
       launchctl load ~/Library/LaunchAgents/com.winnow.track.plist
 
   Disable later with: launchctl unload ~/Library/LaunchAgents/com.winnow.track.plist

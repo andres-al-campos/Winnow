@@ -9,11 +9,9 @@ __pycache__/
 data/
 raw/
 analysis/
-probe_out/
 var/
 intervals/
-com.winnow.track.plist
-scratch_backup/
+launchd/com.winnow.track.plist
 
 # Env / secrets
 .env
