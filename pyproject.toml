@@ -5,7 +5,6 @@ description = "Company-review data collection: reliably scrape all of a company'
 requires-python = ">=3.11"
 dependencies = [
     "curl_cffi>=0.7",
+    "zstandard",
+    "brotli",
 ]
-
-[dependency-groups]
-dev = ["brotli"]   # only for decoding probe error bodies

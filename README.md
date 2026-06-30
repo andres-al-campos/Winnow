@@ -21,8 +21,11 @@ probe proved.
 
 ```bash
 uv venv
-uv pip install -e .
 ```
+
+`uv run` (used throughout below) installs dependencies from `pyproject.toml`/`uv.lock` automatically —
+no separate install step. The scripts import each other as plain sibling modules in `src/`, not as
+an installed package.
 
 ## The pipeline
 
