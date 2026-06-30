@@ -499,6 +499,8 @@ def main():
                     help="Skip the keyless description lookup (use only what's already cached)")
     ap.add_argument("--no-hiring", action="store_true",
                     help="Skip the open-roles check (use only what's already cached)")
+    ap.add_argument("--no-hiring-gate", action="store_true",
+                    help="Don't skip non-hiring candidates before scraping (scrape the whole pool)")
     args = ap.parse_args()
 
     if args.rescore_only:
@@ -524,17 +526,46 @@ def main():
     total = len(cands)
     already = sum(1 for e in cands if scraped_path(e["employerId"]).exists())
     PROGRESS_LOG.write_text("")  # fresh log per run
+
+    # HIRING GATE — the cheap call before the expensive one. The jobs endpoint is far more
+    # forgiving than the reviews endpoint (discovery pages it at 1.2s; reviews need ~10s), so we
+    # hiring-check every candidate first (1 request each, cached) and then only spend the ~63s
+    # review scrape on companies actually hiring a core role. A company you can't join isn't worth
+    # the scrape budget. Already-scraped companies are never gated (their data stays).
+    hire_gate = not args.no_hiring_gate
+    hires = {}
+    if not args.no_hiring:
+        hires = hiring.fill_cache({str(e["employerId"]): e.get("name") for e in cands},
+                                  session=s, log=log)
+    elif hire_gate:
+        hires = hiring.describe_map()
+
+    def gated_out(e):
+        """True if this fresh candidate should skip the expensive scrape: not hiring a core role."""
+        if not hire_gate or scraped_path(e["employerId"]).exists():
+            return False
+        h = hires.get(str(e["employerId"])) or {}
+        return not (h.get("core"))   # no core opening → not worth the review scrape right now
+
     log(f"batch start: {total} candidates ({already} already cached) | "
-        f"retry={args.retry} | gap {GAP_MIN}-{GAP_MAX}s")
+        f"retry={args.retry} | gap {GAP_MIN}-{GAP_MAX}s"
+        + (" | hiring-gated" if hire_gate else " | no hiring gate"))
     status(state="starting", total=total, done=already, scraped_this_run=0)
 
     rows = []
     scraped_this_run = 0
     skipped_thin = 0
+    skipped_not_hiring = 0
     for i, e in enumerate(cands, 1):
         eid = e["employerId"]
         name = e.get("name") or f"employer-{eid}"
         existed = scraped_path(eid).exists()
+        if gated_out(e):
+            skipped_not_hiring += 1
+            h = hires.get(str(eid)) or {}
+            log(f"[{i}/{total}] {name} (E{eid})  ⊘ not hiring a core role "
+                f"({h.get('total', 0)} open, 0 core) — skipping scrape")
+            continue
         log(f"[{i}/{total}] {name} (E{eid}){'  · cached' if existed else ''}")
         status(state="cached" if existed else "scraping", i=i, total=total,
                company=name, employer_id=eid, scraped_this_run=scraped_this_run)
@@ -597,8 +628,10 @@ def main():
             time.sleep(random.uniform(GAP_MIN, GAP_MAX))
 
     status(state="done", total=total, scraped_this_run=scraped_this_run,
-           skipped_thin=skipped_thin,
+           skipped_thin=skipped_thin, skipped_not_hiring=skipped_not_hiring,
            on_disk=len(list(DATA_DIR.glob("employer-*.json"))))
+    if skipped_not_hiring:
+        log(f"skipped {skipped_not_hiring} not hiring a core role (cheap jobs check, no scrape spent)")
     if skipped_thin:
         log(f"skipped {skipped_thin} thin companies (<{REVIEW_FLOOR} reviews, 1 request each)")
 
