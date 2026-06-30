@@ -134,7 +134,51 @@ def _name_map():
             if e.get("name")}
 
 
-def score_one(path: Path, names: dict | None = None) -> dict | None:
+DESC_CACHE = Path("descriptions.json")  # employerId -> {description, source}; keyless enrich, cached
+
+
+def _describe_map() -> dict:
+    """employerId -> {description, source}, from the on-disk cache (no network)."""
+    if not DESC_CACHE.exists():
+        return {}
+    try:
+        return json.loads(DESC_CACHE.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def enrich_descriptions(eid_names: dict, force: bool = False) -> dict:
+    """Fill the description cache for the given {employerId: name} via the keyless enrich chain.
+
+    One Clearbit+Wikipedia lookup per company that isn't cached yet (or all, with force).
+    Coverage is partial — the genuinely obscure mid-size companies often stay blank, which is
+    honest (a wrong description never beats a blank one). The result is cached to DESC_CACHE so
+    the dashboard reads it with zero network calls; only NEW companies cost a fetch next time.
+    """
+    import enrich
+    cache = _describe_map()
+    todo = [(eid, nm) for eid, nm in eid_names.items()
+            if nm and (force or eid not in cache)]
+    if not todo:
+        return cache
+    log(f"enriching {len(todo)} description{'s' if len(todo) != 1 else ''} (keyless; cached after)")
+    hits = 0
+    for i, (eid, nm) in enumerate(todo, 1):
+        try:
+            d = enrich.describe(nm)
+        except Exception as e:                       # a single lookup failing must not sink the batch
+            d = {"description": None, "descriptionSource": f"error: {e}"}
+        cache[eid] = {"description": d.get("description"), "source": d.get("descriptionSource")}
+        if cache[eid]["description"]:
+            hits += 1
+        if i % 25 == 0:
+            DESC_CACHE.write_text(json.dumps(cache, indent=1))   # checkpoint so a crash keeps progress
+    DESC_CACHE.write_text(json.dumps(cache, indent=1))
+    log(f"  descriptions found for {hits}/{len(todo)} (rest blank — obscure or no clean match)")
+    return cache
+
+
+def score_one(path: Path, names: dict | None = None, descs: dict | None = None) -> dict | None:
     """Run the analysis engine; flatten the bits the batch table needs."""
     try:
         a = analyze.analyze(json.loads(path.read_text()))
@@ -146,9 +190,11 @@ def score_one(path: Path, names: dict | None = None) -> dict | None:
     eid = path.stem.replace("employer-", "")
     nm = (names or {}).get(eid) or (co.get("name") if isinstance(co, dict) else co) or path.stem
     co_dict = co if isinstance(co, dict) else {}
+    desc = (descs or {}).get(eid) or {}
     return {
         "name": nm,
         "industry": co_dict.get("industry") or co_dict.get("industryName"),
+        "description": desc.get("description"),    # keyless enrich, cached (blank when no clean match)
         "reviews": a["reviewCount"],
         "avg": a["averageRating"],
         "published": a.get("publishedRating"),  # Glassdoor's own number — the filter gate
@@ -235,7 +281,11 @@ button.on{border-color:var(--ink);font-weight:500;}
 .layout{display:flex;gap:16px;align-items:flex-start;}
 .tablewrap{flex:1;min-width:0;overflow-x:auto;}
 table{width:100%;border-collapse:collapse;font-size:13px;}
-th{text-align:left;font-weight:400;color:var(--mut);padding:7px 8px;cursor:pointer;white-space:nowrap;}
+th{text-align:left;font-weight:400;color:var(--mut);padding:7px 8px;white-space:nowrap;user-select:none;}
+th.sortable{cursor:pointer;}
+th.sortable:hover{color:var(--ink);}
+th.on{color:var(--ink);font-weight:500;}
+.hint{font-size:13px;color:var(--mut);}
 td{padding:8px;border-top:0.5px solid var(--line);white-space:nowrap;}
 tr.row{cursor:pointer;}
 tr.row:hover td{background:var(--card);}
@@ -247,7 +297,8 @@ tr.sel td{background:var(--card);}
 .gp{background:var(--goodbg);color:var(--good);}.bp{background:var(--badbg);color:var(--bad);}.wp{background:var(--warnbg);color:var(--warn);}
 .panel{width:260px;flex-shrink:0;background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:16px;position:sticky;top:16px;}
 .panel h2{font-size:16px;font-weight:500;margin:0;}
-.panel .ind{font-size:12px;color:var(--mut);margin-bottom:14px;}
+.panel .ind{font-size:12px;color:var(--mut);margin-bottom:8px;}
+.panel .desc{font-size:13px;line-height:1.5;margin-bottom:14px;color:var(--ink);}
 .stats{display:flex;gap:8px;margin-bottom:14px;}
 .stat{flex:1;background:var(--bg);border-radius:8px;padding:9px;}
 .stat .l{font-size:11px;color:var(--mut);}
@@ -258,7 +309,7 @@ tr.sel td{background:var(--card);}
 .empty{color:var(--mut);font-size:13px;padding:40px 0;text-align:center;}
 </style></head><body><div class="wrap">
 <h1>Winnow</h1><div class="sub">__N__ companies through the lens — sort, then click a row to drill in.</div>
-<div class="bar"><span>sort</span><span id="sorters"></span><span style="margin-left:auto" id="count"></span></div>
+<div class="bar"><span class="hint">click a column header to sort</span><span style="margin-left:auto" id="count"></span></div>
 <div class="layout">
   <div class="tablewrap"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
   <div class="panel" id="panel"><div class="empty">Click a company to see its full read.</div></div>
@@ -267,31 +318,54 @@ tr.sel td{background:var(--card);}
 const DATA = __DATA__;
 const fmtPct = v => v==null?"—":Math.round(v*100)+"%";
 const fmtNum = v => v==null?"—":(+v).toFixed(2);
+const esc = s => (""+s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 // trajectory is now a regression slope in stars/YEAR (~±0.3 scale), gated by significance.
 const arrow = t => t==null?"":t>0.15?"↑↑":t>0?"↑":t<-0.15?"↓↓":"↓";
 function verdict(r){
   if(r.spread!=null&&r.spread>0.15) return ["incoherent","wp"];
   // only flag sliding when the decline is statistically real
   if(r.traj_sig&&r.trajectory!=null&&r.trajectory<-0.10) return ["sliding","bp"];
-  if(r.leaver_gap!=null&&r.leaver_gap>1.5) return ["propped","bp"];
-  if(r.avg>=4.4&&r.recommend>=0.85&&(r.leaver_gap==null||r.leaver_gap<1.0)&&r.keywords_green>=8) return ["outlier","gp"];
+  if(r.leaver_gap!=null&&r.leaver_gap<-1.5) return ["propped","bp"];
+  if(r.avg>=4.4&&r.recommend>=0.85&&(r.leaver_gap==null||r.leaver_gap>-1.0)&&r.keywords_green>=8) return ["outlier","gp"];
   return ["",""];
 }
-const COLS=[["name","company"],["avg","avg"],["recommend","rec"],["leaver_gap","leaver-gap"],["trajectory","trajectory"],["keywords_green","keywords"],["verdict","verdict"]];
-const SORTS=[["leaver_gap","leaver-gap"],["trajectory","trajectory"],["avg","avg"],["recommend","recommend"]];
-let sortKey="leaver_gap", selected=null;
+// Each column: [display label, sortField, defaultDir]. The header IS the sort control — click to
+// sort by it, click again to flip. sortField null = not sortable (verdict is derived). defaultDir
+// is the natural first click: -1 ascending (names A-Z), +1 descending (higher-is-better metrics).
+const COLS=[
+  ["company","name",-1],["avg","published",1],["rec","recommend",1],
+  ["leaver-gap","leaver_gap",1],["trajectory","trajectory",1],
+  ["keywords","keywords_green",1],["verdict",null,0],
+];
+let sortKey="leaver_gap", sortDir=1, selected=null;
+function cmp(a,b,key){
+  // nulls always sink to the bottom regardless of direction
+  const av=a[key], bv=b[key];
+  if(av==null&&bv==null)return 0;
+  if(av==null)return 1; if(bv==null)return -1;
+  if(typeof av==="string")return sortDir*(av<bv?-1:av>bv?1:0);
+  return sortDir*(bv-av);
+}
 function sorted(){
   let rs=[...DATA];
-  if(sortKey==="leaver_gap") rs.sort((a,b)=>(a[sortKey]??99)-(b[sortKey]??99));
-  else if(sortKey==="trajectory") rs.sort((a,b)=>{
-    // significant trends first (sorted by slope), then the "not established" ones
-    const av=a.traj_sig?a.trajectory:null, bv=b.traj_sig?b.trajectory:null;
-    return (bv??-99)-(av??-99);
-  });
-  else rs.sort((a,b)=>(b[sortKey]??-99)-(a[sortKey]??-99));
+  if(sortKey==="trajectory"){
+    // significant trends first (the data can stand behind them), then "not established", nulls last
+    rs.sort((a,b)=>{
+      const as=a.traj_sig&&a.trajectory!=null, bs=b.traj_sig&&b.trajectory!=null;
+      if(as!==bs)return as?-1:1;
+      return cmp(a,b,"trajectory");
+    });
+  } else rs.sort((a,b)=>cmp(a,b,sortKey));
   return rs;
 }
-function tdGap(v){if(v==null)return "—";const c=v<1.0?"g":v>1.5?"b":"";return `<span class="${c}">${fmtNum(v)}</span>`;}
+function headerSort(key){
+  if(!key)return;                                  // verdict column isn't sortable
+  if(key===sortKey){sortDir=-sortDir;}             // same column → flip direction
+  else{sortKey=key; sortDir=(COLS.find(c=>c[1]===key)||[,,1])[2];}  // new column → its natural dir
+  render();
+}
+// gap = ex - current (higher/closer-to-0 = leavers stayed warm = good; very negative = propped)
+function tdGap(v){if(v==null)return "—";const c=v>-1.0?"g":v<-1.5?"b":"";return `<span class="${c}">${fmtNum(v)}</span>`;}
 // Lead with Glassdoor's published rating (the filter gate); when the Winnow recompute over the
 // recent window diverges (capped companies), show it small alongside — that gap IS the signal.
 function tdAvg(r){
@@ -310,8 +384,12 @@ function tdTraj(r){
 }
 function render(){
   document.getElementById("count").textContent=DATA.length+" companies";
-  document.getElementById("sorters").innerHTML=SORTS.map(([k,l])=>`<button class="${k===sortKey?'on':''}" onclick="setSort('${k}')">${l}</button>`).join(" ");
-  document.getElementById("thead").innerHTML="<tr>"+COLS.map(([k,l])=>`<th>${l}</th>`).join("")+"</tr>";
+  // Headers ARE the sort controls: click to sort, click again to flip; active one shows ▲/▼.
+  document.getElementById("thead").innerHTML="<tr>"+COLS.map(([l,key])=>{
+    if(!key)return `<th>${l}</th>`;
+    const on=key===sortKey, ind=on?(sortDir>0?" ▼":" ▲"):"";
+    return `<th class="sortable${on?' on':''}" onclick="headerSort('${key}')">${l}${ind}</th>`;
+  }).join("")+"</tr>";
   document.getElementById("tbody").innerHTML=sorted().map((r,i)=>{
     const [vl,vc]=verdict(r);
     const vcell=vl?`<span class="pill ${vc}">${vl}</span>`:'<span style="color:var(--mut)">clean</span>';
@@ -321,18 +399,18 @@ function render(){
       <td>${r.keywords_green??"—"}/10</td><td>${vcell}</td></tr>`;
   }).join("");
 }
-function setSort(k){sortKey=k;render();}
 function pick(enc){
   const name=decodeURIComponent(enc); selected=name; render();
   const r=DATA.find(x=>x.name===name);
-  const gapFlag=r.leaver_gap==null?"":r.leaver_gap<1.0?'<span class="g">★ still high</span>':r.leaver_gap>1.5?'<span class="b">⚠ propped</span>':"";
+  const gapFlag=r.leaver_gap==null?"":r.leaver_gap>-1.0?'<span class="g">★ still high</span>':r.leaver_gap<-1.5?'<span class="b">⚠ propped</span>':"";
   // trajectory shows recent + lifetime slopes; only a SIGNIFICANT slope gets a direction word
   const trendTxt=(s,sig,p)=>s==null?"—":(sig?`<b>${(s>0?"+":"")+s.toFixed(2)}★/yr</b> ${s>0?'<span class="g">rising</span>':'<span class="b">sliding</span>'}`:`<span class="mut">${(s>0?"+":"")+s.toFixed(2)}★/yr · trend not established (p=${p})</span>`);
   const recentTxt=trendTxt(r.trajectory,r.traj_sig,r.traj_p);
   const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
   const kws=(r.keywords||[]).slice(0,8).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
+  const descTxt=r.description?`<div class="desc">${esc(r.description)}</div>`:"";
   document.getElementById("panel").innerHTML=`
-    <h2>${r.name}</h2><div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>
+    <h2>${r.name}</h2><div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>${descTxt}
     <div class="stats"><div class="stat"><div class="l">avg</div><div class="v">${tdAvg(r)}</div></div>
       <div class="stat"><div class="l">recommend</div><div class="v">${fmtPct(r.recommend)}</div></div></div>
     <div class="row2"><div class="l">leavers say</div><div>${fmtNum(r.leaver_avg)} vs ${fmtNum(r.current_avg)} current ${gapFlag}</div></div>
@@ -386,12 +464,18 @@ def main():
     ap.add_argument("--sort", default="avg", help="Column to rank by (default avg)")
     ap.add_argument("--html", action="store_true",
                     help="Also write winnow.html — a self-contained dashboard (table + drill-down)")
+    ap.add_argument("--no-enrich", action="store_true",
+                    help="Skip the keyless description lookup (use only what's already cached)")
     args = ap.parse_args()
 
     if args.rescore_only:
         paths = sorted(DATA_DIR.glob("employer-*.json"))
         print(f"re-scoring {len(paths)} scraped companies in data/ …")
-        names=_name_map(); rows = [score_one(p, names) for p in paths]
+        names = _name_map()
+        eid_names = {p.stem.replace("employer-", ""):
+                     names.get(p.stem.replace("employer-", "")) for p in paths}
+        descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
+        rows = [score_one(p, names, descs) for p in paths]
         rows, cols = write_table(rows, args.sort)
         print_table(rows, cols)
         print(f"\n→ {OUT_CSV} ({len(rows)} companies)")
@@ -486,8 +570,12 @@ def main():
 
     # Always (re)build the full table from everything on disk, not just this run's rows,
     # so a resumed/partial batch still emits the complete picture.
-    _nm=_name_map()
-    all_rows = [score_one(p, _nm) for p in sorted(DATA_DIR.glob("employer-*.json"))]
+    _nm = _name_map()
+    paths = sorted(DATA_DIR.glob("employer-*.json"))
+    eid_names = {p.stem.replace("employer-", ""):
+                 _nm.get(p.stem.replace("employer-", "")) for p in paths}
+    descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
+    all_rows = [score_one(p, _nm, descs) for p in paths]
     all_rows, cols = write_table(all_rows, args.sort)
     print()
     print_table(all_rows, cols)

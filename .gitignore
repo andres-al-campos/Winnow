@@ -22,8 +22,10 @@ scratch_backup/
 # macOS / editor
 .DS_Store
 .claude/settings.local.json
+.claude/launch.json
 batch.csv
 winnow.html
+descriptions.json
 batch_progress.log
 batch_status.json
 batch_run.log
