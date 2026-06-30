@@ -32,6 +32,8 @@ batch_status.json
 batch_run.log
 overnight.log
 discover_overnight.log
+refresh_*.log
+batch_score*.log
 probe_*.log
 probe_recovery*.log
 refill_time.log
