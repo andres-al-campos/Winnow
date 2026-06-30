@@ -1,15 +1,21 @@
 # Winnow
 
-Company-research data collection over Glassdoor's undocumented BFF JSON endpoints — no login, no
-Selenium. Two things it does:
+Find the company whose Glassdoor reviews are *real*.
 
-1. **Reviews** — given a company, pull *all* of its Glassdoor reviews and prove completeness against
-   the company's own stated total. One clean Glassdoor-native JSON file per company.
-2. **Hiring discovery + velocity** — find companies hiring for a role, gate them by size/HQ, then
-   track how their hiring changes over time (ramping up? freezing? churning?).
+A high average rating is cheap — almost anything north of 4.0 is propped up by HR-orchestrated
+review pushes. Winnow treats the average as necessary but not sufficient. It feeds in many
+companies, scores each on whether its review distribution looks **organically produced**, and lets
+the genuine outlier fall out: high average *and* a trustworthy statistical signature.
 
-Every endpoint shape is verified against live responses before it's trusted — Glassdoor's BFF is
-undocumented and adversarially maintained. See [`VERIFY.md`](VERIFY.md) for what each probe proved.
+The name is the thesis. You don't pre-curate; you sift the whole pile.
+
+The fakeness math is ported from [Momus](../Momus) (a Google-Maps review analyzer) and extended
+with signals only Glassdoor exposes — ex-employee vs. current-employee sentiment, sub-rating
+coherence, and a rating trajectory over time.
+
+Every endpoint is verified against live responses before it's trusted — Glassdoor's BFF is
+undocumented and adversarially maintained. See [`docs/VERIFY.md`](docs/VERIFY.md) for what each
+probe proved.
 
 ## Setup
 
@@ -18,99 +24,139 @@ uv venv
 uv pip install -e .
 ```
 
-## Pipeline
+## The pipeline
 
 ```
-discover.py  →  candidates.json  →  (you curate)  →  watchlist.json
-     │                                                     │
-     │ winnow.py per company                               │ track.py (collect, repeat)
-     ▼                                                     ▼
-data/<company>.json  (full reviews)               intervals/  (hiring over time)
-                                                           │ diff.py (analyze)
-                                                           ▼
-                                                  velocity report / --json
+discover.py  →  candidates.json  →  batch.py  →  batch.csv + winnow.html
+  (winnow the                       (scrape +      (ranked table +
+   population)                        score)        drill-down dashboard)
+                        winnow.py ──┘   └── analyze.py
+                     (one company's       (score one file,
+                      full reviews)        no network)
 ```
 
-### 1. Discover companies — `discover.py`
+The filter that defines a candidate lives in one file, [`ref/filter.json`](ref/filter.json) —
+edit that, not the code. It's the single source of truth for both discovery (what to look for) and
+analysis (review floor, scrape depth).
 
-Find companies hiring for a role and gate to a target size band, with a human checkpoint.
+### 1. Discover — `discover.py`
+
+Walk Glassdoor's company directory and keep only companies inside the filter: size band, US HQ in a
+timezone range, rating floor, with excluded industries skipped.
 
 ```bash
-uv run python discover.py                          # SWE roles in Austin (default)
-uv run python discover.py --national --us-only     # nationwide, US-HQ companies only
-uv run python discover.py --hq-in "Austin, TX"     # true-local (HQ, not just "hiring here")
-uv run python discover.py --sort tz                # earlier-than-Central timezones first
+uv run python discover.py --graph --limit 60     # 60 fresh candidates under ref/filter.json
+uv run python discover.py --graph --min-rating 4.5
 ```
 
-Writes `candidates.json` with each company's size, HQ, sector, open roles, and a description.
-Review it, drop what you don't want.
+Writes `candidates.json`. Glassdoor's server-side size and rating filters are *soft* (they leak
+~20% out of band), so discovery re-checks size, timezone, and rating in code before keeping a
+company.
 
-### 2. Collect reviews — `winnow.py`
+### 2. Scrape + score the pool — `batch.py`
+
+The main entry point. For each candidate: pull its reviews (`winnow.py`), score them
+(`analyze.py`), and emit one comparable table across the whole pool.
 
 ```bash
-uv run python winnow.py "Indeed"
-uv run python winnow.py --employer-id 100561 --name Indeed
+uv run python batch.py --limit 100 --html        # scrape + score 100, write the dashboard
+uv run python batch.py --rescore-only --html     # no scraping; rebuild the table from data/
+uv run python batch.py --sort leaver_gap         # rank by the trust signal, not the average
 ```
 
-Paginates the reviews BFF with dedup + completeness/throttle/resume logic, writes
-`data/<slug>.json` with an honest `collection{}` self-report.
+- **`batch.csv`** — the ranked table.
+- **`winnow.html`** — a self-contained dashboard (ranked list + per-company drill-down), data baked
+  in as JSON. No server, no network: open it in any browser, and it never calls Glassdoor.
 
-### 3. Track hiring velocity — `track.py` → `diff.py`
+A thin company (below the review floor) is detected on page 1 and skipped after a single request,
+so the scrape budget goes to review-rich companies first. The table gates on Glassdoor's
+**published** rating, so a sub-floor company that leaked through the soft server filter never
+reaches the artifact.
 
-Curate a `watchlist.json` (a list of `{employerId, name}` from `candidates.json` — see
-`watchlist.example.json`), then run `track.py` repeatedly. It folds each company's current open
-roles into a compressed interval store; `diff.py` derives the trends.
+#### Watching a run
+
+A backgrounded scrape writes a heartbeat (`batch_progress.log`, `batch_status.json`). `progress.sh`
+turns that into a live view — so you can tell *working* from *waiting on the rate limit* from *dead*
+at a glance:
 
 ```bash
-uv run python track.py                  # fold the watchlist into intervals/
-uv run python diff.py                   # per-category + company-wide velocity
-uv run python diff.py --json            # structured output (for a future dashboard)
+./progress.sh          # follow the raw feed (tail -f)
+./progress.sh watch    # auto-refreshing summary panel
+./progress.sh once     # one snapshot
 ```
 
-To run it on a schedule: `uv run python install_schedule.py` generates a launchd plist (paths
-filled for your machine), then load it as the command prints.
+### 3. Score one company — `winnow.py` → `analyze.py`
 
-## How the velocity tracking works (and what it can't know)
+```bash
+uv run python winnow.py "SonarSource"            # → data/<slug>.json (full reviews)
+uv run python analyze.py data/sonarsource.json   # → the six-axis report
+```
 
-Three layers, each ignorant of the one above — so a dashboard can be added later without touching
-collection or analysis:
+`winnow.py` paginates the reviews endpoint with dedup, completeness self-reporting, and
+rate-limit-aware resume. `analyze.py` makes **zero** network calls — it reads the file and scores
+it, so analysis is decoupled from collection and survives Glassdoor changing.
 
-- **Collect (`track.py`)** — the only thing that hits Glassdoor. Stores *facts*: which posting was
-  open, when. Date-range compressed (one record per posting with `openedOn`/`endedOn`, not a copy
-  per run).
-- **Analyze (`diff.py`)** — never touches the network. *Derives* every metric (open count, average
-  posting age, opened/closed, 7-day moving average) at three scopes: per job category, company-wide,
-  and an optional "compatible" subset.
-- **Present** — a dashboard over `diff.py --json`. Not built yet; the structured output is the seam.
+## How the scoring works
 
-**What it answers:** is a company ramping up (open count rising), filling roles (count falling), or
-ghost-churning (count flat but postings reposting — flagged via the avg-age reset).
+`analyze.py` scores each company on six axes. The thesis runs through all of them: a high average is
+cheap, so the rare signal is whether the *shape* of the reviews looks like it came from real people.
 
-**What no public data can answer:** how many *seats* sit behind one posting. There is no
-"number of openings" field in Glassdoor's data or even LinkedIn's structured schema —
-`jobRequisitionId` there is a *dedup* key, not a count. So a real second seat and a reposted
-duplicate look identical. The tracker surfaces the evidence (count, age, sponsored flag) and lets
-you judge per company; it never fakes a verdict it can't support. Details in
-[`VERIFY.md`](VERIFY.md).
+| Axis | What it catches |
+| --- | --- |
+| **Naturalness** | Jaggedness of the star-count curve × low-star %. Orchestrated pushes produce an unnaturally smooth, low-star-starved distribution. The core fakeness tell. |
+| **5-star panel** | Time-clustering of the 5-star reviews, current-employee skew, sub-rating variance — campaigns cluster in time and over-weight current staff. |
+| **Word count** | Short glowing 5s vs. a wordier honest middle (padding tell). |
+| **Coherence** | Per-review agreement between the star and the recommend/CEO/outlook dropdowns, plus the spread between those rates. |
+| **Keyword sentiment** | Top salient terms colored by the star rating of the reviews they appear in. |
+| **Gate** | Refuses any company without a complete scrape — a partial histogram would false-flag a real company. |
 
-## Files
+### The two trust signals that do the heavy lifting
 
-| File | Role |
+Beyond the static axes, two signals from per-reviewer metadata caught what every average hides:
+
+- **Leaver-gap** — the average from *ex-employees* vs. *current* employees. A company that's
+  genuinely good keeps its leavers warm; a propped-up one shows a wide gap (current staff rate it
+  high, departures tell the truth).
+- **Trajectory** — an OLS regression of rating over time (stars/year), gated by its p-value. Where
+  the trend isn't statistically established, it's shown greyed rather than asserted — the engine
+  only claims a direction the data can support. Two windows: the recent headline (where it's heading
+  now) and the lifetime arc.
+
+The dashboard leads with Glassdoor's **published** rating (what the filter gates on) and shows
+Winnow's recomputed window average alongside only when they diverge — that divergence is itself a
+signal.
+
+## Secondary: hiring-velocity tracking
+
+A separate, older capability lives alongside the analysis engine: tracking how a company's *hiring*
+changes over time (ramping up, freezing, ghost-churning). Three layers, each ignorant of the one
+above, so a dashboard can be added without touching collection.
+
+```bash
+uv run python track.py     # fold a watchlist.json into the interval store
+uv run python diff.py      # per-category + company-wide velocity (--json for structured output)
+```
+
+`track.py` is the only part that hits Glassdoor; `diff.py` derives every metric from the store with
+no network. What no public data can answer: how many *seats* sit behind one posting — there's no
+"number of openings" field anywhere, so a real second seat and a reposted duplicate look identical.
+The tracker surfaces the evidence and lets you judge. Details in [`docs/VERIFY.md`](docs/VERIFY.md).
+
+## Layout
+
+| Path | Role |
 | --- | --- |
 | `winnow.py` | Reviews collector + shared session/decoding helpers |
-| `discover.py` | Stage A (jobs) + Stage B (size/HQ gate) discovery → `candidates.json` |
+| `analyze.py` | The fakeness-detection engine (six axes, zero network) |
+| `discover.py` | Walk the directory, gate to the filter → `candidates.json` |
+| `batch.py` | Scrape + score the pool → `batch.csv` + `winnow.html` |
+| `progress.sh` | Live view of a running batch (working / waiting / dead) |
 | `enrich.py` | Keyless company descriptions (website + Wikipedia chain) |
-| `track.py` | Hiring-velocity collection → interval store |
-| `diff.py` | Hiring-velocity analysis (derives metrics from the store) |
-| `install_schedule.py` | Generates the launchd plist for scheduled tracking |
-| `probe.py` | Throwaway diagnostic — walks the endpoint chain vs. the spec |
+| `track.py`, `diff.py` | Hiring-velocity collection + analysis (secondary) |
+| `install_schedule.py` | launchd plist for scheduled tracking |
+| `ref/` | `filter.json` (the candidate definition) + `industries.json` |
+| `probes/` | Throwaway diagnostics that proved the endpoint shapes |
+| `docs/` | `SPEC.md` (original spec), `VERIFY.md` (live-confirmed truth), `QUESTIONS.md` |
 
-`SPEC.md` is the original specification; `VERIFY.md` records what's been confirmed against live
-data (trust it over the spec where they differ).
-
-## Status
-
-Reviews collection, discovery, enrichment, and velocity tracking are built and verified live.
-Deferred: the "compatible roles" allowlist (built from real `normalized` values once data accrues),
-a scheduled cadence (the plist exists; wire after manual runs prove the store out), and a
-presentation dashboard.
+`docs/SPEC.md` is the original specification; `docs/VERIFY.md` records what's been confirmed against
+live data — trust it over the spec where they differ.
