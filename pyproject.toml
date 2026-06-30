@@ -7,4 +7,5 @@ dependencies = [
     "curl_cffi>=0.7",
     "zstandard",
     "brotli",
+    "scipy>=1.17.1",
 ]
