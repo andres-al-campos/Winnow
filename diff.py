@@ -140,6 +140,13 @@ def analyze(store: dict, run_dates: list[str], compatible: set[str] | None) -> d
         compat_postings = [p for norm, b in store["buckets"].items()
                            if norm in compatible for p in b["postings"]]
         result["compatible"] = series_for(compat_postings, run_dates)
+        # relevant/total: of everything they have open now, how much is FOR ME? A high ratio means
+        # this company hires my kind of role often; a low one means I caught a rare opening.
+        total_now = result["companyWide"]["counts"][-1] if result["companyWide"]["counts"] else 0
+        rel_now = result["compatible"]["counts"][-1] if result["compatible"]["counts"] else 0
+        result["relevantNow"] = rel_now
+        result["totalNow"] = total_now
+        result["relevantRatio"] = round(rel_now / total_now, 2) if total_now else None
     return result
 
 
@@ -173,7 +180,10 @@ def print_company(a: dict, show_normalized: bool) -> None:
     print(f"  company-wide: {verdict(cw)}")
     _print_series_row(cw)
     if "compatible" in a:
-        print(f"  compatible:   {verdict(a['compatible'])}")
+        ratio = a.get("relevantRatio")
+        ratio_str = (f"  ·  {a['relevantNow']}/{a['totalNow']} open are mine"
+                     f"{f' ({ratio:.0%})' if ratio is not None else ''}")
+        print(f"  my roles:     {verdict(a['compatible'])}{ratio_str}")
         _print_series_row(a["compatible"])
     if show_normalized:
         # busiest categories first (by latest open count)
@@ -207,7 +217,11 @@ def main() -> int:
     ap.add_argument("--employer-id", type=int, action="append", dest="employer_ids",
                     help="Limit to this employerId (repeatable)")
     ap.add_argument("--compatible", type=Path, default=None,
-                    help="JSON list of normalized titles to count as 'compatible' (adds that scope)")
+                    help="JSON list of normalized titles for the 'compatible' scope. Default: the "
+                         "core+adjacent role tiers from ref/filter.json (the same titles the batch "
+                         "hiring gate uses). --all-roles disables the filter (track everything).")
+    ap.add_argument("--all-roles", action="store_true",
+                    help="Don't filter the watchlist to my roles — report every posting category")
     ap.add_argument("--no-normalized", action="store_true",
                     help="Hide the per-category breakdown (company-wide only)")
     ap.add_argument("--json", action="store_true",
@@ -220,9 +234,17 @@ def main() -> int:
         print(f"No interval data in {args.interval_dir}/. Run track.py first.", file=sys.stderr)
         return 1
 
+    # 'compatible' = the roles I'd actually take. Default to the core+adjacent tiers from
+    # ref/filter.json (same source as the batch hiring gate), so the watchlist tracks MY roles over
+    # time, not every posting. An explicit --compatible file overrides; --all-roles turns it off.
     compatible = None
-    if args.compatible and args.compatible.exists():
+    if args.all_roles:
+        compatible = None
+    elif args.compatible and args.compatible.exists():
         compatible = set(json.loads(args.compatible.read_text()))
+    else:
+        import hiring
+        compatible = set(hiring.ROLES["core"]) | set(hiring.ROLES["adjacent"])
 
     if args.employer_ids:
         stores = [s for s in stores if s["employerId"] in set(args.employer_ids)]
