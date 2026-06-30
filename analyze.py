@@ -318,17 +318,18 @@ def _review_time_points(reviews):
 def leaver_gap(reviews) -> dict:
     """Average rating from people who LEFT vs those still there (isCurrentJob, 100%).
 
-    Leavers always rate lower (you don't quit a place you love), so the baseline gap
-    is ~+1.0 to +1.3. The signal is the DEVIATION: an unusually wide gap = the average
-    is propped up by current staff (who face soft review pressure); an unusually narrow
-    gap = even the people who left still rate it high = the hardest number to fake.
+    gap = exAvg - currentAvg, so HIGHER (closer to 0) is better, like every other column.
+    Leavers always rate lower (you don't quit a place you love), so the baseline gap is
+    ~-1.0 to -1.3. The signal is the DEVIATION: an unusually wide (more-negative) gap = the
+    average is propped up by current staff (who face soft review pressure); a narrow gap
+    near 0 = even the people who left still rate it high = the hardest number to fake.
     Also splits leavers by tenure: long-tenure leavers who still rate high = left on
     good terms, a strong sign. Momus could never compute this (no per-reviewer status).
     """
     cur = [r for r in reviews if r.get("isCurrentJob") is True]
     ex = [r for r in reviews if r.get("isCurrentJob") is False]
     cur_a, ex_a = _avg_rating(cur), _avg_rating(ex)
-    gap = round(cur_a - ex_a, 2) if (cur_a is not None and ex_a is not None) else None
+    gap = round(ex_a - cur_a, 2) if (cur_a is not None and ex_a is not None) else None
 
     # tenure split among leavers (lengthOfEmployment is 100%, in years; 0 = <1yr)
     short = [r for r in ex if isinstance(r.get("lengthOfEmployment"), (int, float))
@@ -802,8 +803,8 @@ def report(a: dict) -> str:
     traj_str, traj_flag = _trend_str(tj)               # recent (headline)
     life_str, _ = _trend_str(tj.get("lifetime") or {})  # lifetime arc
     gap = lg.get("gap")
-    gap_flag = ("   ⚠ propped by current staff" if (gap is not None and gap > 1.5) else
-                "   ★ leavers still rate it high" if (gap is not None and gap < 1.0) else "")
+    gap_flag = ("   ⚠ propped by current staff" if (gap is not None and gap < -1.5) else
+                "   ★ leavers still rate it high" if (gap is not None and gap > -1.0) else "")
     L.append(f"  🚪 leavers say       {_fmt(lg.get('exAvg'))} vs {_fmt(lg.get('currentAvg'))} current   "
              f"(gap {_fmt(gap)}; n={lg.get('exN')} left){gap_flag}")
     L.append(f"  📈 trajectory recent {traj_str}{traj_flag}")
