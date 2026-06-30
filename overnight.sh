@@ -4,6 +4,10 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 
+# Line-buffer Python stdout so the log streams live when redirected to a file (nohup/background),
+# instead of block-buffering and lagging behind the actual crawl.
+export PYTHONUNBUFFERED=1
+
 LIMIT="${1:-500}"
 RETRY="${2:-6}"
 ts() { date '+%H:%M:%S'; }
