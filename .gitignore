@@ -26,6 +26,7 @@ scratch_backup/
 batch.csv
 winnow.html
 descriptions.json
+hiring.json
 batch_progress.log
 batch_status.json
 batch_run.log

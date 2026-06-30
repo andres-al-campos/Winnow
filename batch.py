@@ -30,6 +30,7 @@ from pathlib import Path
 
 import winnow
 import analyze
+import hiring
 
 CANDIDATES = Path("candidates.json")
 DATA_DIR = Path("data")
@@ -178,7 +179,8 @@ def enrich_descriptions(eid_names: dict, force: bool = False) -> dict:
     return cache
 
 
-def score_one(path: Path, names: dict | None = None, descs: dict | None = None) -> dict | None:
+def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
+              hires: dict | None = None) -> dict | None:
     """Run the analysis engine; flatten the bits the batch table needs."""
     try:
         a = analyze.analyze(json.loads(path.read_text()))
@@ -191,10 +193,17 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None) 
     nm = (names or {}).get(eid) or (co.get("name") if isinstance(co, dict) else co) or path.stem
     co_dict = co if isinstance(co, dict) else {}
     desc = (descs or {}).get(eid) or {}
+    hire = (hires or {}).get(eid) or {}
     return {
         "name": nm,
         "industry": co_dict.get("industry") or co_dict.get("industryName"),
         "description": desc.get("description"),    # keyless enrich, cached (blank when no clean match)
+        # hiring: relevant open roles right now (employerId-scoped jobs call, cached). The point of
+        # the whole exercise — a great company you can't join is a dead end.
+        "hire_core": hire.get("core"),
+        "hire_adjacent": hire.get("adjacent"),
+        "hire_total": hire.get("total"),
+        "hire_titles": (hire.get("coreTitles") or []) + (hire.get("adjacentTitles") or []),
         "reviews": a["reviewCount"],
         "avg": a["averageRating"],
         "published": a.get("publishedRating"),  # Glassdoor's own number — the filter gate
@@ -222,7 +231,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None) 
 # Sort keys: which direction is "better" (for the default ranking). Higher-is-better
 # columns sort descending; the gap/trajectory are nuanced so we sort by their raw value.
 _NUMERIC = ("avg", "recommend", "keywords_green", "leaver_avg", "leaver_gap",
-            "trajectory", "spread", "reviews")
+            "trajectory", "spread", "reviews", "hire_core", "hire_adjacent", "hire_total")
 
 
 def write_table(rows, sort_key, out=OUT_CSV):
@@ -246,7 +255,8 @@ def write_table(rows, sort_key, out=OUT_CSV):
     if sort_key in _NUMERIC:
         rows.sort(key=lambda r: (r.get(sort_key) is None, -(r.get(sort_key) or 0)))
     cols = ["name", "reviews", "published", "avg", "recommend", "spread", "keywords_green",
-            "leaver_avg", "current_avg", "leaver_gap", "trajectory", "jaggedness"]
+            "leaver_avg", "current_avg", "leaver_gap", "trajectory", "jaggedness",
+            "hire_core", "hire_adjacent", "hire_total"]
     with out.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
@@ -321,12 +331,17 @@ const fmtNum = v => v==null?"—":(+v).toFixed(2);
 const esc = s => (""+s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 // trajectory is now a regression slope in stars/YEAR (~±0.3 scale), gated by significance.
 const arrow = t => t==null?"":t>0.15?"↑↑":t>0?"↑":t<-0.15?"↓↓":"↓";
+const hiringRel = r => (r.hire_core||0)+(r.hire_adjacent||0);   // total roles I'd take, right now
 function verdict(r){
   if(r.spread!=null&&r.spread>0.15) return ["incoherent","wp"];
   // only flag sliding when the decline is statistically real
   if(r.traj_sig&&r.trajectory!=null&&r.trajectory<-0.10) return ["sliding","bp"];
   if(r.leaver_gap!=null&&r.leaver_gap<-1.5) return ["propped","bp"];
-  if(r.avg>=4.4&&r.recommend>=0.85&&(r.leaver_gap==null||r.leaver_gap>-1.0)&&r.keywords_green>=8) return ["outlier","gp"];
+  // the target: a trustworthy company that is ALSO hiring a role I could take right now.
+  const great=r.avg>=4.4&&r.recommend>=0.85&&(r.leaver_gap==null||r.leaver_gap>-1.0)&&r.keywords_green>=8;
+  if(great&&r.hire_core>0) return ["★ apply now","gp"];
+  if(great) return ["outlier","gp"];
+  if(r.hire_core>0) return ["hiring","gp"];
   return ["",""];
 }
 // Each column: [display label, sortField, defaultDir]. The header IS the sort control — click to
@@ -335,7 +350,7 @@ function verdict(r){
 const COLS=[
   ["company","name",-1],["avg","published",1],["rec","recommend",1],
   ["leaver-gap","leaver_gap",1],["trajectory","trajectory",1],
-  ["keywords","keywords_green",1],["verdict",null,0],
+  ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict",null,0],
 ];
 let sortKey="leaver_gap", sortDir=1, selected=null;
 function cmp(a,b,key){
@@ -382,6 +397,15 @@ function tdTraj(r){
   const c=t<-0.10?"b":t>0.05?"g":"";
   return `<span class="${c}" title="${r.traj_span}y, p=${r.traj_p}">${(t>0?"+":"")+t.toFixed(2)}/yr ${arrow(t)}</span>`;
 }
+// Open roles I could take right now: core in green (my target), adjacent muted. Blank = not checked.
+function tdHire(r){
+  if(r.hire_total==null)return '<span class="mut">—</span>';
+  if(!r.hire_core&&!r.hire_adjacent)return '<span class="mut" title="'+r.hire_total+' open, none relevant">·</span>';
+  const t=(r.hire_titles||[]).slice(0,4).join(", ");
+  const core=r.hire_core?`<span class="g">${r.hire_core} core</span>`:"";
+  const adj=r.hire_adjacent?`<span class="mut">${r.hire_core?" · ":""}${r.hire_adjacent} adj</span>`:"";
+  return `<span title="${esc(t)}">${core}${adj}</span>`;
+}
 function render(){
   document.getElementById("count").textContent=DATA.length+" companies";
   // Headers ARE the sort controls: click to sort, click again to flip; active one shows ▲/▼.
@@ -396,7 +420,7 @@ function render(){
     return `<tr class="row ${selected===r.name?'sel':''}" onclick="pick('${encodeURIComponent(r.name)}')">
       <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${fmtPct(r.recommend)}</td>
       <td>${tdGap(r.leaver_gap)}</td><td>${tdTraj(r)}</td>
-      <td>${r.keywords_green??"—"}/10</td><td>${vcell}</td></tr>`;
+      <td>${r.keywords_green??"—"}/10</td><td>${tdHire(r)}</td><td>${vcell}</td></tr>`;
   }).join("");
 }
 function pick(enc){
@@ -409,10 +433,17 @@ function pick(enc){
   const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
   const kws=(r.keywords||[]).slice(0,8).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
   const descTxt=r.description?`<div class="desc">${esc(r.description)}</div>`:"";
+  // open roles I could take — the payoff. Lists the relevant titles; '—' = not checked, '·' = none.
+  let hireTxt;
+  if(r.hire_total==null) hireTxt='<span class="mut">not checked</span>';
+  else if(!r.hire_core&&!r.hire_adjacent) hireTxt=`<span class="mut">none of ${r.hire_total} open roles match</span>`;
+  else hireTxt=(r.hire_titles||[]).map(t=>`<span class="kw gp">${esc(t)}</span>`).join("")
+       +` <span class="mut">(${r.hire_core||0} core · ${r.hire_adjacent||0} adj of ${r.hire_total} open)</span>`;
   document.getElementById("panel").innerHTML=`
     <h2>${r.name}</h2><div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>${descTxt}
     <div class="stats"><div class="stat"><div class="l">avg</div><div class="v">${tdAvg(r)}</div></div>
       <div class="stat"><div class="l">recommend</div><div class="v">${fmtPct(r.recommend)}</div></div></div>
+    <div class="row2"><div class="l">open roles for me</div><div>${hireTxt}</div></div>
     <div class="row2"><div class="l">leavers say</div><div>${fmtNum(r.leaver_avg)} vs ${fmtNum(r.current_avg)} current ${gapFlag}</div></div>
     <div class="row2"><div class="l">trajectory recent</div><div>${recentTxt}</div></div>
     <div class="row2"><div class="l">· lifetime</div><div>${lifeTxt}</div></div>
@@ -466,6 +497,8 @@ def main():
                     help="Also write winnow.html — a self-contained dashboard (table + drill-down)")
     ap.add_argument("--no-enrich", action="store_true",
                     help="Skip the keyless description lookup (use only what's already cached)")
+    ap.add_argument("--no-hiring", action="store_true",
+                    help="Skip the open-roles check (use only what's already cached)")
     args = ap.parse_args()
 
     if args.rescore_only:
@@ -475,7 +508,8 @@ def main():
         eid_names = {p.stem.replace("employer-", ""):
                      names.get(p.stem.replace("employer-", "")) for p in paths}
         descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
-        rows = [score_one(p, names, descs) for p in paths]
+        hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
+        rows = [score_one(p, names, descs, hires) for p in paths]
         rows, cols = write_table(rows, args.sort)
         print_table(rows, cols)
         print(f"\n→ {OUT_CSV} ({len(rows)} companies)")
@@ -575,7 +609,8 @@ def main():
     eid_names = {p.stem.replace("employer-", ""):
                  _nm.get(p.stem.replace("employer-", "")) for p in paths}
     descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
-    all_rows = [score_one(p, _nm, descs) for p in paths]
+    hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
+    all_rows = [score_one(p, _nm, descs, hires) for p in paths]
     all_rows, cols = write_table(all_rows, args.sort)
     print()
     print_table(all_rows, cols)
