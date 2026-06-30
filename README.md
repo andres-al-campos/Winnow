@@ -27,13 +27,16 @@ uv pip install -e .
 ## The pipeline
 
 ```
-discover.py  →  candidates.json  →  batch.py  →  batch.csv + winnow.html
-  (winnow the                       (scrape +      (ranked table +
-   population)                        score)        drill-down dashboard)
-                        winnow.py ──┘   └── analyze.py
-                     (one company's       (score one file,
-                      full reviews)        no network)
+discover.py  →  var/candidates.json  →  batch.py  →  var/batch.csv + var/winnow.html
+  (winnow the                            (scrape +      (ranked table +
+   population)                             score)        drill-down dashboard)
+                             winnow.py ──┘   └── analyze.py
+                          (one company's       (score one file,
+                           full reviews)        no network)
 ```
+
+Generated/runtime files (candidate pool, caches, the dashboard, logs) live under `var/` —
+gitignored, rebuildable from `data/` + a re-scrape. Source stays at the repo root.
 
 The filter that defines a candidate lives in one file, [`ref/filter.json`](ref/filter.json) —
 edit that, not the code. It's the single source of truth for both discovery (what to look for) and
@@ -49,7 +52,7 @@ uv run python discover.py --graph --limit 60     # 60 fresh candidates under ref
 uv run python discover.py --graph --min-rating 4.5
 ```
 
-Writes `candidates.json`. Glassdoor's server-side size and rating filters are *soft* (they leak
+Writes `var/candidates.json`. Glassdoor's server-side size and rating filters are *soft* (they leak
 ~20% out of band), so discovery re-checks size, timezone, and rating in code before keeping a
 company.
 
@@ -64,9 +67,9 @@ uv run python batch.py --rescore-only --html     # no scraping; rebuild the tabl
 uv run python batch.py --sort leaver_gap         # rank by the trust signal, not the average
 ```
 
-- **`batch.csv`** — the ranked table.
-- **`winnow.html`** — a self-contained dashboard (ranked list + per-company drill-down), data baked
-  in as JSON. No server, no network: open it in any browser, and it never calls Glassdoor.
+- **`var/batch.csv`** — the ranked table.
+- **`var/winnow.html`** — a self-contained dashboard (ranked list + per-company drill-down), data
+  baked in as JSON. No server, no network: open it in any browser, and it never calls Glassdoor.
 
 A thin company (below the review floor) is detected on page 1 and skipped after a single request,
 so the scrape budget goes to review-rich companies first. The table gates on Glassdoor's
@@ -75,7 +78,7 @@ reaches the artifact.
 
 #### Watching a run
 
-A backgrounded scrape writes a heartbeat (`batch_progress.log`, `batch_status.json`). `progress.sh`
+A backgrounded scrape writes a heartbeat (`var/logs/batch_progress.log`, `var/batch_status.json`). `progress.sh`
 turns that into a live view — so you can tell *working* from *waiting on the rate limit* from *dead*
 at a glance:
 
@@ -133,7 +136,7 @@ changes over time (ramping up, freezing, ghost-churning). Three layers, each ign
 above, so a dashboard can be added without touching collection.
 
 ```bash
-uv run python track.py     # fold a watchlist.json into the interval store
+uv run python track.py     # fold a var/watchlist.json into the interval store
 uv run python diff.py      # per-category + company-wide velocity (--json for structured output)
 ```
 
@@ -148,12 +151,13 @@ The tracker surfaces the evidence and lets you judge. Details in [`docs/VERIFY.m
 | --- | --- |
 | `winnow.py` | Reviews collector + shared session/decoding helpers |
 | `analyze.py` | The fakeness-detection engine (six axes, zero network) |
-| `discover.py` | Walk the directory, gate to the filter → `candidates.json` |
-| `batch.py` | Scrape + score the pool → `batch.csv` + `winnow.html` |
+| `discover.py` | Walk the directory, gate to the filter → `var/candidates.json` |
+| `batch.py` | Scrape + score the pool → `var/batch.csv` + `var/winnow.html` |
 | `progress.sh` | Live view of a running batch (working / waiting / dead) |
 | `enrich.py` | Keyless company descriptions (website + Wikipedia chain) |
 | `track.py`, `diff.py` | Hiring-velocity collection + analysis (secondary) |
 | `install_schedule.py` | launchd plist for scheduled tracking |
+| `var/` | Generated/runtime files — candidate pool, caches, dashboard, heartbeat, logs (gitignored) |
 | `ref/` | `filter.json` (the candidate definition) + `industries.json` |
 | `probes/` | Throwaway diagnostics that proved the endpoint shapes |
 | `docs/` | `SPEC.md` (original spec), `VERIFY.md` (live-confirmed truth), `QUESTIONS.md` |
