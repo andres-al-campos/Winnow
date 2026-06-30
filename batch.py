@@ -204,6 +204,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "hire_adjacent": hire.get("adjacent"),
         "hire_total": hire.get("total"),
         "hire_titles": (hire.get("coreTitles") or []) + (hire.get("adjacentTitles") or []),
+        "hire_all": hire.get("allTitles") or [],   # every open title + tier, relevant ones first
         "reviews": a["reviewCount"],
         "avg": a["averageRating"],
         "published": a.get("publishedRating"),  # Glassdoor's own number — the filter gate
@@ -316,6 +317,7 @@ tr.sel td{background:var(--card);}
 .row2{margin-bottom:10px;}
 .row2 .l{font-size:12px;color:var(--mut);margin-bottom:2px;}
 .kw{display:inline-block;font-size:11px;padding:2px 7px;border-radius:6px;margin:2px 2px 0 0;}
+.kw.more{cursor:pointer;color:var(--mut);border:1px dashed var(--mut);}
 .empty{color:var(--mut);font-size:13px;padding:40px 0;text-align:center;}
 </style></head><body><div class="wrap">
 <h1>Winnow</h1><div class="sub">__N__ companies through the lens — sort, then click a row to drill in.</div>
@@ -433,12 +435,23 @@ function pick(enc){
   const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
   const kws=(r.keywords||[]).slice(0,8).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
   const descTxt=r.description?`<div class="desc">${esc(r.description)}</div>`:"";
-  // open roles I could take — the payoff. Lists the relevant titles; '—' = not checked, '·' = none.
+  // open roles — show EVERY open title, greening the ones I'd take (core/adjacent), the rest neutral.
+  // Relevant titles sort first (built that way in hiring.summarize), so a collapsed list leads with
+  // what matters. Collapse past HIRE_SHOWN with a clickable "+N more". '—' = not checked.
   let hireTxt;
+  const HIRE_SHOWN=8;
   if(r.hire_total==null) hireTxt='<span class="mut">not checked</span>';
-  else if(!r.hire_core&&!r.hire_adjacent) hireTxt=`<span class="mut">none of ${r.hire_total} open roles match</span>`;
-  else hireTxt=(r.hire_titles||[]).map(t=>`<span class="kw gp">${esc(t)}</span>`).join("")
-       +` <span class="mut">(${r.hire_core||0} core · ${r.hire_adjacent||0} adj of ${r.hire_total} open)</span>`;
+  else if(!r.hire_total) hireTxt='<span class="mut">0 open roles</span>';
+  else {
+    const all=r.hire_all||[];
+    const chip=o=>`<span class="kw ${o.tier?'gp':''}">${esc(o.t)}</span>`;
+    const head=all.slice(0,HIRE_SHOWN).map(chip).join("");
+    const rest=all.slice(HIRE_SHOWN);
+    const more=rest.length
+      ?`<span class="kw more" onclick="this.outerHTML='${rest.map(chip).join("").replace(/'/g,"\\'")}'">+${rest.length} more</span>`:"";
+    const note=`<span class="mut"> (${r.hire_core||0} core · ${r.hire_adjacent||0} adj of ${r.hire_total} open)</span>`;
+    hireTxt=head+more+note;
+  }
   document.getElementById("panel").innerHTML=`
     <h2>${r.name}</h2><div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>${descTxt}
     <div class="stats"><div class="stat"><div class="l">avg</div><div class="v">${tdAvg(r)}</div></div>

@@ -62,22 +62,43 @@ def classify(normalized: str | None, title: str | None, roles: dict = ROLES) -> 
     return None
 
 
+ALL_TITLES_CAP = 40   # don't let a 200-posting company bloat the cache; the card collapses anyway
+
+
 def summarize(open_roles: list[dict], roles: dict = ROLES) -> dict:
-    """Roll a company's open postings into a hiring summary: counts + the relevant titles."""
+    """Roll a company's open postings into a hiring summary: counts, the relevant titles, and EVERY
+    open title with its tier (so the dashboard can show the full list, greening the relevant ones)."""
     core, adj = [], []
+    # all open titles with their tier — dedup by title, keep the strongest tier seen (core>adj>None).
+    rank = {"core": 2, "adjacent": 1, None: 0}
+    seen: dict[str, str | None] = {}
+    order: list[str] = []
     for r in open_roles:
+        title = r.get("title") or r.get("normalized")
+        if not title:
+            continue
         tier = classify(r.get("normalized"), r.get("title"), roles)
+        if title not in seen:
+            seen[title] = tier
+            order.append(title)
+        elif rank[tier] > rank[seen[title]]:
+            seen[title] = tier
         if tier == "core":
-            core.append(r.get("title") or r.get("normalized"))
+            core.append(title)
         elif tier == "adjacent":
-            adj.append(r.get("title") or r.get("normalized"))
-    # dedup, preserve order
-    core = list(dict.fromkeys(t for t in core if t))
-    adj = list(dict.fromkeys(t for t in adj if t))
+            adj.append(title)
+    core = list(dict.fromkeys(core))
+    adj = list(dict.fromkeys(adj))
+    # relevant titles first (core, then adjacent), then the rest — so a truncated list still leads
+    # with what matters to me.
+    all_titles = ([{"t": t, "tier": seen[t]} for t in order if seen[t] == "core"]
+                  + [{"t": t, "tier": seen[t]} for t in order if seen[t] == "adjacent"]
+                  + [{"t": t, "tier": None} for t in order if seen[t] is None])
     return {
         "core": len(core), "adjacent": len(adj),
         "total": len(open_roles),
         "coreTitles": core[:6], "adjacentTitles": adj[:6],
+        "allTitles": all_titles[:ALL_TITLES_CAP],
     }
 
 
