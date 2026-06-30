@@ -8,6 +8,7 @@ __pycache__/
 # Winnow data outputs
 data/
 var/
+winnow.html
 launchd/com.winnow.track.plist
 
 # Env / secrets

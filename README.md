@@ -30,7 +30,7 @@ an installed package.
 ## The pipeline
 
 ```
-discover.py  →  var/candidates.json  →  batch.py  →  var/batch.csv + var/winnow.html
+discover.py  →  var/candidates.json  →  batch.py  →  var/batch.csv + winnow.html
   (winnow the                            (scrape +      (ranked table +
    population)                             score)        drill-down dashboard)
                              winnow.py ──┘   └── analyze.py
@@ -71,7 +71,7 @@ uv run python src/batch.py --sort leaver_gap         # rank by the trust signal,
 ```
 
 - **`var/batch.csv`** — the ranked table.
-- **`var/winnow.html`** — a self-contained dashboard (ranked list + per-company drill-down), data
+- **`winnow.html`** — a self-contained dashboard (ranked list + per-company drill-down), data
   baked in as JSON. No server, no network: open it in any browser, and it never calls Glassdoor.
 
 A thin company (below the review floor) is detected on page 1 and skipped after a single request,
@@ -156,7 +156,7 @@ The tracker surfaces the evidence and lets you judge. Details in [`docs/VERIFY.m
 | `src/winnow.py` | Reviews collector + shared session/decoding helpers |
 | `src/analyze.py` | The fakeness-detection engine (six axes, zero network) |
 | `src/discover.py` | Walk the directory, gate to the filter → `var/candidates.json` |
-| `src/batch.py` | Scrape + score the pool → `var/batch.csv` + `var/winnow.html` |
+| `src/batch.py` | Scrape + score the pool → `var/batch.csv` + `winnow.html` |
 | `progress.sh` | Live view of a running batch (working / waiting / dead) |
 | `src/enrich.py` | Keyless company descriptions (website + Wikipedia chain) |
 | `src/track.py`, `src/diff.py` | Hiring-velocity collection + analysis (secondary) |

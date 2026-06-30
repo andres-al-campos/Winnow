@@ -272,7 +272,7 @@ def write_table(rows, sort_key, out=OUT_CSV):
     return rows, cols
 
 
-OUT_HTML = VAR_DIR / "winnow.html"
+OUT_HTML = Path("winnow.html")
 
 # Self-contained dashboard: ranked table + drill-down, data baked in as JSON. No server,
 # no network — open the file in any browser. Decoupled from the scrape (the published
