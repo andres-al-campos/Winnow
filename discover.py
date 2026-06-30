@@ -38,6 +38,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from curl_cffi.requests.exceptions import RequestException  # transient network errors (timeout/reset)
+
 import winnow   # reuse session/decoding helpers + the slugify
 import enrich    # pluggable "what does this company do" descriptions
 
@@ -250,7 +252,10 @@ def _job_page(s, payload: dict):
     """One jobs-search POST. Returns the jobListings object, or None for a genuine end-of-results
     (data.jobListings=null + errors). Raises _Throttled on a non-JSON / malformed body (the silent
     block Glassdoor serves under load), so the caller can recover instead of crashing the sweep."""
-    r = s.post(JOBS_URL, json=payload, timeout=25)
+    try:
+        r = s.post(JOBS_URL, json=payload, timeout=25)
+    except RequestException as e:
+        raise _Throttled(f"network error on jobs search: {type(e).__name__}") from e
     try:
         body = winnow._json(r)
     except Exception as e:
@@ -360,7 +365,12 @@ def graph_search(s, page: int, lo: int = 51, hi: int = 1000,
         }},
         "query": _GRAPH_QUERY,
     }]
-    r = s.post(GRAPH_URL, json=payload, headers=GRAPH_HEADERS, timeout=30)
+    try:
+        r = s.post(GRAPH_URL, json=payload, headers=GRAPH_HEADERS, timeout=30)
+    except RequestException as e:
+        # A transient network failure (timeout, reset) before any body — treat it like a throttle so
+        # the pager re-bootstraps + retries the same page instead of one hung request killing the run.
+        raise _Throttled(f"network error on /graph: {type(e).__name__}") from e
     try:
         body = winnow._json(r)
     except Exception as e:
@@ -402,7 +412,7 @@ def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False
                   known: set[int] | None = None,
                   ledger: dict | None = None, today: str | None = None,
                   ignore_set: dict | None = None, excluded: set[str] | None = None,
-                  verbose=True) -> list[dict]:
+                  checkpoint=None, verbose=True) -> list[dict]:
     """Walk the company directory, gate each card in code, accumulate keepers.
 
     Server already filtered size to 51-1000 (soft — it leaks ~20% out-of-band, so we re-check the
@@ -518,6 +528,8 @@ def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False
                 print(f"  page {pg}: empty result set — end of directory")
             break
         pg += 1
+        if checkpoint is not None and pg % 10 == 0:
+            checkpoint(candidates)   # flush every ~10 pages so a hard crash loses nothing
         time.sleep(1.2)
     if verbose:
         print(f"\n  scanned {scanned} in-band cards ({leaked} out-of-band leaks dropped), "
@@ -844,20 +856,31 @@ def _run_graph(s, args, today, ledger, ignore_set, known):
           f"(10 companies/page), {args.limit} keepers ({gate})"
           + (f" [skipping {', '.join(skip)}]" if skip else ""))
 
+    def _merge_and_save(new: list[dict]) -> list[dict]:
+        """Merge this run's keepers into candidates.json by id (don't clobber prior sweeps), sorted."""
+        existing = {str(c["employerId"]): c for c in _load_candidates()}
+        for c in new:
+            existing[str(c["employerId"])] = c
+        merged = list(existing.values())
+        _sort_candidates(merged, args.sort)
+        Path("candidates.json").write_text(json.dumps(merged, indent=2, ensure_ascii=False))
+        return merged
+
+    def _checkpoint(new_so_far: list[dict]) -> None:
+        """Flush progress mid-crawl so a long overnight run survives a hard crash with nothing lost."""
+        save_ledger(ledger)
+        save_ignore(ignore_set)
+        _merge_and_save(new_so_far)
+
     new_candidates = stage_a_graph(
         s, pages=args.pages, limit=args.limit, us_only=args.us_only,
         tz_max_offset=args.tz_max_offset, tz_min_offset=args.tz_min_offset,
         min_rating=min_rating, known=known,
-        ledger=ledger, today=today, ignore_set=ignore_set, excluded=excluded)
+        ledger=ledger, today=today, ignore_set=ignore_set, excluded=excluded,
+        checkpoint=_checkpoint)
     save_ledger(ledger)
     save_ignore(ignore_set)
-
-    existing = {str(c["employerId"]): c for c in _load_candidates()}
-    for c in new_candidates:
-        existing[str(c["employerId"])] = c
-    candidates = list(existing.values())
-    _sort_candidates(candidates, args.sort)
-    Path("candidates.json").write_text(json.dumps(candidates, indent=2, ensure_ascii=False))
+    candidates = _merge_and_save(new_candidates)
 
     print_checkpoint(candidates)
     print(f"\n→ candidates.json ({len(candidates)} total; +{len(new_candidates)} new this run)")
