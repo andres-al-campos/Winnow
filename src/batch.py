@@ -232,6 +232,11 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "traj_life": (tj.get("lifetime") or {}).get("slopePerYear"),
         "traj_life_sig": bool((tj.get("lifetime") or {}).get("significant")),
         "jaggedness": n.get("jaggedness"),
+        "burst_flagged": a["burstUniformity"]["flagged"],
+        "burst_count": a["burstUniformity"]["burstCount"],
+        "length_ratio": (a["lengthByStar"] or {}).get("ratio"),
+        "length_percentile": (a["lengthByStar"] or {}).get("percentile"),
+        "length_band": (a["lengthByStar"] or {}).get("band"),
     }
 
 
