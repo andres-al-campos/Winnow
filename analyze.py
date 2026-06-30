@@ -676,7 +676,8 @@ def analyze(doc: dict) -> dict:
 
     hist = histogram(reviews)
     total = sum(hist.values())
-    star_avg = (doc.get("stats") or {}).get("averageRating")
+    published_avg = (doc.get("stats") or {}).get("averageRating")  # Glassdoor's own number (the filter gate)
+    star_avg = published_avg
     if (star_avg is None or capped) and total:
         # recompute over the analyzed window when we capped (the file-level avg covers all reviews)
         star_avg = round(sum(s * c for s, c in hist.items()) / total, 2)
@@ -692,6 +693,7 @@ def analyze(doc: dict) -> dict:
         "totalAvailable": len(all_reviews),
         "analyzedWindow": MAX_REVIEWS if capped else None,
         "averageRating": star_avg,
+        "publishedRating": published_avg,   # Glassdoor's published overall (what discovery's 4.0 floor gates on)
         "distribution": hist,
         "naturalness": {
             "jaggedness": _rd(jag),

@@ -457,6 +457,13 @@ def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False
             if emp.get("size") not in GRAPH_IN_BAND:
                 leaked += 1
                 continue
+            # Server RATING_OVERALL filter is soft too (same leak as size) — re-check in code so
+            # a sub-floor company (e.g. ★3.9 under a 4.0 floor) can't slip into the candidate pool.
+            if min_rating is not None:
+                ov = (emp.get("ratings") or {}).get("overallRating")
+                if ov is None or ov < min_rating:
+                    leaked += 1
+                    continue
             # Soft industry filter: skip excluded sectors to spend crawl budget on the target pool.
             # Logged to the ledger (not the permanent ignore list — it's a preference, not structural).
             industry = (emp.get("primaryIndustry") or {}).get("industryName")
