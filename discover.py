@@ -376,9 +376,14 @@ def graph_search(s, page: int, lo: int = 51, hi: int = 1000,
     except Exception as e:
         raise _Throttled(f"HTTP {getattr(r, 'status_code', '?')}, unparseable /graph body") from e
     try:
-        return body[0]["data"]["employerSearchRG"]
+        rg = body[0]["data"]["employerSearchRG"]
     except (KeyError, IndexError, TypeError) as e:
         raise _Throttled(f"HTTP {getattr(r, 'status_code', '?')}, no employerSearchRG in body") from e
+    # A present-but-null employerSearchRG is the same silent block, just shaped as JSON null rather
+    # than a missing key — treat it as a throttle so the pager backs off + retries instead of crashing.
+    if rg is None:
+        raise _Throttled(f"HTTP {getattr(r, 'status_code', '?')}, employerSearchRG is null")
+    return rg
 
 
 def _graph_candidate(emp: dict) -> dict:
