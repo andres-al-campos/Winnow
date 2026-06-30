@@ -318,8 +318,12 @@ tr.sel td{background:var(--card);}
 .mut{color:var(--mut);}.u{opacity:.6;}
 .gp{background:var(--goodbg);color:var(--good);}.bp{background:var(--badbg);color:var(--bad);}.wp{background:var(--warnbg);color:var(--warn);}
 .np{background:var(--line);color:var(--mut);}
-.panel{width:320px;flex-shrink:0;background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:18px;position:sticky;top:16px;}
+.panel{width:300px;flex-shrink:0;background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:18px;position:sticky;top:16px;}
 .panel h2{font-size:16px;font-weight:500;margin:0;}
+.panel h2 a.insights{color:var(--ink);text-decoration:none;}
+.panel h2 a.insights:hover{color:var(--good);}
+.panel a.more{display:block;font-size:12px;color:var(--good);text-decoration:none;margin-top:14px;}
+.panel a.more:hover{text-decoration:underline;}
 .panel .ind{font-size:12px;color:var(--mut);margin-bottom:8px;}
 .panel .desc{font-size:13px;line-height:1.5;margin-bottom:14px;color:var(--ink);}
 .stats{display:flex;gap:8px;margin-bottom:14px;}
@@ -464,15 +468,15 @@ function pick(enc){
     hireTxt=`<div class="roles">${chips}</div>${note}`;
   }
   document.getElementById("panel").innerHTML=`
-    <h2>${r.name}</h2><div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>${descTxt}
+    <h2><a href="#company=${enc}" class="insights">${r.name} ↗</a></h2>
+    <div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>${descTxt}
     <div class="stats"><div class="stat"><div class="l">avg</div><div class="v">${tdAvg(r)}</div></div>
       <div class="stat"><div class="l">recommend</div><div class="v">${fmtPct(r.recommend)}</div></div></div>
     <div class="row2"><div class="l">open roles</div><div>${hireTxt}</div></div>
     <div class="row2"><div class="l">leavers say</div><div>${fmtNum(r.leaver_avg)} vs ${fmtNum(r.current_avg)} current ${gapFlag}</div></div>
-    <div class="row2"><div class="l">trajectory recent</div><div>${recentTxt}</div></div>
-    <div class="row2"><div class="l">· lifetime</div><div>${lifeTxt}</div></div>
-    <div class="row2"><div class="l">coherence spread</div><div>${fmtPct(r.spread)}</div></div>
-    <div class="row2"><div class="l">keywords ${r.keywords_green??"—"}/10 green</div><div>${kws}</div></div>`;
+    <div class="row2"><div class="l">trajectory</div><div>${recentTxt}</div></div>
+    <div class="row2"><div class="l">keywords ${r.keywords_green??"—"}/10 green</div><div>${kws}</div></div>
+    <a href="#company=${enc}" class="more">Full breakdown + reviews →</a>`;
 }
 render();
 </script></body></html>"""
