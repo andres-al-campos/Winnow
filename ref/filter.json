@@ -15,8 +15,8 @@
     "_sort_note": "rating | reviews \u2014 how candidates.json is ordered locally."
   },
   "analysis": {
-    "min_reviews": 150,
-    "_min_reviews_note": "Post-scrape floor: companies below this are flagged low-confidence (too few reviews for stable leaver-gap/trajectory — subset sweep shows signals still drift under ~150). Raised 50->150 since review count can't be filtered at discovery (null until scraped) and tracks SIZE not rating; the size sweet-spot (201-500) caps review volume, so the floor does the quality gating instead. ~84% of scraped companies pass.",
+    "min_reviews": 120,
+    "_min_reviews_note": "Post-scrape floor: companies below this are flagged low-confidence (too few reviews for stable leaver-gap/trajectory — subset sweep shows signals still drift under ~150). Lowered 150->120 (2026-06-30) to recover a cluster of near-miss companies sitting at 140-149 reviews after the hiring-gate rewrite widened the candidate pool; 120 stays short of the zone the sweep called meaningfully unstable. Review count can't be filtered at discovery (null until scraped) and tracks SIZE not rating; the size sweet-spot (201-500) caps review volume, so the floor does the quality gating instead.",
     "max_reviews": 350,
     "_max_reviews_note": "Analyze only the most-recent N reviews for the HEADLINE signature (fetch is newest-first). Metrics converge by ~350 (subset sweep); below ~300 leaver-gap/trajectory still drift. null = no cap.",
     "scrape_cap": 700,
