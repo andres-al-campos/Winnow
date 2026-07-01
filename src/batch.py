@@ -40,6 +40,11 @@ DATA_DIR = Path("data") / "reviews"
 OUT_CSV = VAR_DIR / "batch.csv"
 PROGRESS_LOG = VAR_DIR / "logs" / "batch_progress.log"  # append-only, timestamped — tail -f this
 STATUS_FILE = VAR_DIR / "batch_status.json"    # one-line snapshot of "where am I right now"
+SCORE_CACHE = VAR_DIR / "score_cache.json"     # eid -> {review_mtime, filter_mtime, analysis} —
+FILTER_FILE = Path("ref") / "filter.json"      # analyze.analyze() is real work (permutation tests,
+                                                # keyword salience); every run rescored EVERY company
+                                                # unconditionally, cached or not — this skips it when
+                                                # neither the review file nor filter.json has changed.
 
 
 def _now() -> str:
@@ -182,19 +187,50 @@ def enrich_descriptions(eid_names: dict, force: bool = False) -> dict:
     return cache
 
 
+def _read_score_cache() -> dict:
+    if SCORE_CACHE.exists():
+        try:
+            return json.loads(SCORE_CACHE.read_text())
+        except (json.JSONDecodeError, OSError):
+            pass
+    return {}
+
+
 def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
-              hires: dict | None = None) -> dict | None:
-    """Run the analysis engine; flatten the bits the batch table needs."""
+              hires: dict | None = None, score_cache: dict | None = None) -> dict | None:
+    """Run the analysis engine; flatten the bits the batch table needs.
+
+    analyze.analyze() is real per-company work (permutation tests, keyword salience) — not just a
+    dict lookup — so it's cached by (review file mtime, filter.json mtime): unchanged inputs mean
+    an unchanged score. desc/hire fields are NOT cached here since they're refreshed independently
+    (e.g. a hiring-cache re-check shouldn't need a rescore to show up).
+    """
     doc = json.loads(path.read_text())
     eid = path.stem.replace("employer-", "")
     co = doc.get("company")
     # the real name lives in candidates.json (names), not the slug in the data file — resolve it first
     # so the keyword salience can strip the company's own name from its top terms.
     nm = (names or {}).get(eid) or (co.get("name") if isinstance(co, dict) else co) or path.stem
-    try:
-        a = analyze.analyze(doc, company_name=nm)
-    except analyze.NotComplete:
-        return None
+
+    review_mtime = path.stat().st_mtime
+    filter_mtime = FILTER_FILE.stat().st_mtime if FILTER_FILE.exists() else 0
+    cache = score_cache if score_cache is not None else {}
+    cached = cache.get(eid)
+    if (cached and cached.get("review_mtime") == review_mtime
+            and cached.get("filter_mtime") == filter_mtime and cached.get("name") == nm):
+        a = cached["analysis"] if cached["analysis"] is not None else None
+        if a is None:
+            return None
+    else:
+        try:
+            a = analyze.analyze(doc, company_name=nm)
+        except analyze.NotComplete:
+            a = None
+        cache[eid] = {"review_mtime": review_mtime, "filter_mtime": filter_mtime,
+                      "name": nm, "analysis": a}
+        if a is None:
+            return None
+
     n, c, k = a["naturalness"], a["coherence"], a["keywords"]
     lg, tj = a["leaverGap"], a["trajectory"]
     co_dict = co if isinstance(co, dict) else {}
@@ -679,7 +715,9 @@ def main():
                      names.get(p.stem.replace("employer-", "")) for p in paths}
         descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
         hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
-        rows = [score_one(p, names, descs, hires) for p in paths]
+        score_cache = _read_score_cache()
+        rows = [score_one(p, names, descs, hires, score_cache) for p in paths]
+        SCORE_CACHE.write_text(json.dumps(score_cache))
         rows, cols = write_table(rows, args.sort)
         print_table(rows, cols)
         print(f"\n→ {OUT_CSV} ({len(rows)} companies)")
@@ -694,6 +732,7 @@ def main():
     total = len(cands)
     already = sum(1 for e in cands if scraped_path(e["employerId"]).exists())
     PROGRESS_LOG.write_text("")  # fresh log per run
+    score_cache = _read_score_cache()
 
     # HIRING GATE — the cheap call before the expensive one. The jobs endpoint is far more
     # forgiving than the reviews endpoint (discovery pages it at 1.2s; reviews need ~10s), so we
@@ -780,7 +819,7 @@ def main():
         if path:
             if not existed:
                 scraped_this_run += 1
-            row = score_one(path, _name_map())
+            row = score_one(path, _name_map(), score_cache=score_cache)
             if row:
                 rows.append(row)
                 pub, rec_avg = row.get("published"), row["avg"]
@@ -811,7 +850,8 @@ def main():
                  _nm.get(p.stem.replace("employer-", "")) for p in paths}
     descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
     hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
-    all_rows = [score_one(p, _nm, descs, hires) for p in paths]
+    all_rows = [score_one(p, _nm, descs, hires, score_cache) for p in paths]
+    SCORE_CACHE.write_text(json.dumps(score_cache))
     all_rows, cols = write_table(all_rows, args.sort)
     print()
     print_table(all_rows, cols)
