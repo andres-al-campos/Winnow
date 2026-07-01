@@ -100,11 +100,18 @@ CANDIDATES.parent.mkdir(exist_ok=True)
 # gated today (kept OR dropped) is skipped by today's sweep so depth goes to NEW companies.
 SCAN_LEDGER = Path("data") / "intervals" / "scanned.json"
 
-# Permanent ignore list: companies dropped for a STRUCTURAL reason that won't change (wrong size
-# band, known-foreign HQ). Unlike the dated ledger (which only skips for today), these ids are
-# skipped on sight FOREVER — no point re-fetching Amazon to confirm it's still > 1000. Persists
-# across runs/days, lives next to the ledger.
+# Permanent ignore list: companies dropped for a reason that's structural GIVEN the current filter
+# (wrong size band, known-foreign HQ under us_only). Unlike the dated ledger (which only skips for
+# today), these ids are skipped on sight across runs/days — no point re-fetching Amazon to confirm
+# it's still > 1000. But "structural" is relative to filter.json's gates (size_bands, us_only): if
+# either changes, entries dropped FOR THAT REASON are stale and must be re-checked, not skipped
+# forever. _GATES fingerprints the gate values the file was built under; load_ignore() compares that
+# fingerprint to the live filter and purges only the entries whose specific gate moved.
 IGNORE_LIST = Path("data") / "intervals" / "ignored.json"
+
+# reason -> the filter.json key(s) whose value must stay identical for that reason's entries to
+# still be valid. tz isn't here: its drops are already non-permanent (see stage_a_graph/gate_jobs).
+_GATE_KEYS = {"size": ("size_bands",), "foreign": ("us_only",)}
 
 
 def _today() -> str:
@@ -121,13 +128,47 @@ def save_ledger(ledger: dict, path: Path = SCAN_LEDGER) -> None:
     path.write_text(json.dumps(ledger, indent=2, ensure_ascii=False))
 
 
-def load_ignore(path: Path = IGNORE_LIST) -> dict:
-    return json.loads(path.read_text()) if path.exists() else {}
+def _current_gate_fingerprint(disc: dict) -> dict:
+    """{gate_key: current value} for every structural gate, straight off ref/filter.json."""
+    return {"size_bands": sorted(disc.get("size_bands") or []), "us_only": disc.get("us_only", False)}
+
+
+def load_ignore(path: Path = IGNORE_LIST, disc: dict | None = None) -> dict:
+    """The permanent ignore set, self-pruned against the CURRENT filter's structural gates.
+
+    Stored under "_gates" is the fingerprint the file was last built/verified under. If a gate's
+    value has since changed (e.g. us_only flipped, or size_bands widened), every entry whose
+    `gate` matches that key is stale — dropped for a reason that's no longer even a rule — so it's
+    removed here and the id becomes re-checkable on the next sweep. A same-filter repeat run is a
+    single dict comparison and does nothing.
+    """
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text())
+    stored_gates = data.pop("_gates", None)
+    disc = disc if disc is not None else FILTER["discovery"]
+    current_gates = _current_gate_fingerprint(disc)
+    if stored_gates == current_gates:
+        return data
+    changed_reasons = {r for r, keys in _GATE_KEYS.items()
+                       if any(stored_gates is None or stored_gates.get(k) != current_gates.get(k)
+                              for k in keys)}
+    pruned = {eid: rec for eid, rec in data.items() if rec.get("reason") not in changed_reasons}
+    removed = len(data) - len(pruned)
+    if removed:
+        print(f"  ignore list: filter changed ({', '.join(sorted(changed_reasons))}) — "
+              f"releasing {removed} stale entr{'y' if removed == 1 else 'ies'} for re-check")
+    pruned["_gates"] = current_gates
+    save_ignore(pruned, path)
+    pruned.pop("_gates", None)
+    return pruned
 
 
 def save_ignore(ignore_set: dict, path: Path = IGNORE_LIST) -> None:
     path.parent.mkdir(exist_ok=True)
-    path.write_text(json.dumps(ignore_set, indent=2, ensure_ascii=False))
+    to_write = dict(ignore_set)
+    to_write.setdefault("_gates", _current_gate_fingerprint(FILTER["discovery"]))
+    path.write_text(json.dumps(to_write, indent=2, ensure_ascii=False))
 
 
 def gated_today(ledger: dict, today: str) -> set[int]:
