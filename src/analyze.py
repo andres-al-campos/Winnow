@@ -837,11 +837,15 @@ def analyze(doc: dict, company_name: str | None = None) -> dict:
 
     hist = histogram(reviews)
     total = sum(hist.values())
+    # Two DIFFERENT numbers, always both materialized:
+    #   publishedRating — Glassdoor's own overall (a recency + current-employee weighted composite,
+    #                     NOT a plain average; this is what discovery's 4.0 floor gates on).
+    #   averageRating   — the true unweighted mean over the analyzed star histogram.
+    # They used to be conflated: averageRating only recomputed when the scrape was capped, otherwise
+    # it silently copied the published composite. Now the raw mean is always computed from the
+    # histogram, so the two are never the same field wearing two names.
     published_avg = (doc.get("stats") or {}).get("averageRating")  # Glassdoor's own number (the filter gate)
-    star_avg = published_avg
-    if (star_avg is None or capped) and total:
-        # recompute over the analyzed window when we capped (the file-level avg covers all reviews)
-        star_avg = round(sum(s * c for s, c in hist.items()) / total, 2)
+    star_avg = round(sum(s * c for s, c in hist.items()) / total, 2) if total else published_avg
 
     jag = curve_jaggedness(hist)
     low = low_star_pct(hist)
