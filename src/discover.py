@@ -509,7 +509,7 @@ def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False
                 if not us_ok:
                     reason, permanent = "foreign", True
                 elif not tz_ok:
-                    reason, permanent = "tz", True
+                    reason, permanent = "tz", False   # filter-dependent, not structural — re-checkable if the band widens
 
             if verbose:
                 mark = {"foreign": "drop-intl", "tz": "drop-tz"}.get(reason, "KEEP")
@@ -701,8 +701,11 @@ def stage_b(s, employers: dict[int, str], sort_by: str = "reviews",
         confidence = "low" if (rc is not None and rc < DUNBAR) else ("ok" if rc else "unknown")
 
         # Drop reason + whether it's PERMANENT (a structural fact that won't change → ignore the id
-        # forever, never re-fetch) vs SOFT (we just couldn't resolve HQ → re-checkable later).
-        # A wrong size band, a KNOWN-foreign HQ, or a KNOWN too-east HQ are all structural.
+        # forever, never re-fetch) vs SOFT (re-checkable later, whether because we couldn't resolve
+        # HQ or because the drop depends on a filter.json value that might change).
+        # A wrong size band or a KNOWN-foreign HQ are structural. A too-far tz offset is only
+        # "too far" relative to the CURRENT tz_max_offset — widen the band later and it's no longer
+        # a drop, so it can't be permanent.
         reason, permanent = None, False
         if not keep:
             if not in_band:
@@ -712,7 +715,7 @@ def stage_b(s, employers: dict[int, str], sort_by: str = "reviews",
             elif not us_ok:
                 reason, permanent = "foreign", True
             elif not tz_ok:
-                reason, permanent = "tz", True
+                reason, permanent = "tz", False
 
         if verbose:
             mark = {"size": "drop", "hq": "drop-hq", "foreign": "drop-intl",
