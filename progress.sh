@@ -2,8 +2,8 @@
 # Watch the running Winnow batch. Reads the heartbeat files the batch writes
 # (batch_status.json + batch_progress.log) and reprints every few seconds.
 #
-#   ./progress.sh          # follow the raw progress log (tail -f) — the default feed
-#   ./progress.sh watch    # live auto-refreshing summary panel (Ctrl-C to stop watching)
+#   ./progress.sh          # live auto-refreshing 3-phase summary panel (default; works in every phase)
+#   ./progress.sh log      # follow the raw phase-2 scrape log (tail -f) — only has output during scraping
 #   ./progress.sh once     # print current state once and exit
 #
 # Stopping the watcher never stops the batch — they're separate processes.
@@ -11,37 +11,99 @@
 cd "$(dirname "$0")" || exit 1   # run from the repo root regardless of CWD
 
 STATUS=var/batch_status.json
+HISTORY=var/phase_history.json
 LOG=var/logs/batch_progress.log
 
 summary() {
-  if [ ! -f "$STATUS" ]; then
-    echo "no $STATUS yet — is the batch running? (uv run python src/batch.py ...)"
+  if [ ! -f "$STATUS" ] && [ ! -f "$HISTORY" ]; then
+    echo "no $STATUS yet — is a phase running? (discover.py --graph / batch.py)"
     return
   fi
-  python3 - "$STATUS" <<'PY'
+  python3 - "$STATUS" "$HISTORY" <<'PY'
 import json, sys, time, os
-p = sys.argv[1]
-try:
-    d = json.load(open(p))
-except Exception as e:
-    print(f"(status unreadable: {e})"); sys.exit()
-age = int(time.time() - os.path.getmtime(p))
-state = d.get("state", "?")
-line = f"{state}  |  {d.get('company','-')} ({d.get('i','?')}/{d.get('total','?')})"
-if d.get("page"):
-    line += f"  |  page {d['page']}  {d.get('collected','')}/{d.get('expected','')}"
-if d.get("waiting"):
-    line += f"  |  {d['waiting']}"
-line += f"  |  scraped this run: {d.get('scraped_this_run','?')}"
-print(line)
-print(f"on disk: {len([f for f in os.listdir('data/reviews') if f.startswith('employer-')]) if os.path.isdir('data/reviews') else 0} companies"
-      f"   ·   heartbeat {age}s ago" + ("   ⚠ STALE (>120s) — batch may have died" if age > 120 else ""))
+
+status_path, history_path = sys.argv[1], sys.argv[2]
+
+def load(p):
+    try:
+        return json.load(open(p))
+    except Exception:
+        return {}
+
+live = load(status_path)
+history = load(history_path)
+
+PHASES = ("discover", "hiring-check", "scraping")
+LABELS = {"discover": "discover", "hiring-check": "hiring-check", "scraping": "scrape"}
+
+# Older status files (pre-multi-phase) have no "phase" key. Their state vocabularies don't
+# overlap except "done", so infer from state as a fallback rather than showing a bare "?".
+_STATE_TO_PHASE = {"scraping": "scraping", "cached": "scraping", "RATE_LIMITED": "scraping",
+                   "STOPPED_RATE_LIMIT": "scraping", "checking": "hiring-check",
+                   "scanning": "discover"}
+live_phase = live.get("phase") or _STATE_TO_PHASE.get(live.get("state"))
+
+# Discover is the FIRST phase, so any history present while discover is live must be from a
+# PRIOR session (this session hasn't finished a phase yet). Drop it, so we don't show a stale
+# "hiring-check ✓" from last time. Once we're past discover, phases ran in order this session and
+# history is trustworthy, so leave it alone.
+if live_phase == "discover":
+    history = {}
+
+# Checklist across all three phases: done (from history, unless live is currently past it),
+# active (live phase), or not-yet-run.
+for ph in PHASES:
+    label = LABELS[ph]
+    if ph == live_phase:
+        continue   # rendered in detail below, not as a checklist line
+    done = history.get(ph)
+    if done and done.get("state") in ("done", "STOPPED_RATE_LIMIT"):
+        mark = "✓" if done.get("state") == "done" else "⚠ stopped (rate limit)"
+        extra = ""
+        if ph == "discover":
+            extra = f" — {done.get('kept','?')} kept"
+        elif ph == "hiring-check":
+            extra = f" — {done.get('hiring','?')}/{done.get('total','?')} hiring"
+        elif ph == "scraping":
+            extra = f" — {done.get('scraped_this_run','?')} scraped this run"
+        print(f"  {mark}  {label}{extra}")
+    else:
+        print(f"  ·  {label} (not run yet this session)")
+
+if live:
+    age = int(time.time() - os.path.getmtime(status_path)) if os.path.exists(status_path) else None
+    state = live.get("state", "?")
+    label = LABELS.get(live_phase, live_phase or "?")
+    if live_phase == "discover":
+        line = f"→ {label}: {state}  |  page {live.get('page','?')}/{live.get('pages','?')}  |  kept {live.get('kept','?')}"
+        if live.get("corpus"):
+            line += f"  |  corpus {live['corpus']:,}"
+    elif live_phase == "hiring-check":
+        line = f"→ {label}: {state}  |  {live.get('i','?')}/{live.get('total','?')}  |  hiring {live.get('hiring','?')}"
+        if live.get("company"):
+            line += f"  |  last: {live['company']}"
+    else:
+        line = f"→ {label}: {state}  |  {live.get('company','-')} ({live.get('i','?')}/{live.get('total','?')})"
+        if live.get("page"):
+            line += f"  |  page {live['page']}  {live.get('collected','')}/{live.get('expected','')}"
+        if live.get("waiting"):
+            line += f"  |  {live['waiting']}"
+        line += f"  |  scraped this run: {live.get('scraped_this_run','?')}"
+    print(line)
+    if age is not None:
+        stale = "   ⚠ STALE (>120s) — may have died" if age > 120 and state not in ("done", "STOPPED_RATE_LIMIT") else ""
+        print(f"heartbeat {age}s ago{stale}")
+
+print(f"on disk: {len([f for f in os.listdir('data/reviews') if f.startswith('employer-')]) if os.path.isdir('data/reviews') else 0} companies scraped total")
 PY
 }
 
-case "${1:-log}" in
+case "${1:-watch}" in
   once) summary ;;
-  watch)
+  log)
+    [ -f "$LOG" ] || { echo "no $LOG yet — the scrape log only exists once phase 2 (batch.py) starts."; exit 1; }
+    tail -f "$LOG" ;;
+  watch|*)
     while true; do
       clear
       echo "Winnow batch  ·  $(date '+%H:%M:%S')  ·  Ctrl-C to stop watching (batch keeps running)"
@@ -52,7 +114,4 @@ case "${1:-log}" in
       [ -f "$LOG" ] && tail -6 "$LOG" | sed 's/^/  /'
       sleep 5
     done ;;
-  log|*)
-    [ -f "$LOG" ] || { echo "no $LOG yet — is the batch running?"; exit 1; }
-    tail -f "$LOG" ;;
 esac
