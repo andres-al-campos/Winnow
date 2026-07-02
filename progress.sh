@@ -13,16 +13,18 @@ cd "$(dirname "$0")" || exit 1   # run from the repo root regardless of CWD
 STATUS=var/batch_status.json
 HISTORY=var/phase_history.json
 LOG=var/logs/batch_progress.log
+PHASE_MARKER=var/.progress_live_phase   # summary() writes the current live phase here; watch loop reads it
 
 summary() {
   if [ ! -f "$STATUS" ] && [ ! -f "$HISTORY" ]; then
     echo "no $STATUS yet — is a phase running? (discover.py --graph / batch.py)"
+    : > "$PHASE_MARKER" 2>/dev/null
     return
   fi
-  python3 - "$STATUS" "$HISTORY" <<'PY'
+  python3 - "$STATUS" "$HISTORY" "$PHASE_MARKER" <<'PY'
 import json, sys, time, os
 
-status_path, history_path = sys.argv[1], sys.argv[2]
+status_path, history_path, phase_marker = sys.argv[1], sys.argv[2], sys.argv[3]
 
 def load(p):
     try:
@@ -42,6 +44,15 @@ _STATE_TO_PHASE = {"scraping": "scraping", "cached": "scraping", "RATE_LIMITED":
                    "STOPPED_RATE_LIMIT": "scraping", "checking": "hiring-check",
                    "scanning": "discover"}
 live_phase = live.get("phase") or _STATE_TO_PHASE.get(live.get("state"))
+
+# Record the live phase for the watch loop, which uses it to decide whether the phase-2 scrape
+# log is worth tailing. batch_progress.log is written ONLY by phase 2 (hiring-check/scraping);
+# during phase 1 (discover) it holds lines from a PRIOR session, so the loop suppresses it then.
+try:
+    with open(phase_marker, "w") as f:
+        f.write(live_phase or "")
+except OSError:
+    pass
 
 # Discover is the FIRST phase, so any history present while discover is live must be from a
 # PRIOR session (this session hasn't finished a phase yet). Drop it, so we don't show a stale
@@ -110,8 +121,15 @@ case "${1:-watch}" in
       echo "────────────────────────────────────────────────────────────────────"
       summary
       echo
-      echo "recent:"
-      [ -f "$LOG" ] && tail -6 "$LOG" | sed 's/^/  /'
+      # The scrape log is written only by phase 2. During phase 1 (discover) it holds a PRIOR
+      # session's scrape tail — misleading — so suppress it and point at the live discover line above.
+      phase="$(cat "$PHASE_MARKER" 2>/dev/null)"
+      if [ "$phase" = "discover" ]; then
+        echo "recent: (discovery writes no per-line log — see the live 'discover' line above)"
+      else
+        echo "recent:"
+        [ -f "$LOG" ] && tail -6 "$LOG" | sed 's/^/  /'
+      fi
       sleep 5
     done ;;
 esac
