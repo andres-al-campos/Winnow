@@ -500,9 +500,12 @@ def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False
             s = winnow.new_session()
             continue
         results = rg.get("employerResults") or []
-        if pg == 1 and verbose:
-            print(f"  corpus in band: {rg.get('numOfRecordsAvailable'):,} companies "
-                  f"({rg.get('numOfPagesAvailable'):,} pages)")
+        if pg == 1:
+            if verbose:
+                print(f"  corpus in band: {rg.get('numOfRecordsAvailable'):,} companies "
+                      f"({rg.get('numOfPagesAvailable'):,} pages)")
+            winnow.report_status("discover", state="starting", page=pg, pages=pages,
+                                  corpus=rg.get("numOfRecordsAvailable"), kept=0)
         for res in results:
             emp = res.get("employer") or {}
             if not emp.get("id"):
@@ -577,12 +580,17 @@ def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False
                 print(f"  page {pg}: empty result set — end of directory")
             break
         pg += 1
-        if checkpoint is not None and pg % 10 == 0:
-            checkpoint(candidates)   # flush every ~10 pages so a hard crash loses nothing
+        if pg % 10 == 0:
+            if checkpoint is not None:
+                checkpoint(candidates)   # flush every ~10 pages so a hard crash loses nothing
+            winnow.report_status("discover", state="scanning", page=pg, pages=pages,
+                                  kept=len(candidates), scanned=scanned)
         time.sleep(1.2)
     if verbose:
         print(f"\n  scanned {scanned} in-band cards ({leaked} out-of-band leaks dropped), "
               f"kept {len(candidates)}")
+    winnow.report_status("discover", state="done", page=pg, pages=pages,
+                          kept=len(candidates), scanned=scanned)
     return candidates
 
 
@@ -638,7 +646,10 @@ def hq_status(hq: str | None) -> str:
 _SIZE_RE = re.compile(r'"size"\s*:\s*"([^"]+)"')
 _SECTOR_RE = re.compile(r'"sector"\s*:\s*"([^"]+)"')
 _INDUSTRY_RE = re.compile(r'"industry"\s*:\s*"([^"]+)"')
-_WEBSITE_RE = re.compile(r'"website"\s*:\s*"([^"]+)"')
+# The company's real site lives in the page's schema.org Organization JSON-LD block, keyed "url" —
+# NOT a top-level "website" field (that key doesn't exist on the page; the old regex always missed).
+_LD_JSON_RE = re.compile(
+    r'<script id="organization-ld-json"[^>]*>(\{.*?\})</script>', re.S)
 # HQ rides the same overview blob (next to profileId/size). Confirmed reliable; the separate
 # "headquarters" field is flaky A/B page-shell variance — use "location" (VERIFY.md probe run 3).
 _HQ_RE = re.compile(r'"profileId"\s*:\s*\d+\s*,\s*"location"\s*:\s*"([^"]+)"')
@@ -665,9 +676,16 @@ def _size_from_overview(s, employer_id: int, name: str) -> dict:
 
     size = first(_SIZE_RE)
     hq = first(_HQ_RE) or first(_HQ_FALLBACK_RE)
+    website = None
+    m = _LD_JSON_RE.search(page)
+    if m:
+        try:
+            website = json.loads(m.group(1)).get("url")
+        except json.JSONDecodeError:
+            website = None
     return {"sizeBand": _band(size), "sizeRaw": size,
             "sector": first(_SECTOR_RE), "industry": first(_INDUSTRY_RE),
-            "website": first(_WEBSITE_RE), "hq": hq}
+            "website": website, "hq": hq}
 
 
 def _count_from_bff(s, employer_id: int) -> int | None:

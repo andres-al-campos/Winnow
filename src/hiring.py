@@ -160,6 +160,7 @@ def fill_cache(eid_names: dict, session=None, force: bool = False, log=print) ->
     s = session or winnow.new_session()
     log(f"checking open roles for {len(todo)} compan{'ies' if len(todo) != 1 else 'y'} "
         f"(1 jobs call each; cached after)")
+    winnow.report_status("hiring-check", state="starting", total=len(todo), i=0, hiring=0)
     hiring = 0
     for i, eid in enumerate(todo, 1):
         try:
@@ -173,8 +174,11 @@ def fill_cache(eid_names: dict, session=None, force: bool = False, log=print) ->
             hiring += 1
         if i % 25 == 0:
             HIRING_CACHE.write_text(json.dumps(cache, indent=1))   # checkpoint
+            winnow.report_status("hiring-check", state="checking", total=len(todo), i=i,
+                                  company=eid_names.get(eid), hiring=hiring)
     HIRING_CACHE.write_text(json.dumps(cache, indent=1))
     log(f"  {hiring}/{len(todo)} are hiring a relevant role right now")
+    winnow.report_status("hiring-check", state="done", total=len(todo), i=len(todo), hiring=hiring)
     return cache
 
 

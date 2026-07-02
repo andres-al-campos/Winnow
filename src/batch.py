@@ -282,6 +282,10 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "reviews": a["reviewCount"],
         "avg": a["averageRating"],
         "published": a.get("publishedRating"),  # Glassdoor's own number — the filter gate
+        # raw histogram mean minus published composite; positive = Glassdoor under-rates it.
+        # Precomputed here so the table can sort by it (the JS gdDelta() only formats the cell).
+        "gd_delta": (round(a["averageRating"] - a["publishedRating"], 2)
+                     if a["averageRating"] is not None and a.get("publishedRating") is not None else None),
         "recommend": c.get("recommendPositive"),
         "ceo": c.get("ceoApprove"),
         "outlook": c.get("outlookPositive"),
@@ -317,7 +321,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
 
 # Sort keys: which direction is "better" (for the default ranking). Higher-is-better
 # columns sort descending; the gap/trajectory are nuanced so we sort by their raw value.
-_NUMERIC = ("avg", "recommend", "keywords_green", "leaver_avg", "leaver_gap",
+_NUMERIC = ("avg", "gd_delta", "recommend", "keywords_green", "leaver_avg", "leaver_gap",
             "trajectory", "spread", "reviews", "hire_core", "hire_adjacent", "hire_total")
 
 
@@ -560,7 +564,9 @@ function verdict(r){
   if(r.traj_sig&&r.trajectory!=null&&r.trajectory<-0.10) return ["sliding","bp"];
   if(r.leaver_gap!=null&&r.leaver_gap<-1.5) return ["propped","bp"];
   // the target: a trustworthy company that is ALSO hiring a role I could take right now.
-  const great=r.avg>=4.4&&r.recommend>=0.85&&(r.leaver_gap==null||r.leaver_gap>-1.0)&&r.keywords_green>=8;
+  // r.avg is the RAW histogram mean, which runs ~0.15 below Glassdoor's published composite in
+  // this corpus (the weighting inflates). 4.25 raw ≈ the old published-4.4 bar (~top quartile).
+  const great=r.avg>=4.25&&r.recommend>=0.85&&(r.leaver_gap==null||r.leaver_gap>-1.0)&&r.keywords_green>=8;
   if(great&&r.hire_core>0) return ["★ apply now","gp"];
   if(great) return ["outlier","gp"];
   if(r.hire_core>0) return ["hiring","gp"];
@@ -570,7 +576,7 @@ function verdict(r){
 // sort by it, click again to flip. sortField null = not sortable (verdict is derived). defaultDir
 // is the natural first click: -1 ascending (names A-Z), +1 descending (higher-is-better metrics).
 const COLS=[
-  ["company","name",-1],["avg","published",1],["rec","recommend",1],
+  ["company","name",-1],["avg","published",1],["gd delta","gd_delta",1],["rec","recommend",1],
   ["leaver-gap","leaver_gap",1],["trajectory","trajectory",1],
   ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict",null,0],
 ];
@@ -648,7 +654,7 @@ function renderTable(){
     const [vl,vc]=verdict(r);
     const vcell=vl?`<span class="pill ${vc}">${vl}</span>`:'<span style="color:var(--mut)">clean</span>';
     return `<tr class="row ${selected===r.name?'sel':''}" onclick="pick('${encodeURIComponent(r.name)}')">
-      <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${fmtPct(r.recommend)}</td>
+      <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${gdDelta(r)}</td><td>${fmtPct(r.recommend)}</td>
       <td>${tdGap(r.leaver_gap)}</td><td>${tdTraj(r)}</td>
       <td>${r.keywords_green??"—"}/10</td><td>${tdHire(r)}</td><td>${vcell}</td></tr>`;
   }).join("");
