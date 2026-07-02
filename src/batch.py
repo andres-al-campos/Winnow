@@ -39,7 +39,6 @@ CANDIDATES = VAR_DIR / "candidates.json"
 DATA_DIR = Path("data") / "reviews"
 OUT_CSV = VAR_DIR / "batch.csv"
 PROGRESS_LOG = VAR_DIR / "logs" / "batch_progress.log"  # append-only, timestamped — tail -f this
-STATUS_FILE = VAR_DIR / "batch_status.json"    # one-line snapshot of "where am I right now"
 SCORE_CACHE = VAR_DIR / "score_cache.json"     # eid -> {review_mtime, filter_mtime, analysis} —
 FILTER_FILE = Path("ref") / "filter.json"      # analyze.analyze() is real work (permutation tests,
                                                 # keyword salience); every run rescored EVERY company
@@ -60,10 +59,11 @@ def log(msg: str) -> None:
 
 
 def status(**fields) -> None:
-    """Overwrite STATUS_FILE with the current state — what the driver is doing right now.
-    Read this one file to know: working / waiting-on-rate-limit / done / dead."""
-    fields["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    STATUS_FILE.write_text(json.dumps(fields, indent=2))
+    """Overwrite STATUS_FILE with the scraping phase's current state — what the driver is
+    doing right now. Read this one file (via winnow.report_status's shared STATUS_FILE) to
+    know: working / waiting-on-rate-limit / done / dead, alongside the discover/hiring-check
+    phases that write the same file under their own phase name."""
+    winnow.report_status("scraping", **fields)
 
 # Polite gap between companies (seconds). Below the per-page pace; the point is to not
 # hammer back-to-back. The rate-limit backoff (winnow --retry) handles the hard wall.
@@ -177,7 +177,8 @@ def enrich_descriptions(eid_names: dict, force: bool = False) -> dict:
             d = enrich.describe(nm)
         except Exception as e:                       # a single lookup failing must not sink the batch
             d = {"description": None, "descriptionSource": f"error: {e}"}
-        cache[eid] = {"description": d.get("description"), "source": d.get("descriptionSource")}
+        cache[eid] = {"description": d.get("description"), "source": d.get("descriptionSource"),
+                      "domain": d.get("domain")}
         if cache[eid]["description"]:
             hits += 1
         if i % 25 == 0:
@@ -239,8 +240,15 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
     return {
         "name": nm,
         "eid": eid,
+        "distribution": a.get("distribution"),   # {1..5: count} over the analyzed window
         "industry": co_dict.get("industry") or co_dict.get("industryName"),
         "description": desc.get("description"),    # keyless enrich, cached (blank when no clean match)
+        # Glassdoor's own record (schema.org url, scoped to this exact employerId — no name-matching
+        # ambiguity) wins; Clearbit's name-matched guess is the fallback for the few Glassdoor misses.
+        "website": desc.get("glassdoor_domain") or desc.get("domain"),
+        # middle tier of the website → wikipedia → search fallback chain: only set when the
+        # description itself came from wikipedia, so we know a real article exists for this name.
+        "wiki": True if desc.get("source") == "wikipedia" else None,
         # hiring: relevant open roles right now (employerId-scoped jobs call, cached). The point of
         # the whole exercise — a great company you can't join is a dead end.
         "hire_core": hire.get("core"),
@@ -269,11 +277,18 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "traj_life": (tj.get("lifetime") or {}).get("slopePerYear"),
         "traj_life_sig": bool((tj.get("lifetime") or {}).get("significant")),
         "jaggedness": n.get("jaggedness"),
+        "two_star_pct": n.get("twoStarPct"),
         "burst_flagged": a["burstUniformity"]["flagged"],
         "burst_count": a["burstUniformity"]["burstCount"],
         "length_ratio": (a["lengthByStar"] or {}).get("ratio"),
         "length_percentile": (a["lengthByStar"] or {}).get("percentile"),
         "length_band": (a["lengthByStar"] or {}).get("band"),
+        "clustering_cv": a["fivestarPanel"].get("clusteringCV"),
+        "current_employee_pct": a["fivestarPanel"].get("currentEmployeePct"),
+        "subrating_variance": a["fivestarPanel"].get("subRatingVariance"),
+        "subrating_gap_widest": a["subratingCohortGap"].get("widest"),
+        "subrating_gap_value": ((a["subratingCohortGap"].get("gaps") or {}).get(a["subratingCohortGap"].get("widest"))
+                                 if a["subratingCohortGap"].get("sufficient") else None),
     }
 
 
@@ -304,7 +319,10 @@ def write_table(rows, sort_key, out=OUT_CSV):
     if sort_key in _NUMERIC:
         rows.sort(key=lambda r: (r.get(sort_key) is None, -(r.get(sort_key) or 0)))
     cols = ["name", "reviews", "published", "avg", "recommend", "spread", "keywords_green",
-            "leaver_avg", "current_avg", "leaver_gap", "trajectory", "jaggedness",
+            "leaver_avg", "current_avg", "leaver_gap", "trajectory", "jaggedness", "two_star_pct",
+            "burst_flagged", "burst_count", "length_ratio", "length_band",
+            "clustering_cv", "current_employee_pct", "subrating_variance",
+            "subrating_gap_widest", "subrating_gap_value",
             "hire_core", "hire_adjacent", "hire_total"]
     with out.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
@@ -355,21 +373,23 @@ tr.sel td{background:var(--card);}
 .mut{color:var(--mut);}.u{opacity:.6;}
 .gp{background:var(--goodbg);color:var(--good);}.bp{background:var(--badbg);color:var(--bad);}.wp{background:var(--warnbg);color:var(--warn);}
 .np{background:var(--line);color:var(--mut);}
-.panel{width:300px;flex-shrink:0;background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:18px;position:sticky;top:16px;}
+.panel{width:340px;flex-shrink:0;background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:18px;position:sticky;top:16px;}
 .panel h2{font-size:16px;font-weight:500;margin:0;}
-.panel h2 a.insights{color:var(--ink);text-decoration:none;}
-.panel h2 a.insights:hover{color:var(--good);}
-.panel a.more{display:block;font-size:12px;color:var(--good);text-decoration:none;margin-top:14px;}
-.panel a.more:hover{text-decoration:underline;}
+.linkrow{margin-top:4px;margin-bottom:8px;}
+a.more{font-size:12px;color:var(--good);text-decoration:none;}
+a.more:hover{text-decoration:underline;}
+h2 a.site,h1 a.site{color:var(--ink);text-decoration:none;}
+h2 a.site:hover,h1 a.site:hover{color:var(--good);}
 .panel .ind{font-size:12px;color:var(--mut);margin-bottom:8px;}
 .panel .desc{font-size:13px;line-height:1.5;margin-bottom:14px;color:var(--ink);}
-.stats{display:flex;gap:8px;margin-bottom:14px;}
-.stat{flex:1;background:var(--bg);border-radius:8px;padding:9px;}
-.stat .l{font-size:11px;color:var(--mut);}
-.stat .v{font-size:20px;font-weight:500;}
+.verdictcard{font-size:14px;font-weight:600;padding:10px 12px;border-radius:8px;margin-bottom:14px;background:var(--bg);}
 .row2{margin-bottom:10px;}
 .row2 .l{font-size:12px;color:var(--mut);margin-bottom:2px;}
-.kw{display:inline-block;font-size:11px;padding:2px 7px;border-radius:6px;margin:2px 2px 0 0;}
+.trajrow{display:flex;gap:16px;}
+.trajrow .l{font-size:11px;color:var(--mut);margin-bottom:2px;}
+.kw{display:inline-block;font-size:11px;padding:2px 7px;border-radius:6px;margin:2px 2px 0 0;border:0.75px solid var(--good);}
+.kw.bp{border-color:var(--bad);}
+.kw.np{border-color:var(--mut);}
 .roles{max-height:168px;overflow-y:auto;margin-bottom:2px;}
 .roles::-webkit-scrollbar{width:8px;}
 .roles::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px;}
@@ -377,25 +397,86 @@ tr.sel td{background:var(--card);}
 .empty{color:var(--mut);font-size:13px;padding:40px 0;text-align:center;}
 .back{display:inline-block;color:var(--mut);text-decoration:none;font-size:13px;margin-bottom:14px;}
 .back:hover{color:var(--ink);}
-.detail{max-width:880px;margin:0 auto;}
 .detail h1{font-size:24px;margin:0 0 2px;}
-.dgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:18px 0;}
-.dstat{background:var(--card);border:0.5px solid var(--line);border-radius:10px;padding:12px;}
-.dstat .l{font-size:11px;color:var(--mut);margin-bottom:4px;}
-.dstat .v{font-size:18px;font-weight:500;}
-.dstat .sub{font-size:11px;color:var(--mut);margin-top:2px;}
-.section{margin:22px 0;}
-.section h3{font-size:13px;font-weight:500;color:var(--mut);text-transform:uppercase;letter-spacing:.03em;margin:0 0 10px;}
-.badge{display:inline-block;font-size:12px;padding:3px 10px;border-radius:8px;margin-right:8px;}
-.rfilters{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap;}
-.rfilters button{font-size:12px;padding:3px 10px;}
+
+.dcols{display:grid;grid-template-columns:1fr 340px;gap:18px;align-items:start;margin-top:16px;}
+.dmain{display:flex;flex-direction:column;gap:16px;min-width:0;}
+.dside{background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:14px;position:sticky;top:16px;max-height:calc(100vh - 32px);overflow-y:auto;}
+.dside::-webkit-scrollbar{width:8px;}
+.dside::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px;}
+.dside::-webkit-scrollbar-track{background:transparent;}
+.card{background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:16px;}
+.card.reviewcard{padding:0;overflow:hidden;display:flex;flex-direction:column;}
+#reviewsBox{overflow-y:auto;max-height:calc(100vh - 32px);}
+#reviewsBox::-webkit-scrollbar{width:8px;}
+#reviewsBox::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px;}
+#reviewsBox::-webkit-scrollbar-track{background:transparent;}
+.cardhead{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap;}
+.cardhead h3{font-size:13px;font-weight:500;color:var(--mut);text-transform:uppercase;letter-spacing:.03em;margin:0;}
+.rolestoggle{font-size:12px;color:var(--good);cursor:pointer;}
+.rolestoggle:hover{text-decoration:underline;}
+.rolespanel{margin-top:12px;padding-top:12px;border-top:0.5px solid var(--line);}
+
+.dgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:6px;}
+.dstat{background:var(--bg);border-radius:8px;padding:7px 8px;}
+.dstat .l{font-size:9px;color:var(--mut);margin-bottom:2px;}
+.dstat .v{font-size:14px;font-weight:500;}
+
+.sidesection{margin:10px 0;padding-top:12px;border-top:0.5px solid var(--line);}
+.sidesection h3{font-size:11px;font-weight:500;color:var(--mut);text-transform:uppercase;letter-spacing:.03em;margin:0 0 6px;}
+
+.verdict{border-radius:10px;padding:10px 12px;margin-bottom:10px;border:0.5px solid var(--line);background:var(--bg);}
+.verdict.bp{background:var(--badbg);border-color:var(--bad);}
+.verdict.wp{background:var(--warnbg);border-color:var(--warn);}
+.verdict.gp{background:var(--goodbg);border-color:var(--good);}
+.verdict .vlabel{font-size:14px;font-weight:600;margin-bottom:3px;}
+.verdict.bp .vlabel{color:var(--bad);}
+.verdict.wp .vlabel{color:var(--warn);}
+.verdict.gp .vlabel{color:var(--good);}
+.verdict .vdesc{font-size:11px;color:var(--mut);}
+.flaglist{display:flex;flex-direction:column;gap:5px;margin-top:8px;}
+.flag{font-size:11px;padding:4px 9px;border-radius:6px;}
+
+.distchart{display:flex;flex-direction:column;gap:4px;}
+.drow{display:grid;grid-template-columns:22px 1fr 26px;align-items:center;gap:5px;cursor:pointer;padding:1px 0;border-radius:6px;}
+.drow:hover{background:var(--bg);}
+.drow .dl{font-size:10px;color:var(--mut);text-align:right;}
+.drow .dn{font-size:10px;color:var(--mut);}
+.dbar-track{background:var(--line);border-radius:4px;height:9px;overflow:hidden;}
+.dbar{height:100%;border-radius:4px;min-width:2px;}
+.dbar.s5,.dbar.s4{background:var(--good);}
+.dbar.s3{background:var(--warn);}
+.dbar.s2,.dbar.s1{background:var(--bad);}
+
+.siglist{display:flex;flex-direction:column;gap:8px;}
+.sigrow{border-left:2px solid var(--line);padding-left:8px;}
+.sigrow.bad{border-left-color:var(--bad);}
+.sigrow.warn{border-left-color:var(--warn);}
+.sigrow.good{border-left-color:var(--good);}
+.sigrow .sl{font-size:10px;color:var(--mut);margin-bottom:2px;text-transform:uppercase;letter-spacing:.02em;}
+.sigrow .sv{font-size:12px;line-height:1.5;}
+
+.reviewhead{position:sticky;top:0;background:var(--card);z-index:1;padding:16px 16px 10px;border-bottom:0.5px solid var(--line);}
+.reviewbody{padding:10px 16px 16px;}
+.rfilters{display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;align-items:center;}
+.rfilters button{font-size:12px;padding:3px 10px;border-width:1px;}
+.rfilters button.on{background:var(--line);border-color:var(--ink);}
+.rcount{font-size:13px;font-weight:500;color:var(--good);}
+.kwfilters{display:flex;gap:6px;flex-wrap:wrap;}
+.kwfilters .kw{cursor:pointer;border-width:1px;background:var(--card);}
+.kwfilters .kw.on{background:var(--line);font-weight:600;}
 .review{border-top:0.5px solid var(--line);padding:12px 0;}
 .review:first-child{border-top:0;}
 .review .meta{font-size:12px;color:var(--mut);margin-bottom:6px;display:flex;gap:8px;align-items:center;}
 .review .stars{color:var(--warn);font-weight:500;}
 .review .txt{font-size:13px;line-height:1.6;}
 .review .txt b{font-weight:500;}
-.review .txt .neg{color:var(--bad);}
+.review .txt mark{background:var(--warnbg);color:var(--ink);border-radius:3px;padding:0 2px;font-weight:600;}
+.review .txt .pos{color:color-mix(in srgb, var(--good) 35%, var(--ink));}
+.review .txt .neg{color:color-mix(in srgb, var(--bad) 35%, var(--ink));}
+.loadmore{display:block;margin:14px auto 0;font-size:12px;padding:6px 16px;border-radius:8px;background:var(--card);border:0.5px solid var(--line);color:var(--ink);cursor:pointer;}
+.loadmore:hover{border-color:var(--good);color:var(--good);}
+@media(max-width:820px){.dcols{grid-template-columns:1fr;}.dside{position:static;max-height:none;}}
 </style></head><body><div class="wrap">
 <div id="app"></div>
 </div>
@@ -403,7 +484,50 @@ tr.sel td{background:var(--card);}
 const DATA = __DATA__;
 const fmtPct = v => v==null?"—":Math.round(v*100)+"%";
 const fmtNum = v => v==null?"—":(+v).toFixed(2);
+// raw histogram mean minus Glassdoor's published composite. Positive = Glassdoor UNDER-rates this
+// company vs its own reviews (the gem this filter hunts); colored green up / red down.
+function gdDelta(r){
+  if(r.avg==null||r.published==null) return '<span class="mut">—</span>';
+  const d=r.avg-r.published, s=(d>0?"+":"")+d.toFixed(2);
+  const c=d>=0.15?"g":d<=-0.15?"b":"";
+  return `<span class="${c}" title="avg ${r.avg} − Glassdoor ${r.published}">${s}</span>`;
+}
 const esc = s => (""+s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+// Best link for a company name to point at: its real site (Glassdoor's own record) first,
+// else its Wikipedia page, else a plain Google search — always SOMEWHERE useful to click.
+function siteUrl(r){
+  if(r.website) return r.website.startsWith("http")?r.website:`https://${r.website}`;
+  if(r.wiki) return `https://en.wikipedia.org/wiki/${encodeURIComponent(r.name.replace(/ /g,"_"))}`;
+  return `https://www.google.com/search?q=${encodeURIComponent(r.name)}`;
+}
+const siteLabel = r => r.website?"website":r.wiki?"wikipedia":"search";
+// Detail-page verdict: count how many independent trust signals point the same suspicious
+// direction. A rough rule of thumb, not the final score — but it turns a data dump into a
+// one-line read. Each check only fires when its underlying data is actually present (no
+// signal ≠ a clean signal).
+function trustFlags(r){
+  const flags=[];
+  if(r.leaver_gap!=null&&r.leaver_gap<-1.5) flags.push(["leavers disagree sharply with current staff","bad"]);
+  else if(r.leaver_gap!=null&&r.leaver_gap>=-1.0) flags.push(["leavers still rate it highly","good"]);
+  if(r.burst_flagged) flags.push([`${r.burst_count} templated review-volume burst${r.burst_count===1?"":"s"}`,"bad"]);
+  else if(r.burst_count===0) flags.push(["no review bursts detected","good"]);
+  if(r.length_band&&r.length_band.startsWith("far below")) flags.push(["5★ reviews are suspiciously short","bad"]);
+  if(r.current_employee_pct!=null&&r.current_employee_pct>0.9) flags.push(["5★ reviews almost all from current staff","warn"]);
+  if(r.subrating_variance!=null&&r.subrating_variance<0.15) flags.push(["5★ sub-ratings look lazily maxed out","warn"]);
+  // curve jaggedness: a bumpy star distribution usually means real, uncoordinated opinions —
+  // an implausibly smooth one is the profile padding produces. Independent of the average itself.
+  if(r.jaggedness!=null&&r.jaggedness<0.4) flags.push(["star distribution unusually smooth for this review count","warn"]);
+  else if(r.jaggedness!=null&&r.jaggedness>1.5) flags.push(["star distribution has natural bumps, not overly smoothed","good"]);
+  return flags;
+}
+function trustVerdict(r){
+  const flags=trustFlags(r);
+  const bad=flags.filter(f=>f[1]==="bad").length, warn=flags.filter(f=>f[1]==="warn").length;
+  if(bad>=2) return ["⚠ Likely inflated","bp",`${bad} signal${bad===1?"":"s"} suggest the rating is propped up by something other than genuine satisfaction.`];
+  if(bad===1||warn>=2) return ["◐ Worth a closer look","wp","Mixed signals — not clearly gamed, but not clean either."];
+  if(flags.some(f=>f[1]==="good")) return ["✓ Looks clean","gp","Independent signals agree with the published rating."];
+  return ["— Not enough data","","Too few reviews in some cohorts to judge naturalness confidently."];
+}
 // trajectory is now a regression slope in stars/YEAR (~±0.3 scale), gated by significance.
 const arrow = t => t==null?"":t>0.15?"↑↑":t>0?"↑":t<-0.15?"↓↓":"↓";
 const hiringRel = r => (r.hire_core||0)+(r.hire_adjacent||0);   // total roles I'd take, right now
@@ -520,6 +644,7 @@ function pick(enc){
   const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
   const kws=(r.keywords||[]).slice(0,8).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
   const descTxt=r.description?`<div class="desc">${esc(r.description)}</div>`:"";
+  const tv=trustVerdict(r);
   // open roles — show EVERY open title always (no collapse), greening the ones I'd take
   // (core/adjacent), the rest grey. Relevant titles sort first (built that way in hiring.summarize),
   // so the green leads. '—' = not checked.
@@ -534,19 +659,32 @@ function pick(enc){
     hireTxt=`<div class="roles">${chips}</div>${note}`;
   }
   document.getElementById("panel").innerHTML=`
-    <h2><a href="#company=${enc}" class="insights">${r.name} ↗</a></h2>
+    <h2><a href="${siteUrl(r)}" target="_blank" rel="noopener" class="site" title="${siteLabel(r)}">${r.name} ↗</a></h2>
+    <div class="linkrow"><a href="#company=${enc}" class="more">Full breakdown + reviews →</a></div>
     <div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>${descTxt}
-    <div class="stats"><div class="stat"><div class="l">avg</div><div class="v">${tdAvg(r)}</div></div>
-      <div class="stat"><div class="l">recommend</div><div class="v">${fmtPct(r.recommend)}</div></div></div>
+    <div class="verdictcard ${tv[1]}">${tv[0]}</div>
     <div class="row2"><div class="l">open roles</div><div>${hireTxt}</div></div>
     <div class="row2"><div class="l">leavers say</div><div>${fmtNum(r.leaver_avg)} vs ${fmtNum(r.current_avg)} current ${gapFlag}</div></div>
     <div class="row2"><div class="l">trajectory</div><div>${recentTxt}</div></div>
-    <div class="row2"><div class="l">keywords ${r.keywords_green??"—"}/10 green</div><div>${kws}</div></div>
-    <a href="#company=${enc}" class="more">Full breakdown + reviews →</a>`;
+    <div class="row2"><div class="l">keywords ${r.keywords_green??"—"}/10 green</div><div>${kws}</div></div>`;
 }
 
 // --- detail page ----------------------------------------------------------
-let reviewCache={}, reviewFilter=null;   // reviewCache: eid -> reviews array (fetched once per session)
+let reviewCache={}, reviewFilter=null, keywordFilter=null, reviewShown=100;   // reviewCache: eid -> reviews array (fetched once per session)
+// Horizontal bar per star, 5 down to 1 — the shape every "naturalness" number is describing but
+// none of them draw. Bars are click targets: clicking one is the same as the star filter button.
+function distChart(dist,eid){
+  if(!dist) return '<div class="mut" style="font-size:12px">no distribution data</div>';
+  const stars=[5,4,3,2,1];
+  const max=Math.max(1,...stars.map(s=>dist[s]||0));
+  const total=stars.reduce((s,x)=>s+(dist[x]||0),0)||1;
+  return `<div class="distchart">`+stars.map(s=>{
+    const n=dist[s]||0, pct=n/max*100, share=Math.round(n/total*100);
+    return `<div class="drow" onclick="setReviewFilter('${eid}',${s})" title="${n} reviews (${share}%)">`+
+      `<span class="dl">${s}★</span><div class="dbar-track"><div class="dbar s${s}" style="width:${pct}%"></div></div>`+
+      `<span class="dn">${n}</span></div>`;
+  }).join("")+`</div>`;
+}
 function bandColor(band){
   if(!band) return "";
   if(band.startsWith("far below")) return "b";
@@ -561,7 +699,6 @@ async function renderDetail(name){
   const trendTxt=(s,sig,p)=>s==null?"—":(sig?`<b>${(s>0?"+":"")+s.toFixed(2)}★/yr</b> ${s>0?'<span class="g">rising</span>':'<span class="b">sliding</span>'}`:`<span class="mut">${(s>0?"+":"")+s.toFixed(2)}★/yr · trend not established${p!=null?` (p=${p})`:""}</span>`);
   const recentTxt=trendTxt(r.trajectory,r.traj_sig,r.traj_p);
   const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
-  const kws=(r.keywords||[]).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
   const descTxt=r.description?`<div class="desc">${esc(r.description)}</div>`:"";
   let hireTxt;
   if(r.hire_total==null) hireTxt='<span class="mut">not checked</span>';
@@ -570,47 +707,111 @@ async function renderDetail(name){
     const chips=(r.hire_all||[]).map(o=>`<span class="kw ${o.tier?'gp':'np'}">${esc(o.t)}</span>`).join("");
     hireTxt=`<div class="roles" style="max-height:none">${chips}</div><div class="mut" style="font-size:12px;margin-top:4px">${r.hire_core||0} core · ${r.hire_adjacent||0} adjacent of ${r.hire_total} open</div>`;
   }
-  const burstTxt=r.burst_count==null?"—":r.burst_flagged
-    ?`<span class="badge bp">templated burst detected</span><span class="mut">${r.burst_count} review-volume burst${r.burst_count===1?"":"s"} found</span>`
-    :`<span class="mut">${r.burst_count} burst${r.burst_count===1?"":"s"} found, none templated</span>`;
-  const lengthTxt=r.length_ratio==null?'<span class="mut">not enough reviews in both groups</span>'
-    :`<span class="${bandColor(r.length_band)}">${r.length_band}</span> <span class="mut">(${r.length_percentile!=null?r.length_percentile+"th pct, ":""}5★/floor ratio ${r.length_ratio})</span>`;
+  const burstTxt=r.burst_count==null?"not enough reviews to check":r.burst_flagged
+    ?`${r.burst_count} templated review-volume burst${r.burst_count===1?"":"s"} found`
+    :`${r.burst_count} burst${r.burst_count===1?"":"s"} found, none templated`;
+  const lengthTxt=r.length_ratio==null?"not enough reviews in both groups"
+    :`<span class="${bandColor(r.length_band)}">${r.length_band}</span> (${r.length_percentile!=null?r.length_percentile+"th pct, ":""}5★/floor ratio ${r.length_ratio})`;
+  const panelTxt=r.clustering_cv==null?"not enough 5★ reviews to check"
+    :`clustering CV ${r.clustering_cv} · ${fmtPct(r.current_employee_pct)} from current staff · sub-rating var ${r.subrating_variance}`;
+  const subgapTxt=r.subrating_gap_widest==null?"not enough leaver/current coverage per dimension"
+    :`<b>${r.subrating_gap_widest}</b> widest current-vs-ex gap (${r.subrating_gap_value>0?"+":""}${r.subrating_gap_value})`;
+
+  const [vlabel,vclass,vdesc]=trustVerdict(r);
+  const flags=trustFlags(r);
+  const flagRow=flags.length?`<div class="flaglist">${flags.map(([txt,cls])=>
+    `<span class="flag ${cls==='bad'?'bp':cls==='warn'?'wp':cls==='good'?'gp':'np'}">${txt}</span>`).join("")}</div>`:"";
 
   document.getElementById("app").innerHTML=`
 <a href="#" class="back">← back to table</a>
 <div class="detail">
-  <h1>${r.name}</h1>
+  <h1><a href="${siteUrl(r)}" target="_blank" rel="noopener" class="site" title="${siteLabel(r)}">${r.name} ↗</a></h1>
   <div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>
-  ${descTxt}
-  <div class="dgrid">
-    <div class="dstat"><div class="l">rating</div><div class="v">${tdAvg(r)}</div></div>
-    <div class="dstat"><div class="l">recommend</div><div class="v">${fmtPct(r.recommend)}</div></div>
-    <div class="dstat"><div class="l">ceo approve</div><div class="v">${fmtPct(r.ceo)}</div></div>
-    <div class="dstat"><div class="l">outlook</div><div class="v">${fmtPct(r.outlook)}</div></div>
-    <div class="dstat"><div class="l">coherence spread</div><div class="v">${fmtPct(r.spread)}</div><div class="sub">${r.spread!=null&&r.spread>0.15?"incoherent":"consistent"}</div></div>
-    <div class="dstat"><div class="l">leaver gap</div><div class="v">${fmtNum(r.leaver_gap)}</div><div class="sub">${gapFlag||"—"}</div></div>
-  </div>
 
-  <div class="section"><h3>Trajectory</h3>
-    <div class="row2"><div class="l">recent</div><div>${recentTxt}</div></div>
-    <div class="row2"><div class="l">lifetime</div><div>${lifeTxt}</div></div>
-  </div>
+  <div class="dcols">
+    <div class="dmain">
 
-  <div class="section"><h3>Trust signals</h3>
-    <div class="row2"><div class="l">leavers say</div><div>${fmtNum(r.leaver_avg)} vs ${fmtNum(r.current_avg)} current ${gapFlag}</div></div>
-    <div class="row2"><div class="l">burst uniformity</div><div>${burstTxt}</div></div>
-    <div class="row2"><div class="l">5★ length vs own floor</div><div>${lengthTxt}</div></div>
-  </div>
+      <div class="card">
+        <div class="cardhead">
+          <h3>About</h3>
+          ${r.hire_total?`<span class="rolestoggle" onclick="toggleRoles()">${r.hire_core||0} core · ${r.hire_adjacent||0} adjacent of ${r.hire_total} open roles <span id="rolesArrow">⌄</span></span>`:""}
+        </div>
+        ${descTxt||'<div class="mut" style="font-size:12px">no description available</div>'}
+        <div id="rolesPanel" class="rolespanel" style="display:none">${hireTxt}</div>
+      </div>
 
-  <div class="section"><h3>Open roles</h3>${hireTxt}</div>
+      <div class="card reviewcard">
+        <div id="reviewsBox"><div class="reviewbody"><div class="empty">Loading reviews…</div></div></div>
+      </div>
 
-  <div class="section"><h3>Keywords</h3><div>${kws}</div></div>
+    </div>
 
-  <div class="section"><h3>Reviews</h3>
-    <div id="reviewsBox"><div class="empty">Loading reviews…</div></div>
+    <div class="dside">
+      <div class="verdict ${vclass}">
+        <div class="vlabel">${vlabel}</div>
+        <div class="vdesc">${vdesc}</div>
+        ${flagRow}
+      </div>
+
+      <div class="dgrid">
+        <div class="dstat"><div class="l">avg rating</div><div class="v">${fmtNum(r.avg)}</div></div>
+        <div class="dstat"><div class="l">gd delta</div><div class="v">${gdDelta(r)}</div></div>
+        <div class="dstat"><div class="l">recommend</div><div class="v">${fmtPct(r.recommend)}</div></div>
+        <div class="dstat"><div class="l">ceo approve</div><div class="v">${fmtPct(r.ceo)}</div></div>
+        <div class="dstat"><div class="l">outlook</div><div class="v">${fmtPct(r.outlook)}</div></div>
+        <div class="dstat"><div class="l">dial spread</div><div class="v">${fmtPct(r.spread)}</div></div>
+      </div>
+      <div class="mut" style="font-size:10px;margin:6px 0 10px;">dial spread: gap between recommend/CEO/outlook — high means one dial is out of step with the others</div>
+
+      <div class="sidesection">
+        <h3>Rating distribution</h3>
+        ${distChart(r.distribution,r.eid)}
+      </div>
+
+      <div class="sidesection">
+        <h3>Trajectory</h3>
+        <div class="trajrow">
+          <div><div class="l">recent</div><div>${recentTxt}</div></div>
+          <div><div class="l">lifetime</div><div>${lifeTxt}</div></div>
+        </div>
+      </div>
+
+      <div class="sidesection">
+        <h3>Trust signals</h3>
+        <div class="siglist">
+          <div class="sigrow ${r.leaver_gap!=null&&r.leaver_gap<-1.5?'bad':r.leaver_gap!=null&&r.leaver_gap>=-1.0?'good':''}">
+            <div class="sl">leavers vs. current staff</div>
+            <div class="sv">${fmtNum(r.leaver_avg)} <span class="mut">vs</span> ${fmtNum(r.current_avg)} ${gapFlag}</div>
+          </div>
+          <div class="sigrow ${r.burst_flagged?'bad':r.burst_count===0?'good':''}">
+            <div class="sl">burst uniformity</div>
+            <div class="sv">${burstTxt}</div>
+          </div>
+          <div class="sigrow ${r.length_band&&r.length_band.startsWith('far below')?'bad':''}">
+            <div class="sl">5★ length vs own floor</div>
+            <div class="sv">${lengthTxt}</div>
+          </div>
+          <div class="sigrow ${r.current_employee_pct!=null&&r.current_employee_pct>0.9?'warn':''}">
+            <div class="sl">5★ panel</div>
+            <div class="sv">${panelTxt}</div>
+          </div>
+          <div class="sigrow">
+            <div class="sl">sub-rating cohort gap</div>
+            <div class="sv">${subgapTxt}</div>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </div>`;
+  window._kws=r.keywords||[];
   loadReviews(r);
+}
+function toggleRoles(){
+  const p=document.getElementById("rolesPanel"), a=document.getElementById("rolesArrow");
+  const open=p.style.display!=="none";
+  p.style.display=open?"none":"block";
+  a.textContent=open?"⌄":"⌃";
 }
 async function loadReviews(r){
   if(!r.eid){ document.getElementById("reviewsBox").innerHTML='<div class="empty">No review data linked for this company.</div>'; return; }
@@ -621,29 +822,55 @@ async function loadReviews(r){
       const doc=await res.json();
       reviewCache[r.eid]=doc.reviews||[];
     }
-    reviewFilter=null;
+    reviewFilter=null; keywordFilter=null; reviewShown=100;
     renderReviews(r.eid);
   }catch(e){
     document.getElementById("reviewsBox").innerHTML='<div class="empty">Couldn\\'t load reviews (served over file://? run dashboard.sh instead).</div>';
   }
 }
+function setReviewFilter(eid,star){ reviewFilter=(reviewFilter===star)?null:star; reviewShown=100; renderReviews(eid); }
+function setKeywordFilter(eid,term){ keywordFilter=(keywordFilter===term)?null:term; reviewShown=100; renderReviews(eid); }
+function reviewMatchesKeyword(rv,term){
+  const t=term.toLowerCase();
+  return (rv.summary||"").toLowerCase().includes(t)||(rv.pros||"").toLowerCase().includes(t)||(rv.cons||"").toLowerCase().includes(t);
+}
+function markKeyword(text,term){
+  if(!term) return esc(text);
+  const t=esc(text);
+  const idx=t.toLowerCase().indexOf(term.toLowerCase());
+  if(idx<0) return t;
+  return t.slice(0,idx)+"<mark>"+t.slice(idx,idx+term.length)+"</mark>"+t.slice(idx+term.length);
+}
 function renderReviews(eid){
   const all=reviewCache[eid]||[];
   const stars=[5,4,3,2,1];
   const counts=Object.fromEntries(stars.map(s=>[s,all.filter(x=>x.ratingOverall===s).length]));
-  const list=(reviewFilter==null?all:all.filter(x=>x.ratingOverall===reviewFilter)).slice(0,100);
-  const filterBtns=`<button class="${reviewFilter==null?'on':''}" onclick="reviewFilter=null;renderReviews('${eid}')">all (${all.length})</button>`+
-    stars.map(s=>`<button class="${reviewFilter===s?'on':''}" onclick="reviewFilter=${s};renderReviews('${eid}')">${s}★ (${counts[s]||0})</button>`).join("");
+  let filtered=reviewFilter==null?all:all.filter(x=>x.ratingOverall===reviewFilter);
+  if(keywordFilter) filtered=filtered.filter(x=>reviewMatchesKeyword(x,keywordFilter));
+  const list=filtered.slice(0,reviewShown);
+  const filterBtns=`<button class="${reviewFilter==null?'on':''}" onclick="setReviewFilter('${eid}',null)">all (${all.length})</button>`+
+    stars.map(s=>`<button class="${reviewFilter===s?'on':''}" onclick="setReviewFilter('${eid}',${s})">${s}★ (${counts[s]||0})</button>`).join("");
+  const kwChips=(window._kws||[]).map(k=>{
+    const on=keywordFilter===k.term;
+    const c=k.color==="green"?"gp":k.color==="red"?"bp":"np";
+    return `<span class="kw ${c}${on?' on':''}" onclick="setKeywordFilter('${eid}','${esc(k.term).replace(/'/g,"\\\\'")}')">${k.term}</span>`;
+  }).join("");
+  const countNote=(reviewFilter!=null||keywordFilter)?`<span class="rcount">${filtered.length} <span class="mut" style="font-weight:400">of ${all.length}</span></span>`:"";
   const rows=list.map(rv=>{
     const date=rv.date||"";
     const status=rv.isCurrentJob?"current":"former";
     const title=esc(rv.jobTitle||"");
-    const txt=[rv.summary?`<b>${esc(rv.summary)}</b>`:"",
-               rv.pros?`<div>+ ${esc(rv.pros)}</div>`:"",
-               rv.cons?`<div class="neg">− ${esc(rv.cons)}</div>`:""].filter(Boolean).join("");
+    const txt=[rv.summary?`<b>${markKeyword(rv.summary,keywordFilter)}</b>`:"",
+               rv.pros?`<div class="pos">+ ${markKeyword(rv.pros,keywordFilter)}</div>`:"",
+               rv.cons?`<div class="neg">− ${markKeyword(rv.cons,keywordFilter)}</div>`:""].filter(Boolean).join("");
     return `<div class="review"><div class="meta"><span class="stars">${rv.ratingOverall}★</span><span>${date}</span><span>${status}</span><span>${title}</span></div><div class="txt">${txt}</div></div>`;
   }).join("") || '<div class="empty">No reviews in this filter.</div>';
-  document.getElementById("reviewsBox").innerHTML=`<div class="rfilters">${filterBtns}</div>${rows}${list.length<((reviewFilter==null?all.length:counts[reviewFilter])||0)?`<div class="mut" style="font-size:12px;margin-top:8px">showing first 100</div>`:""}`;
+  const more=filtered.length>list.length
+    ?`<button class="loadmore" onclick="reviewShown+=100;renderReviews('${eid}')">load more (${list.length} of ${filtered.length})</button>`:"";
+  document.getElementById("reviewsBox").innerHTML=
+    `<div class="reviewhead"><div class="rfilters">${filterBtns}${countNote}</div>`+
+    (kwChips?`<div class="kwfilters">${kwChips}</div>`:"")+`</div>`+
+    `<div class="reviewbody">${rows}${more}</div>`;
 }
 
 // --- router ----------------------------------------------------------------
