@@ -55,6 +55,40 @@ RATE_LIMIT_BACKOFF = [90, 150, 300]
 DATA_DIR = Path("data") / "reviews"
 RAW_DIR = Path("data") / "raw"           # raw API responses, persisted before parsing
 
+# --------------------------------------------------------------------------- #
+# pipeline status — one file both progress.sh and any script can read to answer
+# "what's running right now, across ALL phases (discover / hiring-check / scrape)"
+# --------------------------------------------------------------------------- #
+
+STATUS_FILE = Path("var") / "batch_status.json"
+PHASE_LOG = Path("var") / "phase_history.json"   # last-completed snapshot per phase
+
+# The pipeline runs in this order; progress.sh uses it to show finished phases as
+# a checklist ("discover done, hiring-check done, now scraping") rather than just
+# whatever the current STATUS_FILE happens to hold.
+PHASES = ("discover", "hiring-check", "scraping")
+
+
+def report_status(phase: str, **fields) -> None:
+    """Overwrite STATUS_FILE with the current state of the given PHASE.
+
+    Read this one file to know what's running right now, and PHASE_LOG for what
+    already finished — the two together are what progress.sh renders.
+    """
+    fields["phase"] = phase
+    fields["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    STATUS_FILE.parent.mkdir(exist_ok=True)
+    STATUS_FILE.write_text(json.dumps(fields, indent=2))
+    if fields.get("state") in ("done", "STOPPED_RATE_LIMIT"):
+        history = {}
+        if PHASE_LOG.exists():
+            try:
+                history = json.loads(PHASE_LOG.read_text())
+            except (json.JSONDecodeError, OSError):
+                history = {}
+        history[phase] = fields
+        PHASE_LOG.write_text(json.dumps(history, indent=2))
+
 
 # --------------------------------------------------------------------------- #
 # session + transport
@@ -143,8 +177,12 @@ def resolve_dynamic_profile_id(s: curl.Session, employer_id: int, name: str) -> 
 # reviews fetch
 # --------------------------------------------------------------------------- #
 
-def _payload(employer_id: int, dynamic_profile_id: int, page: int) -> dict:
+def _payload(employer_id: int, dynamic_profile_id: int, page: int,
+             employment_statuses: list[str] | None = ["REGULAR", "PART_TIME"]) -> dict:
     # Full arg set confirmed required (a shorter body 400s). See VERIFY.md.
+    # employment_statuses=None sends [] — Glassdoor's own "all employment types" value,
+    # confirmed live: an empty list lifts the REGULAR+PART_TIME restriction server-side
+    # rather than 400ing, so this is the accepted way to reach CONTRACTOR/INTERN/etc. too.
     return {
         "worldwideFilter": False,
         "useRowProfileTldForRatings": False,
@@ -162,7 +200,7 @@ def _payload(employer_id: int, dynamic_profile_id: int, page: int) -> dict:
         "jobTitle": None,
         "goc": None,
         "enableKeywordSearch": True,
-        "employmentStatuses": ["REGULAR", "PART_TIME"],
+        "employmentStatuses": employment_statuses or [],
         "employerId": employer_id,
         "dynamicProfileId": dynamic_profile_id,
         "defaultLanguage": "eng",
@@ -191,9 +229,12 @@ class RateLimited(Exception):
         self.hints = hints or {}
 
 
-def fetch_page(s: curl.Session, employer_id: int, dynamic_profile_id: int, page: int):
+def fetch_page(s: curl.Session, employer_id: int, dynamic_profile_id: int, page: int,
+                employment_statuses: list[str] | None = ["REGULAR", "PART_TIME"]):
     """Return (reviews_list, employerReviews_block). Raises on hard HTTP failure."""
-    r = s.post(REVIEWS_URL, json=_payload(employer_id, dynamic_profile_id, page), timeout=30)
+    r = s.post(REVIEWS_URL,
+               json=_payload(employer_id, dynamic_profile_id, page, employment_statuses),
+               timeout=30)
     if r.status_code == 403:
         raise PermissionError("403")
     # 429, or a 200/4xx HTML "Security" interstitial — both are the edge rate limit.
@@ -309,7 +350,8 @@ class TooFewReviews(Exception):
 def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
             max_pages: int | None = None, verbose: bool = True,
             retry: int = 0, on_event=None, cap_reviews: int | None = None,
-            min_reviews: int | None = None) -> dict:
+            min_reviews: int | None = None,
+            employment_statuses: list[str] | None = ["REGULAR", "PART_TIME"]) -> dict:
     """Paginate all reviews with reviewId dedup, completeness proof, throttle/resume.
 
     cap_reviews: stop once we have at least this many of the NEWEST reviews. Reviews come
@@ -321,6 +363,11 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
     min_reviews: if page 1 reports fewer than this, raise TooFewReviews immediately — a thin
     company costs 1 request, not ~5. Lets a batch spend its rate-limit budget on review-rich
     companies first (highest-quality data banked first when scrape time is the bottleneck).
+
+    employment_statuses: server-side filter on the reviews query. Default matches the batch
+    pipeline (REGULAR+PART_TIME). Pass None/[] to pull every review Glassdoor has regardless
+    of employment status (CONTRACTOR/INTERN/etc. included) — used to diff against a filtered
+    scrape when the published averageRating doesn't reconcile with the filtered histogram.
 
     Returns {"reviews": [...raw...], "block": <page-1 employerReviews>,
              "collection": {...self-report...}}.
@@ -346,13 +393,13 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
     rate_limit_hits = 0
     while True:
         try:
-            reviews, block = fetch_page(s, employer_id, dynamic_profile_id, page)
+            reviews, block = fetch_page(s, employer_id, dynamic_profile_id, page, employment_statuses)
         except PermissionError:
             # 403 — expired session. Re-bootstrap once and retry the same page.
             log(f"  page {page}: 403 — re-bootstrapping session and retrying")
             s = new_session()
             throttle_events += 1
-            reviews, block = fetch_page(s, employer_id, dynamic_profile_id, page)
+            reviews, block = fetch_page(s, employer_id, dynamic_profile_id, page, employment_statuses)
         except RateLimited as e:
             # Edge rate limit. Without --retry this is fatal (old behavior). With it,
             # wait out the ~10-15min window (escalating) and retry the SAME page, so
@@ -509,6 +556,11 @@ def main():
                     help="On a Glassdoor edge rate limit (429/Security page), wait out the "
                          "window and retry the same page up to N times (default 0 = fail fast). "
                          "Use for long scrapes that need to ride through throttling.")
+    ap.add_argument("--all-employment-statuses", action="store_true",
+                    help="Skip the REGULAR+PART_TIME filter and pull every review regardless "
+                         "of employment status (CONTRACTOR/INTERN/etc. included too). Use to "
+                         "check whether a filtered scrape's recomputed average reconciles with "
+                         "Glassdoor's published averageRating.")
     args = ap.parse_args()
 
     if not args.name and not args.employer_id:
@@ -528,12 +580,26 @@ def main():
     dpid = args.dynamic_profile_id or resolve_dynamic_profile_id(s, employer_id, name)
     print(f"  dynamicProfileId = {dpid}")
 
-    print(f"collecting reviews for {name} (E{employer_id}) …")
-    result = collect(s, employer_id, dpid, max_pages=args.max_pages, retry=args.retry)
+    statuses = None if args.all_employment_statuses else ["REGULAR", "PART_TIME"]
+    print(f"collecting reviews for {name} (E{employer_id}) "
+          f"[{'all statuses' if statuses is None else '+'.join(statuses)}] …")
+    result = collect(s, employer_id, dpid, max_pages=args.max_pages, retry=args.retry,
+                      employment_statuses=statuses)
 
     doc = build_document(name, employer_id, dpid, result)
     DATA_DIR.mkdir(exist_ok=True)
-    out = DATA_DIR / f"{slugify(name)}.json"
+    # Canonical name: employer-<id>-<slug>.json — id first so code finds it by prefix glob, slug
+    # second so the directory is human-scannable. all-statuses variants get a filename suffix (still
+    # a separate file, but the eid still parses as the token after 'employer-').
+    slug = slugify(name)
+    stem = f"employer-{employer_id}-{slug}".rstrip("-")
+    if args.all_employment_statuses:
+        # Diagnostic scrape (reconcile our recomputed average against Glassdoor's published one).
+        # NOT a corpus member — write it OUTSIDE data/reviews/ so batch's glob never double-scores it.
+        DATA_DIR.parent.mkdir(exist_ok=True)
+        out = DATA_DIR.parent / f"{stem}-all-statuses.json"
+    else:
+        out = DATA_DIR / f"{stem}.json"
     out.write_text(json.dumps(doc, indent=2, ensure_ascii=False))
 
     c = result["collection"]

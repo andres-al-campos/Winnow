@@ -76,8 +76,30 @@ def load_candidates():
     return json.loads(CANDIDATES.read_text())
 
 
-def scraped_path(employer_id: int) -> Path:
-    return DATA_DIR / f"employer-{employer_id}.json"
+def eid_of(path: Path) -> str:
+    """employerId from a review filename. Files are `employer-<id>-<slug>.json` (slug optional),
+    so the id is the token between the first and second dash: 'employer-785-barrister' -> '785'."""
+    return path.stem.split("-")[1]
+
+
+def find_scraped(employer_id: int) -> Path | None:
+    """The on-disk review file for an id, or None. Matches `employer-<id>-*.json` AND the legacy
+    slugless `employer-<id>.json`, so old and new naming both resolve. Prefers the canonical
+    (id + slug) file if several exist."""
+    hits = sorted(DATA_DIR.glob(f"employer-{employer_id}-*.json")) \
+        + sorted(DATA_DIR.glob(f"employer-{employer_id}.json"))
+    return hits[0] if hits else None
+
+
+def scraped_path(employer_id: int, name: str | None = None) -> Path:
+    """Canonical WRITE path for a company: `employer-<id>-<slug>.json` (id first for code lookup,
+    slug second for eyeballing the directory). Reuses an existing file's name if already scraped."""
+    existing = find_scraped(employer_id)
+    if existing is not None:
+        return existing
+    slug = winnow.slugify(name) if name else ""
+    stem = f"employer-{employer_id}-{slug}".rstrip("-")
+    return DATA_DIR / f"{stem}.json"
 
 
 # Scrape this many of the NEWEST reviews per company — a margin over the analysis window
@@ -111,7 +133,7 @@ def scrape_one(s, employer_id: int, name: str, retry: int, on_event=None) -> Pat
     """Scrape one company to data/employer-<id>.json (reusing winnow's pieces).
     Returns the path on a complete scrape, None on failure (logged, not raised —
     one bad company shouldn't sink the batch). Raises SkippedThin if below the floor."""
-    out = scraped_path(employer_id)
+    out = scraped_path(employer_id, name)
     if out.exists():
         return out
     try:
@@ -129,7 +151,7 @@ def scrape_one(s, employer_id: int, name: str, retry: int, on_event=None) -> Pat
     if not result["collection"]["complete"]:
         print(f"    ✗ incomplete: {result['collection']['completenessNote']}")
         return None
-    doc = winnow.build_document(f"employer-{employer_id}", employer_id, dpid, result)
+    doc = winnow.build_document(name or f"employer-{employer_id}", employer_id, dpid, result)
     DATA_DIR.mkdir(exist_ok=True)
     out.write_text(json.dumps(doc, indent=2, ensure_ascii=False))
     return out
@@ -207,7 +229,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
     (e.g. a hiring-cache re-check shouldn't need a rescore to show up).
     """
     doc = json.loads(path.read_text())
-    eid = path.stem.replace("employer-", "")
+    eid = eid_of(path)
     co = doc.get("company")
     # the real name lives in candidates.json (names), not the slug in the data file — resolve it first
     # so the keyword salience can strip the company's own name from its top terms.
@@ -240,6 +262,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
     return {
         "name": nm,
         "eid": eid,
+        "file": path.name,   # exact review filename (id + slug) so the browser fetches without globbing
         "distribution": a.get("distribution"),   # {1..5: count} over the analyzed window
         "industry": co_dict.get("industry") or co_dict.get("industryName"),
         "description": desc.get("description"),    # keyless enrich, cached (blank when no clean match)
@@ -817,7 +840,7 @@ async function loadReviews(r){
   if(!r.eid){ document.getElementById("reviewsBox").innerHTML='<div class="empty">No review data linked for this company.</div>'; return; }
   try{
     if(!reviewCache[r.eid]){
-      const res=await fetch(`data/reviews/employer-${r.eid}.json`);
+      const res=await fetch(`data/reviews/${r.file||('employer-'+r.eid+'.json')}`);
       if(!res.ok) throw new Error(res.status);
       const doc=await res.json();
       reviewCache[r.eid]=doc.reviews||[];
@@ -938,8 +961,7 @@ def main():
         paths = sorted(DATA_DIR.glob("employer-*.json"))
         print(f"re-scoring {len(paths)} scraped companies in data/ …")
         names = _name_map()
-        eid_names = {p.stem.replace("employer-", ""):
-                     names.get(p.stem.replace("employer-", "")) for p in paths}
+        eid_names = {eid_of(p): names.get(eid_of(p)) for p in paths}
         descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
         hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
         score_cache = _read_score_cache()
@@ -957,7 +979,7 @@ def main():
         cands = cands[:args.limit]
     s = winnow.new_session()
     total = len(cands)
-    already = sum(1 for e in cands if scraped_path(e["employerId"]).exists())
+    already = sum(1 for e in cands if find_scraped(e["employerId"]) is not None)
     PROGRESS_LOG.write_text("")  # fresh log per run
     score_cache = _read_score_cache()
 
@@ -976,7 +998,7 @@ def main():
 
     def gated_out(e):
         """True if this fresh candidate should skip the expensive scrape: not hiring a core role."""
-        if not hire_gate or scraped_path(e["employerId"]).exists():
+        if not hire_gate or find_scraped(e["employerId"]) is not None:
             return False
         h = hires.get(str(e["employerId"])) or {}
         return not (h.get("core"))   # no core opening → not worth the review scrape right now
@@ -993,7 +1015,7 @@ def main():
     for i, e in enumerate(cands, 1):
         eid = e["employerId"]
         name = e.get("name") or f"employer-{eid}"
-        existed = scraped_path(eid).exists()
+        existed = find_scraped(eid) is not None
         if gated_out(e):
             skipped_not_hiring += 1
             h = hires.get(str(eid)) or {}
@@ -1073,8 +1095,7 @@ def main():
     # so a resumed/partial batch still emits the complete picture.
     _nm = _name_map()
     paths = sorted(DATA_DIR.glob("employer-*.json"))
-    eid_names = {p.stem.replace("employer-", ""):
-                 _nm.get(p.stem.replace("employer-", "")) for p in paths}
+    eid_names = {eid_of(p): _nm.get(eid_of(p)) for p in paths}
     descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
     hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
     all_rows = [score_one(p, _nm, descs, hires, score_cache) for p in paths]
