@@ -23,6 +23,7 @@ import random
 import re
 import sys
 import time
+import unicodedata
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -543,7 +544,11 @@ def build_document(name: str, employer_id: int, dynamic_profile_id: int, result:
 
 
 def slugify(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    # Transliterate accents first (Schrödinger -> Schrodinger) so a stripped ö doesn't leave
+    # "schr-dinger"; NFKD splits the char into base + combining mark, then we drop the marks.
+    decomposed = unicodedata.normalize("NFKD", name)
+    ascii_name = "".join(c for c in decomposed if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", "-", ascii_name.lower()).strip("-")
 
 
 def main():
