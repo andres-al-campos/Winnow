@@ -432,17 +432,18 @@ h2 a.site:hover,h1 a.site:hover{color:var(--good);}
 .detail h1{font-size:24px;margin:0 0 2px;}
 
 .dcols{display:grid;grid-template-columns:1fr 340px;gap:18px;align-items:start;margin-top:16px;}
-.dmain{display:flex;flex-direction:column;gap:16px;min-width:0;}
+.dmain{display:block;min-width:0;max-height:calc(100vh - 32px);overflow-y:auto;}
+.dmain>.card{margin-bottom:16px;}
+.dmain>.card:last-child{margin-bottom:0;}
+.dmain::-webkit-scrollbar{width:8px;}
+.dmain::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px;}
+.dmain::-webkit-scrollbar-track{background:transparent;}
 .dside{background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:14px;position:sticky;top:16px;max-height:calc(100vh - 32px);overflow-y:auto;}
 .dside::-webkit-scrollbar{width:8px;}
 .dside::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px;}
 .dside::-webkit-scrollbar-track{background:transparent;}
 .card{background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:16px;}
-.card.reviewcard{padding:0;overflow:hidden;display:flex;flex-direction:column;}
-#reviewsBox{overflow-y:auto;max-height:calc(100vh - 32px);}
-#reviewsBox::-webkit-scrollbar{width:8px;}
-#reviewsBox::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px;}
-#reviewsBox::-webkit-scrollbar-track{background:transparent;}
+.card.reviewcard{padding:0;}
 .cardhead{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap;}
 .cardhead h3{font-size:13px;font-weight:500;color:var(--mut);text-transform:uppercase;letter-spacing:.03em;margin:0;}
 .rolestoggle{font-size:12px;color:var(--good);cursor:pointer;}
@@ -523,7 +524,7 @@ h2 a.site:hover,h1 a.site:hover{color:var(--good);}
 .review .txt .neg{color:color-mix(in srgb, var(--bad) 35%, var(--ink));}
 .loadmore{display:block;margin:14px auto 0;font-size:12px;padding:6px 16px;border-radius:8px;background:var(--card);border:0.5px solid var(--line);color:var(--ink);cursor:pointer;}
 .loadmore:hover{border-color:var(--good);color:var(--good);}
-@media(max-width:820px){.dcols{grid-template-columns:1fr;}.dside{position:static;max-height:none;}}
+@media(max-width:820px){.dcols{grid-template-columns:1fr;}.dside{position:static;max-height:none;}.dmain{max-height:none;overflow-y:visible;}}
 </style></head><body><div class="wrap">
 <div id="app"></div>
 </div>
