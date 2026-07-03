@@ -60,6 +60,16 @@ The filter that defines a candidate lives in one file, [`ref/filter.json`](ref/f
 edit that, not the code. It's the single source of truth for both discovery (what to look for) and
 analysis (review floor, scrape depth).
 
+**One command, whole pipeline.** `--then-analyze` chains discovery straight into the scrape+analyze
+pass, so a single run goes from the filter to the explorable dashboard — one input (the filter), one
+output (`winnow.html`):
+
+```bash
+uv run python src/discover.py --graph --limit 60 --then-analyze   # filter → candidates → analysis
+```
+
+The steps below are the same pipeline run piecewise (useful for re-scoring or a scrape-only pass).
+
 ### 1. Discover — `discover.py`
 
 Walk Glassdoor's company directory and keep only companies inside the filter: size band, US HQ in a

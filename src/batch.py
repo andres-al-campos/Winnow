@@ -954,7 +954,7 @@ def print_table(rows, cols):
         print("  ".join(f"{cell(r, c):>{widths[c]}}" for c in cols))
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description="Scrape + score the candidate pool into one table.")
     ap.add_argument("--limit", type=int, help="Only the first N candidates")
     ap.add_argument("--retry", type=int, default=3, metavar="N",
@@ -973,7 +973,7 @@ def main():
                     help="Skip the open-roles check (use only what's already cached)")
     ap.add_argument("--no-hiring-gate", action="store_true",
                     help="Don't skip non-hiring candidates before scraping (scrape the whole pool)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.coverage:
         cands = load_candidates()

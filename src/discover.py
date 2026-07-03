@@ -960,6 +960,22 @@ def _run_graph(s, args, today, ledger, ignore_set, known):
     return 0
 
 
+def _maybe_analyze(rc: int, args) -> int:
+    """With --then-analyze, chain the full batch scrape+analyze pass so discovery → analysis is
+    one command. Only runs if discovery itself succeeded (rc 0)."""
+    if not getattr(args, "then_analyze", False):
+        return rc
+    if rc != 0:
+        print(f"\n⚠ discovery returned {rc}; skipping --then-analyze. "
+              "Fix the discovery error above, then rerun (or run batch.py directly).")
+        return rc
+    print("\n" + "=" * 78)
+    print("→ --then-analyze: full scrape + analyze pass over candidates.json (winnow.py + analyze.py)")
+    print("=" * 78)
+    import batch
+    return batch.main(["--html"])
+
+
 def main():
     ap = argparse.ArgumentParser(description="Discover + gate SWE companies (Stage A+B).")
     ap.add_argument("--keyword", default=None,
@@ -1013,6 +1029,10 @@ def main():
                     help="Server-side RATING_OVERALL floor for --graph (e.g. 4.5). The magical-outlier "
                          "shortlist IS this pool. Defaults from ref/filter.json (discovery.min_rating); "
                          "pass 0 to disable.")
+    ap.add_argument("--then-analyze", action="store_true",
+                    help="After discovery, run the full batch scrape+analyze pass over the updated "
+                         "candidates.json — the whole pipeline (filter → candidates → hiring gate → "
+                         "scrape → analyze → winnow.html) in one command. Writes the dashboard.")
     args = ap.parse_args()
 
     # Graph mode takes its standing defaults from the filter file; flags still override (a passed
@@ -1049,7 +1069,8 @@ def main():
     known = ignore_ids | (set() if args.rescan else gated_today(ledger, today))
 
     if args.graph:
-        return _run_graph(s, args, today, ledger, ignore_set, known)
+        rc = _run_graph(s, args, today, ledger, ignore_set, known)
+        return _maybe_analyze(rc, args)
 
     if args.national:
         loc_id = None
@@ -1088,7 +1109,7 @@ def main():
     print(f"\n→ candidates.json ({len(candidates)} total; +{len(new_candidates)} new this run)")
     print(f"  scan ledger: {SCAN_LEDGER} ({len(ledger)} companies gated; today's are skipped next run)")
     print("  Curate a watchlist.json from these, then track velocity over time: track.py")
-    return 0
+    return _maybe_analyze(0, args)
 
 
 def _load_candidates(path: Path = CANDIDATES) -> list[dict]:
