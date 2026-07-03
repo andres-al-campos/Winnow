@@ -26,6 +26,7 @@ import json
 import random
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import winnow
@@ -250,7 +251,8 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         except analyze.NotComplete:
             a = None
         cache[eid] = {"review_mtime": review_mtime, "filter_mtime": filter_mtime,
-                      "name": nm, "analysis": a}
+                      "name": nm, "analysis": a,
+                      "analyzed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         if a is None:
             return None
 
@@ -959,6 +961,9 @@ def main():
                     help="Edge-rate-limit retries per company (default 3; passed to winnow.collect)")
     ap.add_argument("--rescore-only", action="store_true",
                     help="Skip scraping; (re)build the table from whatever's in data/")
+    ap.add_argument("--coverage", action="store_true",
+                    help="Report analyze-coverage: which core-hiring candidates are analyzed "
+                         "(with analyzed_at) vs never analyzed. No scraping.")
     ap.add_argument("--sort", default="avg", help="Column to rank by (default avg)")
     ap.add_argument("--html", action="store_true",
                     help="Also write winnow.html — a self-contained dashboard (table + drill-down)")
@@ -969,6 +974,32 @@ def main():
     ap.add_argument("--no-hiring-gate", action="store_true",
                     help="Don't skip non-hiring candidates before scraping (scrape the whole pool)")
     args = ap.parse_args()
+
+    if args.coverage:
+        cands = load_candidates()
+        hires = hiring.describe_map()
+        cache = _read_score_cache()
+        eligible = [e for e in cands if (hires.get(str(e["employerId"])) or {}).get("core")]
+        analyzed, never = [], []
+        for e in eligible:
+            eid = str(e["employerId"])
+            row = cache.get(eid) or {}
+            when = row.get("analyzed_at")
+            (analyzed if when else never).append((e.get("name") or eid, when,
+                                                  (hires.get(eid) or {}).get("core", 0)))
+        print(f"analyze coverage — {len(eligible)} candidates hiring a core role:")
+        print(f"  analyzed: {len(analyzed)}   never analyzed: {len(never)}")
+        if never:
+            print(f"\n  NEVER ANALYZED ({len(never)}) — core-hiring but no analyzed_at:")
+            for nm, _, core in sorted(never, key=lambda x: -x[2]):
+                print(f"    {nm:36} core={core}")
+        stale = [x for x in analyzed if x[1]]
+        if stale:
+            oldest = min(stale, key=lambda x: x[1])
+            print(f"\n  oldest analyzed_at: {oldest[1]}  ({oldest[0]})")
+        print("\n  (analyzed_at is missing for rows scored before this field existed; "
+              "a rescore backfills it. Run `batch.py` to analyze the never-analyzed set.)")
+        return 0
 
     if args.rescore_only:
         paths = sorted(DATA_DIR.glob("employer-*.json"))
