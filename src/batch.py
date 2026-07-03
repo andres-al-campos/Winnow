@@ -743,10 +743,10 @@ function temporalWidget(t,eid,rawAvg){
   const n=months.length;
   const pxPerMonth=Math.max(6,Math.min(8,Math.floor(900/n)));
   const chartW=Math.max(560,n*pxPerMonth);
-  // two stacked, non-overlapping regions: bars on top (volume), line chart below (rating)
-  const barAreaTop=6, barAreaH=70, barBaseline=barAreaTop+barAreaH;
-  const lineAreaTop=barBaseline+24, lineAreaH=100, axisY=lineAreaTop+lineAreaH;
-  const chartH=axisY+14;
+  // one shared region: bars (volume, bottom-anchored) and rating lines overlaid on top,
+  // bars kept translucent so the lines stay readable wherever they cross.
+  const padTop=8, padBottom=16, lineAreaH=110, axisY=padTop+lineAreaH, chartH=axisY+padBottom;
+  const barMaxH=lineAreaH*0.55;   // bars only claim the lower slice of the shared area
   const maxVol=Math.max(1,...months.map(m=>(m.green||0)+(m.red||0)));
   const timeLine=t.emaByHalfLife[tempHalfLife]||[];
   const perReview=t.perReviewEma||[];
@@ -759,13 +759,13 @@ function temporalWidget(t,eid,rawAvg){
   const bars=months.map((m,i)=>{
     const total=(m.green||0)+(m.red||0);
     if(!total) return "";
-    const greenH=(m.green||0)/maxVol*barAreaH;
-    const redH=(m.red||0)/maxVol*barAreaH;
+    const greenH=(m.green||0)/maxVol*barMaxH;
+    const redH=(m.red||0)/maxVol*barMaxH;
     const bw=Math.max(2,pxPerMonth-2);
     const bx=i*pxPerMonth+1;
     let bar="";
-    if(redH>0) bar+=`<rect x="${bx}" y="${barBaseline-redH}" width="${bw}" height="${redH}" fill="#e24b4a"/>`;
-    if(greenH>0) bar+=`<rect x="${bx}" y="${barBaseline-redH-greenH}" width="${bw}" height="${greenH}" fill="#639922"/>`;
+    if(redH>0) bar+=`<rect x="${bx}" y="${axisY-redH}" width="${bw}" height="${redH}" fill="#e24b4a" opacity="0.55"/>`;
+    if(greenH>0) bar+=`<rect x="${bx}" y="${axisY-redH-greenH}" width="${bw}" height="${greenH}" fill="#639922" opacity="0.55"/>`;
     return `<g><title>${m.m}: ${m.green||0} green, ${m.red||0} red</title>${bar}</g>`;
   }).join("");
 
@@ -778,7 +778,6 @@ function temporalWidget(t,eid,rawAvg){
   const gridlines=[1,2,3,4,5].filter(v=>v>=vMin&&v<=vMax).map(v=>
     `<line x1="0" y1="${y(v)}" x2="${chartW}" y2="${y(v)}" stroke="var(--line)" stroke-width="1" stroke-dasharray="1,3"/>`+
     `<text x="2" y="${y(v)-3}" font-size="9" fill="var(--mut)">${v}★</text>`).join("");
-  const barLabel=`<text x="2" y="${barAreaTop+9}" font-size="9" fill="var(--mut)">reviews/mo</text>`;
 
   const hlBtns=[1,2,3,5].map(hl=>
     `<button class="${String(hl)===tempHalfLife?'on':''}" onclick="setTempHalfLife('${eid}',${hl})">${hl}yr</button>`).join("");
@@ -798,10 +797,8 @@ function temporalWidget(t,eid,rawAvg){
     <div class="mut" style="font-size:11px;margin-bottom:8px">${div==null?"too few dated reviews yet for a divergence read":divLabel+" — per-review EMA "+(div>0?"runs above":"runs below")+" the time-decayed trend by "+Math.abs(div).toFixed(2)+"★"}</div>
     <div class="temphl">${hlBtns}</div>
     <div class="tempwrap"><svg class="tempsvg" width="${chartW}" height="${chartH}" viewBox="0 0 ${chartW} ${chartH}">
-      ${barLabel}
-      ${bars}
-      <line x1="0" y1="${barBaseline+12}" x2="${chartW}" y2="${barBaseline+12}" stroke="var(--line)" stroke-width="1"/>
       ${gridlines}
+      ${bars}
       ${poly(timeLine,"#2a78d6",false)}
       ${poly(perReview,"#e34948",true)}
     </svg></div>
