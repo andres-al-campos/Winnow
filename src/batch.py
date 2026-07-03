@@ -572,13 +572,17 @@ function verdict(r){
   if(r.hire_core>0) return ["hiring","gp"];
   return ["",""];
 }
+// Numeric rank for sorting the verdict column: best (apply now) high, worst (propped) low, so a
+// descending sort leads with the companies worth acting on. Derived from verdict()'s label.
+const _VRANK={"★ apply now":6,"outlier":5,"hiring":4,"":3,"incoherent":2,"sliding":1,"propped":0};
+function verdictRank(r){const v=verdict(r)[0];return _VRANK[v]??3;}
 // Each column: [display label, sortField, defaultDir]. The header IS the sort control — click to
 // sort by it, click again to flip. sortField null = not sortable (verdict is derived). defaultDir
 // is the natural first click: -1 ascending (names A-Z), +1 descending (higher-is-better metrics).
 const COLS=[
   ["company","name",-1],["avg","published",1],["gd delta","gd_delta",1],["rec","recommend",1],
   ["leaver-gap","leaver_gap",1],["trajectory","trajectory",1],
-  ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict",null,0],
+  ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict","verdict",1],
 ];
 let sortKey="leaver_gap", sortDir=1, selected=null;
 const byName = name => DATA.find(x=>x.name===name);
@@ -592,7 +596,10 @@ function cmp(a,b,key){
 }
 function sorted(){
   let rs=[...DATA];
-  if(sortKey==="trajectory"){
+  if(sortKey==="verdict"){
+    // verdict is derived, not a stored field — sort by its rank (apply-now high, propped low)
+    rs.sort((a,b)=>sortDir*(verdictRank(b)-verdictRank(a)));
+  } else if(sortKey==="trajectory"){
     // significant trends first (the data can stand behind them), then "not established", nulls last
     rs.sort((a,b)=>{
       const as=a.traj_sig&&a.trajectory!=null, bs=b.traj_sig&&b.trajectory!=null;
