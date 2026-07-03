@@ -403,6 +403,141 @@ def trajectory(reviews, all_reviews=None) -> dict:
     return out
 
 
+_EMA_HALF_LIVES = (1, 2, 3, 5)   # years; 2yr is the validated default (see docs/specs)
+_EMA_PER_REVIEW_ALPHA = 0.1
+_EMA_DIVERGENCE_FLAG = 0.6       # ~p95 / ~1.5 SD on the corpus (n=228, sweep 2026-07-03)
+_EMA_DIVERGENCE_MIN_N = 10       # below this, divergence is noise — bars/lines still render
+
+
+def _dated_reviews(reviews):
+    """[(date, rating, isGreen)] sorted oldest→newest, for dated/rated reviews.
+    isGreen: True for 4-5*, False for 1-3* — the stacked-bar color split."""
+    from datetime import date
+    out = []
+    for r in reviews:
+        d = r.get("date")
+        rt = r.get("ratingOverall")
+        if not d or not isinstance(rt, (int, float)):
+            continue
+        try:
+            y, m, dd = (int(x) for x in d[:10].split("-"))
+            out.append((date(y, m, dd), rt, rt >= 4))
+        except (ValueError, TypeError):
+            continue
+    return sorted(out, key=lambda t: t[0])
+
+
+def temporal_series(reviews) -> dict | None:
+    """Monthly review-history series for the temporal trust widget (docs/specs/
+    temporal-widget-spec.md): stacked green/red volume bars + two EMA rating lines
+    whose DIVERGENCE is the trust signal, not either line alone.
+
+    time-based EMA: decays by elapsed calendar days (lam = 0.5**(1/(H_years*365.25)),
+    per-step weight lam**gap_days) — a burst of reviews crammed into one month is
+    only worth ~one month of weight. Computed at each preset half-life.
+    per-review EMA: fixed alpha=0.1, one step per review regardless of date — a
+    same-month burst moves it as if each review were an independent vote over time.
+    This is the FOIL: kept visible because per-review launders bursts that
+    time-EMA doesn't, and the gap between the two is the tell (see spec §2).
+
+    emaDivergence = final per-review EMA - final time-EMA at the 2yr half-life.
+    Positive + large = a recent burst the time-decay refuses to credit (astroturf-
+    suspicious). Negative + large = recent reviews are real and worse than history
+    (a decline, not fraud). |divergence| > 0.6 ~ p95 on the scored corpus.
+
+    Bars and both EMA lines are defined from the very first dated review — an EMA
+    seeded with s=v on point 1 has no warm-up requirement, it's just noisier early
+    on. So months/lines render for ANY history, however short. Only the divergence
+    scalar (and its flag) needs a minimum n: a "burst" computed off 2 reviews isn't
+    a signal, it's the entire sample. That floor is _EMA_DIVERGENCE_MIN_N, not a
+    reason to hide the chart.
+
+    Returns None only if there are zero dated reviews to plot at all.
+    """
+    pts = _dated_reviews(reviews)
+    if not pts:
+        return None
+
+    # monthly stacked-bar buckets, chronological, gap-filled across empty months
+    from collections import OrderedDict
+    buckets: dict[str, dict] = OrderedDict()
+    for d, _rt, is_green in pts:
+        key = f"{d.year:04d}-{d.month:02d}"
+        b = buckets.setdefault(key, {"green": 0, "red": 0})
+        b["green" if is_green else "red"] += 1
+
+    def _month_key(y, m):
+        return f"{y:04d}-{m:02d}"
+
+    first, last = pts[0][0], pts[-1][0]
+    months = []
+    y, m = first.year, first.month
+    while (y, m) <= (last.year, last.month):
+        key = _month_key(y, m)
+        b = buckets.get(key, {"green": 0, "red": 0})
+        months.append({"m": key, "green": b["green"], "red": b["red"]})
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+
+    # time-based EMA per half-life: walk oldest->newest, decay by elapsed days,
+    # emit the running value at each month's LAST review (forward-filled below).
+    def time_ema_by_month(half_life_years):
+        lam = 0.5 ** (1.0 / (half_life_years * 365.25))
+        s = None
+        last_d = None
+        by_month = {}
+        for d, v, _ in pts:
+            if s is None:
+                s = v
+            else:
+                gap_days = (d - last_d).days
+                w = lam ** gap_days
+                s = w * s + (1 - w) * v
+            last_d = d
+            by_month[_month_key(d.year, d.month)] = round(s, 3)
+        return by_month
+
+    def per_review_ema_by_month():
+        s = None
+        by_month = {}
+        for d, v, _ in pts:
+            s = v if s is None else _EMA_PER_REVIEW_ALPHA * v + (1 - _EMA_PER_REVIEW_ALPHA) * s
+            by_month[_month_key(d.year, d.month)] = round(s, 3)
+        return by_month
+
+    def forward_fill(by_month):
+        out, last_val = [], None
+        for row in months:
+            v = by_month.get(row["m"], last_val)
+            out.append(v)
+            if v is not None:
+                last_val = v
+        return out
+
+    ema_by_half_life = {str(hl): forward_fill(time_ema_by_month(hl)) for hl in _EMA_HALF_LIVES}
+    per_review = forward_fill(per_review_ema_by_month())
+
+    final_per_review = per_review[-1] if per_review else None
+    final_time_2yr = ema_by_half_life["2"][-1] if ema_by_half_life["2"] else None
+    divergence = (round(final_per_review - final_time_2yr, 3)
+                  if final_per_review is not None and final_time_2yr is not None
+                  and len(pts) >= _EMA_DIVERGENCE_MIN_N else None)
+
+    flag = None
+    if divergence is not None and abs(divergence) > _EMA_DIVERGENCE_FLAG:
+        flag = "burst-suspicious" if divergence > 0 else "recent-decline"
+
+    return {
+        "months": months,
+        "emaByHalfLife": ema_by_half_life,
+        "perReviewEma": per_review,
+        "emaDivergence": divergence,
+        "divergenceFlag": flag,
+    }
+
+
 def subrating_cohort_gap(reviews, min_n: int = 8) -> dict:
     """Per-dimension current-vs-ex gap — where the leaver disagreement blows open.
 
@@ -887,6 +1022,9 @@ def analyze(doc: dict, company_name: str | None = None) -> dict:
         "subratingCohortGap": subrating_cohort_gap(reviews),
         "burstUniformity": _burst_uniformity(reviews),
         "lengthByStar": _length_by_star(reviews),
+        # full history, not the capped window — the widget's whole point is showing shape
+        # across years (a decade of 2* then a burst), which a 350-review cap would hide.
+        "temporal": temporal_series(all_reviews),
     }
 
 

@@ -318,6 +318,9 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "subrating_gap_widest": a["subratingCohortGap"].get("widest"),
         "subrating_gap_value": ((a["subratingCohortGap"].get("gaps") or {}).get(a["subratingCohortGap"].get("widest"))
                                  if a["subratingCohortGap"].get("sufficient") else None),
+        # monthly stacked-bar + dual-EMA series for the temporal trust widget (detail page only;
+        # not a CSV column — too large, and the table view doesn't render charts).
+        "temporal": a.get("temporal"),
     }
 
 
@@ -453,6 +456,21 @@ h2 a.site:hover,h1 a.site:hover{color:var(--good);}
 
 .sidesection{margin:10px 0;padding-top:12px;border-top:0.5px solid var(--line);}
 .sidesection h3{font-size:11px;font-weight:500;color:var(--mut);text-transform:uppercase;letter-spacing:.03em;margin:0 0 6px;}
+
+.temporal .cardhead{margin-bottom:10px;}
+.tempmetrics{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px;}
+.tempmetrics .dstat .v.burst{color:var(--bad);}
+.tempmetrics .dstat .v.decline{color:var(--warn);}
+.temphl{display:flex;gap:4px;margin-bottom:10px;}
+.temphl button{font-size:11px;padding:3px 9px;border-radius:6px;border:0.75px solid var(--line);background:var(--bg);color:var(--mut);cursor:pointer;}
+.temphl button.on{background:var(--good);color:#fff;border-color:var(--good);}
+.tempwrap{overflow-x:auto;border-radius:8px;}
+.tempwrap::-webkit-scrollbar{height:8px;}
+.tempwrap::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px;}
+.tempsvg{display:block;}
+.templegend{display:flex;gap:14px;font-size:11px;color:var(--mut);margin-top:6px;flex-wrap:wrap;}
+.templegend .sw{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px;}
+.templegend .ln{display:inline-block;width:14px;height:0;border-top:2px solid;margin-right:4px;vertical-align:3px;}
 
 .verdict{border-radius:10px;padding:10px 12px;margin-bottom:10px;border:0.5px solid var(--line);background:var(--bg);}
 .verdict.bp{background:var(--badbg);border-color:var(--bad);}
@@ -709,6 +727,99 @@ function pick(enc){
 
 // --- detail page ----------------------------------------------------------
 let reviewCache={}, reviewFilter=null, keywordFilter=null, reviewShown=100;   // reviewCache: eid -> reviews array (fetched once per session)
+let tempHalfLife="2";      // current half-life preset for the temporal widget's time-EMA line
+let currentDetailName=null; // company name of the open detail panel, for the half-life toggle re-render
+
+// Temporal trust widget: stacked monthly green/red volume bars + two EMA rating lines.
+// See docs/specs/temporal-widget-spec.md. Per-review EMA (dotted) is the FOIL — a burst of
+// reviews in one month yanks it up as if each were an independent vote; time-EMA (solid)
+// decays by elapsed days, so the same burst is worth ~one month. Their gap (emaDivergence)
+// is the trust signal, not either line alone.
+function temporalWidget(t,eid,rawAvg){
+  if(!t||!t.months||t.months.length<1){
+    return '<div class="mut" style="font-size:12px">no dated reviews to chart</div>';
+  }
+  const months=t.months;
+  const n=months.length;
+  const pxPerMonth=Math.max(6,Math.min(8,Math.floor(900/n)));
+  const chartW=Math.max(560,n*pxPerMonth);
+  // two stacked, non-overlapping regions: bars on top (volume), line chart below (rating)
+  const barAreaTop=6, barAreaH=70, barBaseline=barAreaTop+barAreaH;
+  const lineAreaTop=barBaseline+24, lineAreaH=100, axisY=lineAreaTop+lineAreaH;
+  const chartH=axisY+14;
+  const maxVol=Math.max(1,...months.map(m=>(m.green||0)+(m.red||0)));
+  const timeLine=t.emaByHalfLife[tempHalfLife]||[];
+  const perReview=t.perReviewEma||[];
+  const allVals=[...timeLine,...perReview].filter(v=>v!=null);
+  const vMin=Math.min(1,Math.floor(Math.min(...allVals)*2)/2||1);
+  const vMax=Math.max(5,Math.ceil(Math.max(...allVals)*2)/2||5);
+  const y=v=>axisY-((v-vMin)/(vMax-vMin))*lineAreaH;
+  const x=i=>i*pxPerMonth+pxPerMonth/2;
+
+  const bars=months.map((m,i)=>{
+    const total=(m.green||0)+(m.red||0);
+    if(!total) return "";
+    const greenH=(m.green||0)/maxVol*barAreaH;
+    const redH=(m.red||0)/maxVol*barAreaH;
+    const bw=Math.max(2,pxPerMonth-2);
+    const bx=i*pxPerMonth+1;
+    let bar="";
+    if(redH>0) bar+=`<rect x="${bx}" y="${barBaseline-redH}" width="${bw}" height="${redH}" fill="#e24b4a"/>`;
+    if(greenH>0) bar+=`<rect x="${bx}" y="${barBaseline-redH-greenH}" width="${bw}" height="${greenH}" fill="#639922"/>`;
+    return `<g><title>${m.m}: ${m.green||0} green, ${m.red||0} red</title>${bar}</g>`;
+  }).join("");
+
+  const poly=(vals,color,dashed)=>{
+    const pts=vals.map((v,i)=>v==null?null:`${x(i)},${y(v)}`).filter(Boolean).join(" ");
+    if(!pts) return "";
+    return `<polyline points="${pts}" fill="none" stroke="${color}" stroke-width="2"${dashed?' stroke-dasharray="4,3"':""}/>`;
+  };
+
+  const gridlines=[1,2,3,4,5].filter(v=>v>=vMin&&v<=vMax).map(v=>
+    `<line x1="0" y1="${y(v)}" x2="${chartW}" y2="${y(v)}" stroke="var(--line)" stroke-width="1" stroke-dasharray="1,3"/>`+
+    `<text x="2" y="${y(v)-3}" font-size="9" fill="var(--mut)">${v}★</text>`).join("");
+  const barLabel=`<text x="2" y="${barAreaTop+9}" font-size="9" fill="var(--mut)">reviews/mo</text>`;
+
+  const hlBtns=[1,2,3,5].map(hl=>
+    `<button class="${String(hl)===tempHalfLife?'on':''}" onclick="setTempHalfLife('${eid}',${hl})">${hl}yr</button>`).join("");
+
+  const div=t.emaDivergence;
+  const flag=t.divergenceFlag;
+  const divClass=flag==="burst-suspicious"?"burst":flag==="recent-decline"?"decline":"";
+  const divLabel=flag==="burst-suspicious"?"recent burst, off-trend":flag==="recent-decline"?"recent decline":"in line with history";
+
+  return `
+    <div class="tempmetrics">
+      <div class="dstat"><div class="l">raw avg</div><div class="v">${fmtNum(rawAvg)}</div></div>
+      <div class="dstat"><div class="l">time-EMA (${tempHalfLife}yr)</div><div class="v">${fmtNum(timeLine[timeLine.length-1])}</div></div>
+      <div class="dstat"><div class="l">per-review EMA</div><div class="v">${fmtNum(perReview[perReview.length-1])}</div></div>
+      <div class="dstat"><div class="l">divergence</div><div class="v ${divClass}">${div==null?"—":(div>0?"+":"")+div}</div></div>
+    </div>
+    <div class="mut" style="font-size:11px;margin-bottom:8px">${div==null?"too few dated reviews yet for a divergence read":divLabel+" — per-review EMA "+(div>0?"runs above":"runs below")+" the time-decayed trend by "+Math.abs(div).toFixed(2)+"★"}</div>
+    <div class="temphl">${hlBtns}</div>
+    <div class="tempwrap"><svg class="tempsvg" width="${chartW}" height="${chartH}" viewBox="0 0 ${chartW} ${chartH}">
+      ${barLabel}
+      ${bars}
+      <line x1="0" y1="${barBaseline+12}" x2="${chartW}" y2="${barBaseline+12}" stroke="var(--line)" stroke-width="1"/>
+      ${gridlines}
+      ${poly(timeLine,"#2a78d6",false)}
+      ${poly(perReview,"#e34948",true)}
+    </svg></div>
+    <div class="templegend">
+      <span><span class="sw" style="background:#639922"></span>4-5★ reviews</span>
+      <span><span class="sw" style="background:#e24b4a"></span>1-3★ reviews</span>
+      <span><span class="ln" style="border-color:#2a78d6"></span>time-EMA (recency-decayed, trustworthy)</span>
+      <span><span class="ln" style="border-color:#e34948;border-top-style:dashed"></span>per-review EMA (burst-vulnerable, the foil)</span>
+    </div>`;
+}
+function setTempHalfLife(eid,hl){
+  tempHalfLife=String(hl);
+  const r=byName(currentDetailName);
+  if(!r) return;
+  document.getElementById("temporalBox").innerHTML=temporalWidget(r.temporal,r.eid,r.avg);
+  scrollTempToEnd();
+}
+
 // Horizontal bar per star, 5 down to 1 — the shape every "naturalness" number is describing but
 // none of them draw. Bars are click targets: clicking one is the same as the star filter button.
 function distChart(dist,eid){
@@ -733,6 +844,8 @@ function bandColor(band){
 async function renderDetail(name){
   const r=byName(name);
   if(!r){ document.getElementById("app").innerHTML='<a href="#" class="back">← back</a><div class="empty">Unknown company.</div>'; return; }
+  currentDetailName=name;
+  tempHalfLife="2";
   const gapFlag=r.leaver_gap==null?"":r.leaver_gap>-1.0?'<span class="g">★ still high</span>':r.leaver_gap<-1.5?'<span class="b">⚠ propped</span>':"";
   const trendTxt=(s,sig,p)=>s==null?"—":(sig?`<b>${(s>0?"+":"")+s.toFixed(2)}★/yr</b> ${s>0?'<span class="g">rising</span>':'<span class="b">sliding</span>'}`:`<span class="mut">${(s>0?"+":"")+s.toFixed(2)}★/yr · trend not established${p!=null?` (p=${p})`:""}</span>`);
   const recentTxt=trendTxt(r.trajectory,r.traj_sig,r.traj_p);
@@ -776,6 +889,11 @@ async function renderDetail(name){
         </div>
         ${descTxt||'<div class="mut" style="font-size:12px">no description available</div>'}
         <div id="rolesPanel" class="rolespanel" style="display:none">${hireTxt}</div>
+      </div>
+
+      <div class="card temporal">
+        <div class="cardhead"><h3>Review history</h3></div>
+        <div id="temporalBox">${temporalWidget(r.temporal,r.eid,r.avg)}</div>
       </div>
 
       <div class="card reviewcard">
@@ -844,6 +962,11 @@ async function renderDetail(name){
 </div>`;
   window._kws=r.keywords||[];
   loadReviews(r);
+  scrollTempToEnd();
+}
+function scrollTempToEnd(){
+  const wrap=document.querySelector(".tempwrap");
+  if(wrap) wrap.scrollLeft=wrap.scrollWidth;
 }
 function toggleRoles(){
   const p=document.getElementById("rolesPanel"), a=document.getElementById("rolesArrow");
