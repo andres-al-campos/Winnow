@@ -30,12 +30,27 @@ an installed package.
 ## The pipeline
 
 ```
-discover.py  →  var/candidates.json  →  batch.py  →  var/batch.csv + winnow.html
-  (winnow the                            (scrape +      (ranked table +
-   population)                             score)        drill-down dashboard)
-                             winnow.py ──┘   └── analyze.py
-                          (one company's       (score one file,
-                           full reviews)        no network)
+   ┌─────────────────────────────────────────────────────────────────────┐
+   │  ref/filter.json — the spine, what a candidate IS                   │
+   │  size band · US tz · rating floor · roles · review floor · depth    │
+   └─────────────┬──────────────────────────────────┬────────────────────┘
+      "what to look for"                     "who to keep + how deep"
+                 │                                   │
+                 ▼                                   ▼
+   discover.py  ───▶  candidates.json  ───▶  batch.py  ───▶  batch.csv + winnow.html
+   harvest employer   the pool               ① hiring gate    ranked table
+   ids off postings,                            (1 req; no     + drill-down
+   gate size/tz/                                core role →    dashboard
+   rating in code                               skip scrape)
+   (server filters                           ② scrape  winnow.py  (~63s, newest
+   are soft)                                    first; <120 reviews → skip on pg 1)
+                                             ③ analyze  analyze.py  (0 network;
+                                                floors + fakeness signature;
+                                                stamps analyzed_at)
+
+   Rating floor is the mouth of the funnel (breadth). The two gates that actually
+   collapse the pool: the hiring gate (transient, ~9% of keepers on a given day)
+   and the 120-review floor.   ~260k in-band  →  ~200 scored.
 ```
 
 Generated/runtime files (candidate pool, caches, the dashboard, logs) live under `var/` —
@@ -61,11 +76,14 @@ company.
 
 ### 2. Scrape + score the pool — `batch.py`
 
-The main entry point. For each candidate: pull its reviews (`winnow.py`), score them
-(`analyze.py`), and emit one comparable table across the whole pool.
+The main entry point. For each candidate: check it's **hiring a core role** (one cheap jobs call —
+no core opening, no scrape), pull its reviews (`winnow.py`), score them (`analyze.py`), and emit one
+comparable table across the whole pool. A final pass re-scores everything on disk and stamps
+`analyzed_at`, so *scraped ⇒ analyzed* holds within a run.
 
 ```bash
 uv run python src/batch.py --limit 100 --html        # scrape + score 100, write the dashboard
+uv run python src/batch.py --coverage                # who's core-hiring but not yet analyzed
 uv run python src/batch.py --rescore-only --html     # no scraping; rebuild the table from data/reviews/
 uv run python src/batch.py --sort leaver_gap         # rank by the trust signal, not the average
 ```
