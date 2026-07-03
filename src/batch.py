@@ -465,10 +465,12 @@ h2 a.site:hover,h1 a.site:hover{color:var(--good);}
 .temphl{display:flex;gap:4px;margin-bottom:10px;}
 .temphl button{font-size:11px;padding:3px 9px;border-radius:6px;border:0.75px solid var(--line);background:var(--bg);color:var(--mut);cursor:pointer;}
 .temphl button.on{background:var(--good);color:#fff;border-color:var(--good);}
-.tempwrap{overflow-x:auto;border-radius:8px;}
+.tempwrap{position:relative;overflow-x:auto;border-radius:8px;}
 .tempwrap::-webkit-scrollbar{height:8px;}
 .tempwrap::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px;}
-.tempsvg{display:block;}
+.tempsvg{display:block;cursor:crosshair;}
+.temptip{position:absolute;background:var(--bg);border:0.75px solid var(--line);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.5;color:var(--ink);pointer-events:none;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,.4);z-index:2;}
+.temptip .tl{color:var(--mut);font-size:10px;margin-bottom:2px;}
 .templegend{display:flex;gap:14px;font-size:11px;color:var(--mut);margin-top:6px;flex-wrap:wrap;}
 .templegend .sw{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px;}
 .templegend .ln{display:inline-block;width:14px;height:0;border-top:2px solid;margin-right:4px;vertical-align:3px;}
@@ -742,32 +744,47 @@ function temporalWidget(t,eid,rawAvg){
   }
   const months=t.months;
   const n=months.length;
-  const pxPerMonth=Math.max(6,Math.min(8,Math.floor(900/n)));
-  const chartW=Math.max(560,n*pxPerMonth);
+  // bucket adjacent months together so bars stay thick/legible instead of a hairline forest
+  const monthsPerBar=n>240?4:n>120?3:n>60?2:1;
+  const nBars=Math.ceil(n/monthsPerBar);
+  const pxPerBar=Math.max(10,Math.min(16,Math.floor(900/nBars)));
+  const chartW=Math.max(560,nBars*pxPerBar);
   // one shared region: bars (volume, bottom-anchored) and rating lines overlaid on top,
   // bars kept translucent so the lines stay readable wherever they cross.
   const padTop=8, padBottom=16, lineAreaH=110, axisY=padTop+lineAreaH, chartH=axisY+padBottom;
   const barMaxH=lineAreaH*0.55;   // bars only claim the lower slice of the shared area
-  const maxVol=Math.max(1,...months.map(m=>(m.green||0)+(m.red||0)));
-  const timeLine=t.emaByHalfLife[tempHalfLife]||[];
-  const perReview=t.perReviewEma||[];
-  const allVals=[...timeLine,...perReview].filter(v=>v!=null);
+  const timeLineFull=t.emaByHalfLife[tempHalfLife]||[];
+  const perReviewFull=t.perReviewEma||[];
+  const allVals=[...timeLineFull,...perReviewFull].filter(v=>v!=null);
   const vMin=Math.min(1,Math.floor(Math.min(...allVals)*2)/2||1);
   const vMax=Math.max(5,Math.ceil(Math.max(...allVals)*2)/2||5);
   const y=v=>axisY-((v-vMin)/(vMax-vMin))*lineAreaH;
-  const x=i=>i*pxPerMonth+pxPerMonth/2;
+  // sample the (still monthly) EMA lines at one point per bar, using each bucket's last month
+  const sampleIdx=Array.from({length:nBars},(_,bi)=>Math.min(n-1,bi*monthsPerBar+monthsPerBar-1));
+  const timeLine=sampleIdx.map(i=>timeLineFull[i]);
+  const perReview=sampleIdx.map(i=>perReviewFull[i]);
+  const x=bi=>bi*pxPerBar+pxPerBar/2;
 
-  const bars=months.map((m,i)=>{
-    const total=(m.green||0)+(m.red||0);
+  const buckets=Array.from({length:nBars},(_,bi)=>{
+    const grp=months.slice(bi*monthsPerBar,bi*monthsPerBar+monthsPerBar);
+    const green=grp.reduce((s,m)=>s+(m.green||0),0);
+    const red=grp.reduce((s,m)=>s+(m.red||0),0);
+    const label=monthsPerBar===1?grp[0].m:`${grp[0].m} to ${grp[grp.length-1].m}`;
+    return {green,red,label,time:timeLine[bi],perReview:perReview[bi]};
+  });
+  const maxVol=Math.max(1,...buckets.map(b=>b.green+b.red));
+
+  const bars=buckets.map((b,bi)=>{
+    const total=b.green+b.red;
     if(!total) return "";
-    const greenH=(m.green||0)/maxVol*barMaxH;
-    const redH=(m.red||0)/maxVol*barMaxH;
-    const bw=Math.max(2,pxPerMonth-2);
-    const bx=i*pxPerMonth+1;
+    const greenH=b.green/maxVol*barMaxH;
+    const redH=b.red/maxVol*barMaxH;
+    const bw=Math.max(4,pxPerBar-2);
+    const bx=bi*pxPerBar+1;
     let bar="";
     if(redH>0) bar+=`<rect x="${bx}" y="${axisY-redH}" width="${bw}" height="${redH}" fill="#e24b4a" opacity="0.55"/>`;
     if(greenH>0) bar+=`<rect x="${bx}" y="${axisY-redH-greenH}" width="${bw}" height="${greenH}" fill="#639922" opacity="0.55"/>`;
-    return `<g><title>${m.m}: ${m.green||0} green, ${m.red||0} red</title>${bar}</g>`;
+    return `<g><title>${b.label}: ${b.green} green, ${b.red} red</title>${bar}</g>`;
   }).join("");
 
   const poly=(vals,color,dashed)=>{
@@ -788,27 +805,67 @@ function temporalWidget(t,eid,rawAvg){
   const divClass=flag==="burst-suspicious"?"burst":flag==="recent-decline"?"decline":"";
   const divLabel=flag==="burst-suspicious"?"recent burst, off-trend":flag==="recent-decline"?"recent decline":"in line with history";
 
+  window._tempBuckets=window._tempBuckets||{};
+  window._tempBuckets[eid]={buckets,pxPerBar,axisY};
+
   return `
     <div class="tempmetrics">
       <div class="dstat"><div class="l">raw avg</div><div class="v">${fmtNum(rawAvg)}</div></div>
-      <div class="dstat"><div class="l">time-EMA (${tempHalfLife}yr)</div><div class="v">${fmtNum(timeLine[timeLine.length-1])}</div></div>
-      <div class="dstat"><div class="l">per-review EMA</div><div class="v">${fmtNum(perReview[perReview.length-1])}</div></div>
+      <div class="dstat"><div class="l">time-EMA (${tempHalfLife}yr)</div><div class="v">${fmtNum(timeLineFull[timeLineFull.length-1])}</div></div>
+      <div class="dstat"><div class="l">per-review EMA</div><div class="v">${fmtNum(perReviewFull[perReviewFull.length-1])}</div></div>
       <div class="dstat"><div class="l">divergence</div><div class="v ${divClass}">${div==null?"—":(div>0?"+":"")+div}</div></div>
     </div>
     <div class="mut" style="font-size:11px;margin-bottom:8px">${div==null?"too few dated reviews yet for a divergence read":divLabel+" — per-review EMA "+(div>0?"runs above":"runs below")+" the time-decayed trend by "+Math.abs(div).toFixed(2)+"★"}</div>
     <div class="temphl">${hlBtns}</div>
-    <div class="tempwrap"><svg class="tempsvg" width="${chartW}" height="${chartH}" viewBox="0 0 ${chartW} ${chartH}">
-      ${gridlines}
-      ${bars}
-      ${poly(timeLine,"#2a78d6",false)}
-      ${poly(perReview,"#e34948",true)}
-    </svg></div>
+    <div class="tempwrap" onmousemove="tempScrub(event,'${eid}')" onmouseleave="tempScrubEnd('${eid}')">
+      <svg class="tempsvg" width="${chartW}" height="${chartH}" viewBox="0 0 ${chartW} ${chartH}">
+        ${gridlines}
+        ${bars}
+        ${poly(timeLine,"#2a78d6",false)}
+        ${poly(perReview,"#e34948",true)}
+        <line id="tempScrubLine-${eid}" x1="0" y1="${padTop}" x2="0" y2="${axisY}" stroke="var(--ink)" stroke-width="1" opacity="0" pointer-events="none"/>
+      </svg>
+      <div id="tempScrubTip-${eid}" class="temptip" style="display:none"></div>
+    </div>
     <div class="templegend">
       <span><span class="sw" style="background:#639922"></span>4-5★ reviews</span>
       <span><span class="sw" style="background:#e24b4a"></span>1-3★ reviews</span>
       <span><span class="ln" style="border-color:#2a78d6"></span>time-EMA (recency-decayed, trustworthy)</span>
       <span><span class="ln" style="border-color:#e34948;border-top-style:dashed"></span>per-review EMA (burst-vulnerable, the foil)</span>
     </div>`;
+}
+function tempScrub(evt,eid){
+  const d=window._tempBuckets&&window._tempBuckets[eid];
+  if(!d) return;
+  const wrap=evt.currentTarget;
+  const svg=wrap.querySelector(".tempsvg");
+  const svgRect=svg.getBoundingClientRect();
+  const scale=d.buckets.length?svgRect.width/(d.buckets.length*d.pxPerBar):1;
+  const xInSvg=(evt.clientX-svgRect.left)/scale;
+  let bi=Math.floor(xInSvg/d.pxPerBar);
+  bi=Math.max(0,Math.min(d.buckets.length-1,bi));
+  const b=d.buckets[bi];
+  const line=document.getElementById(`tempScrubLine-${eid}`);
+  if(line){ line.setAttribute("x1",bi*d.pxPerBar+d.pxPerBar/2); line.setAttribute("x2",bi*d.pxPerBar+d.pxPerBar/2); line.setAttribute("opacity","0.5"); }
+  const tip=document.getElementById(`tempScrubTip-${eid}`);
+  if(!tip) return;
+  tip.style.display="block";
+  const wrapRect=wrap.getBoundingClientRect();
+  let left=(evt.clientX-wrapRect.left)+wrap.scrollLeft+12;
+  tip.innerHTML=`<div class="tl">${b.label}</div>`+
+    `<div>${b.green} green · ${b.red} red</div>`+
+    (b.time!=null?`<div style="color:#2a78d6">time-EMA ${fmtNum(b.time)}</div>`:"")+
+    (b.perReview!=null?`<div style="color:#e34948">per-review ${fmtNum(b.perReview)}</div>`:"");
+  const tipW=tip.offsetWidth||120;
+  if(left+tipW>wrap.scrollLeft+wrapRect.width) left=(evt.clientX-wrapRect.left)+wrap.scrollLeft-tipW-12;
+  tip.style.left=left+"px";
+  tip.style.top="4px";
+}
+function tempScrubEnd(eid){
+  const line=document.getElementById(`tempScrubLine-${eid}`);
+  if(line) line.setAttribute("opacity","0");
+  const tip=document.getElementById(`tempScrubTip-${eid}`);
+  if(tip) tip.style.display="none";
 }
 function setTempHalfLife(eid,hl){
   tempHalfLife=String(hl);
