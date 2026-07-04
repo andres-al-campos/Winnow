@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Serve winnow.html over local HTTP and open it — the dashboard's review browser
 # fetches data/reviews/*.json on demand, which browsers block over file://.
+# Also answers /search for the reviews widget's search bar (src/serve.py, FTS5
+# over var/reviews.db — run `uv run python src/index_reviews.py` to build it).
 #
 #   ./dashboard.sh             # start the server (if not already running) and open it
 #   ./dashboard.sh stop        # kill the server
@@ -34,7 +36,7 @@ if curl -sf -o /dev/null "$URL" 2>/dev/null; then
 elif [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
   echo "server already running on :$PORT"
 else
-  python3 -m http.server "$PORT" >/dev/null 2>&1 &
+  uv run python3 src/serve.py "$PORT" >/dev/null 2>&1 &
   echo $! > "$PIDFILE"
   sleep 0.3
   if ! kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then

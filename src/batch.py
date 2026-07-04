@@ -515,6 +515,8 @@ h2 a.site:hover,h1 a.site:hover{color:var(--good);}
 .rfilters{display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;align-items:center;}
 .rfilters button{font-size:12px;padding:3px 10px;border-width:1px;}
 .rfilters button.on{background:var(--line);border-color:var(--ink);}
+.rsearch{margin-left:auto;font-size:12px;padding:3px 10px;border-radius:6px;border:0.75px solid var(--line);background:var(--bg);color:var(--ink);min-width:160px;}
+.rsearch:focus{outline:none;border-color:var(--good);}
 .rcount{font-size:13px;font-weight:500;color:var(--good);}
 .kwfilters{display:flex;gap:6px;flex-wrap:wrap;}
 .kwfilters .kw{cursor:pointer;border-width:1px;background:var(--card);}
@@ -734,6 +736,7 @@ function pick(enc){
 
 // --- detail page ----------------------------------------------------------
 let reviewCache={}, reviewFilter=null, keywordFilter=null, reviewShown=100;   // reviewCache: eid -> reviews array (fetched once per session)
+let searchTerm="", searchMatchIds=null, searchSeq=0;   // searchMatchIds: null=no search active, else Set of review_ids from /search
 let tempHalfLife="2";      // current half-life preset for the temporal widget's time-EMA line
 let currentDetailName=null; // company name of the open detail panel, for the half-life toggle re-render
 
@@ -1043,6 +1046,7 @@ async function loadReviews(r){
       reviewCache[r.eid]=doc.reviews||[];
     }
     reviewFilter=null; keywordFilter=null; reviewShown=100;
+    searchTerm=""; searchMatchIds=null;
     renderReviews(r.eid);
   }catch(e){
     document.getElementById("reviewsBox").innerHTML='<div class="empty">Couldn\\'t load reviews (served over file://? run dashboard.sh instead).</div>';
@@ -1053,6 +1057,31 @@ function setKeywordFilter(eid,term){ keywordFilter=(keywordFilter===term)?null:t
 function reviewMatchesKeyword(rv,term){
   const t=term.toLowerCase();
   return (rv.summary||"").toLowerCase().includes(t)||(rv.pros||"").toLowerCase().includes(t)||(rv.cons||"").toLowerCase().includes(t);
+}
+// search bar acts like an extra keyword filter, but backed by a real FTS5 query
+// (server-side, var/reviews.db) instead of a JS substring check — handles multi-
+// word queries as an AND match. Debounced so it doesn't fire one fetch per keystroke.
+let searchDebounce=null;
+function onReviewSearchInput(eid,val){
+  searchTerm=val;
+  clearTimeout(searchDebounce);
+  searchDebounce=setTimeout(()=>runReviewSearch(eid),250);
+}
+async function runReviewSearch(eid){
+  const term=searchTerm.trim();
+  const seq=++searchSeq;
+  if(!term){ searchMatchIds=null; reviewShown=100; renderReviews(eid); return; }
+  try{
+    const res=await fetch(`/search?eid=${encodeURIComponent(eid)}&q=${encodeURIComponent(term)}`);
+    const data=await res.json();
+    if(seq!==searchSeq) return;  // a newer keystroke's request already landed, drop this one
+    searchMatchIds=new Set(data.reviewIds||[]);
+  }catch(e){
+    if(seq!==searchSeq) return;
+    searchMatchIds=new Set();  // server unreachable (e.g. plain http.server, no /search) — show zero rather than silently ignoring the search
+  }
+  reviewShown=100;
+  renderReviews(eid);
 }
 function markKeyword(text,term){
   if(!term) return esc(text);
@@ -1067,22 +1096,25 @@ function renderReviews(eid){
   const counts=Object.fromEntries(stars.map(s=>[s,all.filter(x=>x.ratingOverall===s).length]));
   let filtered=reviewFilter==null?all:all.filter(x=>x.ratingOverall===reviewFilter);
   if(keywordFilter) filtered=filtered.filter(x=>reviewMatchesKeyword(x,keywordFilter));
+  if(searchMatchIds) filtered=filtered.filter(x=>searchMatchIds.has(String(x.reviewId)));
   const list=filtered.slice(0,reviewShown);
   const filterBtns=`<button class="${reviewFilter==null?'on':''}" onclick="setReviewFilter('${eid}',null)">all (${all.length})</button>`+
-    stars.map(s=>`<button class="${reviewFilter===s?'on':''}" onclick="setReviewFilter('${eid}',${s})">${s}★ (${counts[s]||0})</button>`).join("");
+    stars.map(s=>`<button class="${reviewFilter===s?'on':''}" onclick="setReviewFilter('${eid}',${s})">${s}★ (${counts[s]||0})</button>`).join("")+
+    `<input class="rsearch" type="search" placeholder="search reviews…" value="${esc(searchTerm)}" oninput="onReviewSearchInput('${eid}',this.value)">`;
   const kwChips=(window._kws||[]).map(k=>{
     const on=keywordFilter===k.term;
     const c=k.color==="green"?"gp":k.color==="red"?"bp":"np";
     return `<span class="kw ${c}${on?' on':''}" onclick="setKeywordFilter('${eid}','${esc(k.term).replace(/'/g,"\\\\'")}')">${k.term}</span>`;
   }).join("");
-  const countNote=(reviewFilter!=null||keywordFilter)?`<span class="rcount">${filtered.length} <span class="mut" style="font-weight:400">of ${all.length}</span></span>`:"";
+  const countNote=(reviewFilter!=null||keywordFilter||searchMatchIds)?`<span class="rcount">${filtered.length} <span class="mut" style="font-weight:400">of ${all.length}</span></span>`:"";
+  const hlTerm=keywordFilter||searchTerm;
   const rows=list.map(rv=>{
     const date=rv.date||"";
     const status=rv.isCurrentJob?"current":"former";
     const title=esc(rv.jobTitle||"");
-    const txt=[rv.summary?`<b>${markKeyword(rv.summary,keywordFilter)}</b>`:"",
-               rv.pros?`<div class="pos">+ ${markKeyword(rv.pros,keywordFilter)}</div>`:"",
-               rv.cons?`<div class="neg">− ${markKeyword(rv.cons,keywordFilter)}</div>`:""].filter(Boolean).join("");
+    const txt=[rv.summary?`<b>${markKeyword(rv.summary,hlTerm)}</b>`:"",
+               rv.pros?`<div class="pos">+ ${markKeyword(rv.pros,hlTerm)}</div>`:"",
+               rv.cons?`<div class="neg">− ${markKeyword(rv.cons,hlTerm)}</div>`:""].filter(Boolean).join("");
     return `<div class="review"><div class="meta"><span class="stars">${rv.ratingOverall}★</span><span>${date}</span><span>${status}</span><span>${title}</span></div><div class="txt">${txt}</div></div>`;
   }).join("") || '<div class="empty">No reviews in this filter.</div>';
   const more=filtered.length>list.length
