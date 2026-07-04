@@ -130,10 +130,13 @@ class SkippedThin(Exception):
         self.count = count
 
 
-def scrape_one(s, employer_id: int, name: str, retry: int, on_event=None) -> Path | None:
+def scrape_one(s, employer_id: int, name: str, retry: int, on_event=None,
+               min_reviews: int = REVIEW_FLOOR) -> Path | None:
     """Scrape one company to data/employer-<id>.json (reusing winnow's pieces).
     Returns the path on a complete scrape, None on failure (logged, not raised —
-    one bad company shouldn't sink the batch). Raises SkippedThin if below the floor."""
+    one bad company shouldn't sink the batch). Raises SkippedThin if below min_reviews
+    (the SCRAPE floor; the CONFIDENCE floor stays at analyze.MIN_REVIEWS regardless, so a
+    below-120 company scraped via a lower --thin-floor is scored but carries lowConfidence)."""
     out = scraped_path(employer_id, name)
     if out.exists():
         return out
@@ -141,7 +144,7 @@ def scrape_one(s, employer_id: int, name: str, retry: int, on_event=None) -> Pat
         dpid = winnow.resolve_dynamic_profile_id(s, employer_id, name)
         result = winnow.collect(s, employer_id, dpid, retry=retry, verbose=False,
                                 on_event=on_event, cap_reviews=SCRAPE_CAP,
-                                min_reviews=REVIEW_FLOOR)
+                                min_reviews=min_reviews)
     except winnow.RateLimited:
         raise   # let the caller decide; retries are exhausted inside collect
     except winnow.TooFewReviews as e:
@@ -282,6 +285,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "hire_titles": (hire.get("coreTitles") or []) + (hire.get("adjacentTitles") or []),
         "hire_all": hire.get("allTitles") or [],   # every open title + tier, relevant ones first
         "reviews": a["reviewCount"],
+        "low_confidence": n.get("lowConfidence", False),  # < analyze.MIN_REVIEWS — scores are noisy
         "avg": a["averageRating"],
         "published": a.get("publishedRating"),  # Glassdoor's own number — the filter gate
         # raw histogram mean minus published composite; positive = Glassdoor under-rates it.
@@ -350,7 +354,7 @@ def write_table(rows, sort_key, out=OUT_CSV):
         rows = kept
     if sort_key in _NUMERIC:
         rows.sort(key=lambda r: (r.get(sort_key) is None, -(r.get(sort_key) or 0)))
-    cols = ["name", "reviews", "published", "avg", "recommend", "spread", "keywords_green",
+    cols = ["name", "reviews", "low_confidence", "published", "avg", "recommend", "spread", "keywords_green",
             "leaver_avg", "current_avg", "leaver_gap", "trajectory", "jaggedness", "two_star_pct",
             "burst_flagged", "burst_count", "length_ratio", "length_band",
             "clustering_cv", "current_employee_pct", "subrating_variance",
@@ -1151,6 +1155,11 @@ def main(argv=None):
                     help="Skip the open-roles check (use only what's already cached)")
     ap.add_argument("--no-hiring-gate", action="store_true",
                     help="Don't skip non-hiring candidates before scraping (scrape the whole pool)")
+    ap.add_argument("--thin-floor", type=int, default=REVIEW_FLOOR, metavar="N",
+                    help=f"Minimum reviews to SCRAPE a company (default {REVIEW_FLOOR}). Lower it "
+                         f"(e.g. 40) to scrape+score young companies below the floor; they are still "
+                         f"flagged lowConfidence (the {REVIEW_FLOOR}-review confidence line is fixed). "
+                         f"Useful for watching thin AI startups — scores are noisy, take with salt.")
     args = ap.parse_args(argv)
 
     if args.coverage:
@@ -1274,7 +1283,8 @@ def main(argv=None):
                        waiting=f"{mins}m{secs:02d}s left", scraped_this_run=scraped_this_run)
 
         try:
-            path = scrape_one(s, eid, name, args.retry, on_event=on_event)
+            path = scrape_one(s, eid, name, args.retry, on_event=on_event,
+                              min_reviews=args.thin_floor)
         except winnow.RateLimited:
             log("    ✗ rate limit survived all retries — stopping; rerun to resume "
                 "(already-scraped companies are skipped).")
