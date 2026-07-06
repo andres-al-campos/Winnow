@@ -171,6 +171,17 @@ def _name_map():
             if e.get("name")}
 
 
+def _size_map():
+    """employerId -> human-readable size band ('201 to 500 Employees'), from the candidate pool.
+
+    Only captured at discovery time (discover.py's /graph scrape) — the review scrape itself
+    doesn't carry it, so this is the only place it's available."""
+    if not CANDIDATES.exists():
+        return {}
+    return {str(e["employerId"]): e.get("sizeRaw") for e in json.loads(CANDIDATES.read_text())
+            if e.get("sizeRaw")}
+
+
 DESC_CACHE = VAR_DIR / "descriptions.json"  # employerId -> {description, source}; keyless enrich, cached
 
 
@@ -226,7 +237,8 @@ def _read_score_cache() -> dict:
 
 
 def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
-              hires: dict | None = None, score_cache: dict | None = None) -> dict | None:
+              hires: dict | None = None, score_cache: dict | None = None,
+              sizes: dict | None = None) -> dict | None:
     """Run the analysis engine; flatten the bits the batch table needs.
 
     analyze.analyze() is real per-company work (permutation tests, keyword salience) — not just a
@@ -276,6 +288,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "file": path.name,   # exact review filename (id + slug) so the browser fetches without globbing
         "distribution": a.get("distribution"),   # {1..5: count} over the analyzed window
         "industry": co_dict.get("industry") or co_dict.get("industryName"),
+        "size": (sizes or {}).get(eid),   # e.g. "201 to 500 Employees" — only known from discover.py's pool
         "description": desc.get("description"),    # keyless enrich, cached (blank when no clean match)
         # Glassdoor's own record (schema.org url, scoped to this exact employerId — no name-matching
         # ambiguity) wins; Clearbit's name-matched guess is the fallback for the few Glassdoor misses.
@@ -784,7 +797,7 @@ function pick(enc){
   document.getElementById("panel").innerHTML=`
     <h2><a href="${siteUrl(r)}" target="_blank" rel="noopener" class="site${siteVisited?' visited':''}" title="${siteLabel(r)}" onclick="markVisited('${r.eid}','visited_site')">${r.name} ↗</a></h2>
     <div class="linkrow"><a href="#company=${enc}" class="more${detailVisited?' visited':''}" onclick="markVisited('${r.eid}','visited_detail')">Full breakdown + reviews →</a></div>
-    <div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>${descTxt}
+    <div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}${r.size?" · "+esc(r.size):""}</div>${descTxt}
     <div class="verdictcard ${tv[1]}">${tv[0]}</div>
     <div class="row2"><div class="l">open roles</div><div>${hireTxt}</div></div>
     <div class="row2"><div class="l">leavers say</div><div>${fmtNum(r.leaver_avg)} vs ${fmtNum(r.current_avg)} current ${gapFlag}</div></div>
@@ -999,7 +1012,7 @@ async function renderDetail(name){
 <a href="#" class="back">← back to table</a>
 <div class="detail">
   <h1><a href="${siteUrl(r)}" target="_blank" rel="noopener" class="site${siteVisitedD?' visited':''}" title="${siteLabel(r)}" onclick="markVisited('${r.eid}','visited_site')">${r.name} ↗</a></h1>
-  <div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>
+  <div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}${r.size?" · "+esc(r.size):""}</div>
 
   <div class="dcols">
     <div class="dmain">
@@ -1296,8 +1309,9 @@ def main(argv=None):
         eid_names = {eid_of(p): names.get(eid_of(p)) for p in paths}
         descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
         hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
+        sizes = _size_map()
         score_cache = _read_score_cache()
-        rows = [score_one(p, names, descs, hires, score_cache) for p in paths]
+        rows = [score_one(p, names, descs, hires, score_cache, sizes) for p in paths]
         SCORE_CACHE.write_text(json.dumps(score_cache))
         rows, cols = write_table(rows, args.sort)
         print_table(rows, cols)
@@ -1401,7 +1415,7 @@ def main(argv=None):
         if path:
             if not existed:
                 scraped_this_run += 1
-            row = score_one(path, _name_map(), score_cache=score_cache)
+            row = score_one(path, _name_map(), score_cache=score_cache, sizes=_size_map())
             if row:
                 rows.append(row)
                 pub, rec_avg = row.get("published"), row["avg"]
@@ -1431,7 +1445,8 @@ def main(argv=None):
     eid_names = {eid_of(p): _nm.get(eid_of(p)) for p in paths}
     descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
     hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
-    all_rows = [score_one(p, _nm, descs, hires, score_cache) for p in paths]
+    sizes = _size_map()
+    all_rows = [score_one(p, _nm, descs, hires, score_cache, sizes) for p in paths]
     SCORE_CACHE.write_text(json.dumps(score_cache))
     all_rows, cols = write_table(all_rows, args.sort)
     print()
