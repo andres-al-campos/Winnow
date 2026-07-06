@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Static file server for winnow.html, plus a /search endpoint over var/reviews.db.
+"""Static file server for winnow.html, plus /search and /triage endpoints.
 
 Drop-in replacement for `python3 -m http.server` — serves the repo root exactly
-the same way, but adds GET /search?eid=<employer_id>&q=<query> for the reviews
-widget's search bar (real FTS5 matching, not a JS substring check).
+the same way, but adds:
+  GET  /search?eid=<employer_id>&q=<query>   FTS5 review search (var/reviews.db)
+  GET  /triage                               full {eid: {starred, visited_site,
+                                               visited_detail}} map (var/triage.db)
+  POST /triage  {eid, field, value}          upsert one triage field
 
 Usage:
     uv run python src/serve.py [port]
@@ -17,6 +20,49 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DB_PATH = Path("var") / "reviews.db"
+TRIAGE_DB_PATH = Path("var") / "triage.db"
+TRIAGE_FIELDS = {"starred", "visited_site", "visited_detail"}
+
+TRIAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS triage (
+  employer_id     TEXT PRIMARY KEY,
+  starred         INTEGER NOT NULL DEFAULT 0,
+  visited_site    INTEGER NOT NULL DEFAULT 0,
+  visited_detail  INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+def triage_all() -> dict:
+    """Full triage map for every company that has any non-default field set."""
+    TRIAGE_DB_PATH.parent.mkdir(exist_ok=True)
+    con = sqlite3.connect(TRIAGE_DB_PATH)
+    try:
+        con.executescript(TRIAGE_SCHEMA)
+        cur = con.execute("SELECT employer_id, starred, visited_site, visited_detail FROM triage")
+        return {
+            eid: {"starred": bool(s), "visited_site": bool(vs), "visited_detail": bool(vd)}
+            for eid, s, vs, vd in cur.fetchall()
+        }
+    finally:
+        con.close()
+
+
+def triage_set(employer_id: str, field: str, value: bool) -> None:
+    if field not in TRIAGE_FIELDS:
+        raise ValueError(f"unknown triage field: {field}")
+    TRIAGE_DB_PATH.parent.mkdir(exist_ok=True)
+    con = sqlite3.connect(TRIAGE_DB_PATH)
+    try:
+        con.executescript(TRIAGE_SCHEMA)
+        con.execute(
+            f"INSERT INTO triage (employer_id, {field}) VALUES (?, ?) "
+            f"ON CONFLICT(employer_id) DO UPDATE SET {field}=excluded.{field}",
+            (employer_id, int(bool(value))),
+        )
+        con.commit()
+    finally:
+        con.close()
 
 
 def search(employer_id: str, query: str) -> list[str]:
@@ -40,21 +86,41 @@ def search(employer_id: str, query: str) -> list[str]:
 
 
 class Handler(SimpleHTTPRequestHandler):
+    def _send_json(self, obj, status=200):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/search":
             qs = parse_qs(parsed.query)
             eid = (qs.get("eid") or [""])[0]
             q = (qs.get("q") or [""])[0]
-            ids = search(eid, q)
-            body = json.dumps({"reviewIds": ids}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_json({"reviewIds": search(eid, q)})
+            return
+        if parsed.path == "/triage":
+            self._send_json(triage_all())
             return
         super().do_GET()
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/triage":
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                data = json.loads(self.rfile.read(length) or b"{}")
+                triage_set(str(data["eid"]), data["field"], data["value"])
+            except (ValueError, KeyError, json.JSONDecodeError) as e:
+                self._send_json({"error": str(e)}, status=400)
+                return
+            self._send_json({"ok": True})
+            return
+        self.send_response(404)
+        self.end_headers()
 
     def log_message(self, fmt, *args):
         pass  # dashboard.sh backgrounds this process; keep stdout quiet

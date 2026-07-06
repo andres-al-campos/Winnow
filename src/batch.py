@@ -384,9 +384,9 @@ _HTML_TEMPLATE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <title>Winnow — __N__ companies</title>
 <style>
 :root{--bg:#faf9f5;--card:#fff;--line:#e7e4dc;--ink:#1a1915;--mut:#6b6a64;
---good:#0f6e56;--goodbg:#e1f5ee;--bad:#a32d2d;--badbg:#fcebeb;--warn:#854f0b;--warnbg:#faeeda;}
+--good:#0f6e56;--goodbg:#e1f5ee;--bad:#a32d2d;--badbg:#fcebeb;--warn:#854f0b;--warnbg:#faeeda;--visited:#7c5cbf;}
 @media(prefers-color-scheme:dark){:root{--bg:#1a1a18;--card:#26261f;--line:#3a3a33;--ink:#ece9e0;
---mut:#a3a299;--good:#5dcaa5;--goodbg:#0f3a2e;--bad:#f09595;--badbg:#3a1717;--warn:#ef9f27;--warnbg:#3a2a0c;}}
+--mut:#a3a299;--good:#5dcaa5;--goodbg:#0f3a2e;--bad:#f09595;--badbg:#3a1717;--warn:#ef9f27;--warnbg:#3a2a0c;--visited:#b09aeb;}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;}
 .wrap{max-width:1240px;margin:0 auto;padding:24px;}
@@ -417,11 +417,21 @@ tr.sel td{background:var(--card);}
 .np{background:var(--line);color:var(--mut);}
 .panel{width:340px;flex-shrink:0;background:var(--card);border:0.5px solid var(--line);border-radius:12px;padding:18px;position:sticky;top:16px;}
 .panel h2{font-size:16px;font-weight:500;margin:0;}
-.linkrow{margin-top:4px;margin-bottom:8px;}
+.linkrow{margin-top:8px;margin-bottom:10px;padding-top:8px;border-top:0.5px solid var(--line);}
 a.more{font-size:12px;color:var(--good);text-decoration:none;}
 a.more:hover{text-decoration:underline;}
+a.more.visited{color:var(--visited);}
 h2 a.site,h1 a.site{color:var(--ink);text-decoration:none;}
 h2 a.site:hover,h1 a.site:hover{color:var(--good);}
+h2 a.site.visited,h1 a.site.visited{color:var(--visited);}
+.starcell{width:20px;text-align:center;cursor:pointer;}
+.star{color:var(--line);font-size:14px;}
+.star.on{color:var(--warn);}
+.starcell:hover .star{color:var(--warn);opacity:.6;}
+.starcell:hover .star.on{opacity:1;}
+.favtoggle.on{border-color:var(--warn);color:var(--warn);}
+.tsearch{font-size:13px;padding:4px 10px;border-radius:8px;border:0.5px solid var(--line);background:var(--card);color:var(--ink);min-width:160px;}
+.tsearch:focus{outline:none;border-color:var(--good);}
 .panel .ind{font-size:12px;color:var(--mut);margin-bottom:8px;}
 .panel .desc{font-size:13px;line-height:1.5;margin-bottom:14px;color:var(--ink);}
 .verdictcard{font-size:14px;font-weight:600;padding:10px 12px;border-radius:8px;margin-bottom:14px;background:var(--bg);}
@@ -544,6 +554,35 @@ h2 a.site:hover,h1 a.site:hover{color:var(--good);}
 </div>
 <script>
 const DATA = __DATA__;
+// Per-company triage state (starred / visited-site / visited-detail), loaded once from
+// var/triage.db via the backend. Keyed by eid so it survives company-name changes.
+let TRIAGE={};
+let favoritesOnly=false;
+let tableSearch="";
+async function loadTriage(){
+  try{ TRIAGE=await (await fetch("/triage")).json(); }
+  catch(e){ TRIAGE={}; }  // plain http.server (no backend) — triage just no-ops
+  route();  // re-render whichever view is active now that triage state is in
+}
+function triageOf(eid){ return TRIAGE[eid]||{starred:false,visited_site:false,visited_detail:false}; }
+async function persistTriage(eid,field,value){
+  TRIAGE[eid]={...triageOf(eid),[field]:value};
+  try{
+    await fetch("/triage",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({eid,field,value})});
+  }catch(e){ /* no backend — state still reflected client-side for this session */ }
+}
+function toggleStar(eid,evt){
+  evt.stopPropagation();  // don't also trigger the row's pick()
+  persistTriage(eid,"starred",!triageOf(eid).starred);
+  render();  // table-only toggle — safe to re-render the table immediately
+}
+function markVisited(eid,field){
+  // Fired from links that navigate away (new tab or #company= hash) — don't force a
+  // re-render here, it would blank the panel/detail view mid-navigation. The state is
+  // still saved; it just shows on the NEXT render (row reselect, page reload, etc).
+  if(!triageOf(eid)[field]) persistTriage(eid,field,true);
+}
 const fmtPct = v => v==null?"—":Math.round(v*100)+"%";
 const fmtNum = v => v==null?"—":(+v).toFixed(2);
 // raw histogram mean minus Glassdoor's published composite. Positive = Glassdoor UNDER-rates this
@@ -615,7 +654,7 @@ function verdictRank(r){const v=verdict(r)[0];return _VRANK[v]??3;}
 // sort by it, click again to flip. sortField null = not sortable (verdict is derived). defaultDir
 // is the natural first click: -1 ascending (names A-Z), +1 descending (higher-is-better metrics).
 const COLS=[
-  ["company","name",-1],["avg","published",1],["gd delta","gd_delta",1],["rec","recommend",1],
+  ["★","",0],["company","name",-1],["avg","published",1],["gd delta","gd_delta",1],["rec","recommend",1],
   ["leaver-gap","leaver_gap",1],["trajectory","trajectory",1],
   ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict","verdict",1],
 ];
@@ -631,6 +670,8 @@ function cmp(a,b,key){
 }
 function sorted(){
   let rs=[...DATA];
+  if(favoritesOnly) rs=rs.filter(r=>triageOf(r.eid).starred);
+  if(tableSearch) rs=rs.filter(r=>(r.keywords||[]).some(k=>k.term.toLowerCase().includes(tableSearch)));
   if(sortKey==="verdict"){
     // verdict is derived, not a stored field — sort by its rank (apply-now high, propped low)
     rs.sort((a,b)=>sortDir*(verdictRank(b)-verdictRank(a)));
@@ -677,25 +718,35 @@ function tdHire(r){
   const adj=r.hire_adjacent?`<span class="mut">${r.hire_core?" · ":""}${r.hire_adjacent}a</span>`:"";
   return `<span title="${esc(t)}">${core}${adj}</span>`;
 }
+function onTableSearchInput(val){ tableSearch=val.trim().toLowerCase(); render(); }
+function toggleFavoritesOnly(){ favoritesOnly=!favoritesOnly; render(); }
 function renderTable(){
+  const rs=sorted();
   document.getElementById("app").innerHTML=`
 <h1>Winnow</h1><div class="sub">${DATA.length} companies through the lens — sort, then click a row to drill in.</div>
-<div class="bar"><span class="hint">click a column header to sort</span><span style="margin-left:auto" id="count"></span></div>
+<div class="bar">
+  <span class="hint">click a column header to sort</span>
+  <input class="tsearch" type="search" placeholder="search keywords…" value="${esc(tableSearch)}" oninput="onTableSearchInput(this.value)">
+  <button class="favtoggle${favoritesOnly?' on':''}" onclick="toggleFavoritesOnly()">★ favorites only</button>
+  <span style="margin-left:auto" id="count"></span>
+</div>
 <div class="layout">
   <div class="tablewrap"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
   <div class="panel" id="panel"><div class="empty">Click a company to see its full read.</div></div>
 </div>`;
-  document.getElementById("count").textContent=DATA.length+" companies";
+  document.getElementById("count").textContent=rs.length+(rs.length===DATA.length?" companies":` of ${DATA.length} companies`);
   // Headers ARE the sort controls: click to sort, click again to flip; active one shows ▲/▼.
   document.getElementById("thead").innerHTML="<tr>"+COLS.map(([l,key])=>{
     if(!key)return `<th>${l}</th>`;
     const on=key===sortKey, ind=on?(sortDir>0?" ▼":" ▲"):"";
     return `<th class="sortable${on?' on':''}" onclick="headerSort('${key}')">${l}${ind}</th>`;
   }).join("")+"</tr>";
-  document.getElementById("tbody").innerHTML=sorted().map((r,i)=>{
+  document.getElementById("tbody").innerHTML=rs.map((r,i)=>{
     const [vl,vc]=verdict(r);
     const vcell=vl?`<span class="pill ${vc}">${vl}</span>`:'<span style="color:var(--mut)">clean</span>';
+    const starred=triageOf(r.eid).starred;
     return `<tr class="row ${selected===r.name?'sel':''}" onclick="pick('${encodeURIComponent(r.name)}')">
+      <td class="starcell" onclick="toggleStar('${r.eid}',event)"><span class="star${starred?' on':''}">★</span></td>
       <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${gdDelta(r)}</td><td>${fmtPct(r.recommend)}</td>
       <td>${tdGap(r.leaver_gap)}</td><td>${tdTraj(r)}</td>
       <td>${r.keywords_green??"—"}/10</td><td>${tdHire(r)}</td><td>${vcell}</td></tr>`;
@@ -729,9 +780,10 @@ function pick(enc){
     // scroll past a few rows of chips so a 40-role company can't balloon the card; green sorts first.
     hireTxt=`<div class="roles">${chips}</div>${note}`;
   }
+  const siteVisited=triageOf(r.eid).visited_site, detailVisited=triageOf(r.eid).visited_detail;
   document.getElementById("panel").innerHTML=`
-    <h2><a href="${siteUrl(r)}" target="_blank" rel="noopener" class="site" title="${siteLabel(r)}">${r.name} ↗</a></h2>
-    <div class="linkrow"><a href="#company=${enc}" class="more">Full breakdown + reviews →</a></div>
+    <h2><a href="${siteUrl(r)}" target="_blank" rel="noopener" class="site${siteVisited?' visited':''}" title="${siteLabel(r)}" onclick="markVisited('${r.eid}','visited_site')">${r.name} ↗</a></h2>
+    <div class="linkrow"><a href="#company=${enc}" class="more${detailVisited?' visited':''}" onclick="markVisited('${r.eid}','visited_detail')">Full breakdown + reviews →</a></div>
     <div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>${descTxt}
     <div class="verdictcard ${tv[1]}">${tv[0]}</div>
     <div class="row2"><div class="l">open roles</div><div>${hireTxt}</div></div>
@@ -941,10 +993,12 @@ async function renderDetail(name){
   const flagRow=flags.length?`<div class="flaglist">${flags.map(([txt,cls])=>
     `<span class="flag ${cls==='bad'?'bp':cls==='warn'?'wp':cls==='good'?'gp':'np'}">${txt}</span>`).join("")}</div>`:"";
 
+  markVisited(r.eid,"visited_detail");  // arriving here is itself the "full breakdown" visit
+  const siteVisitedD=triageOf(r.eid).visited_site;
   document.getElementById("app").innerHTML=`
 <a href="#" class="back">← back to table</a>
 <div class="detail">
-  <h1><a href="${siteUrl(r)}" target="_blank" rel="noopener" class="site" title="${siteLabel(r)}">${r.name} ↗</a></h1>
+  <h1><a href="${siteUrl(r)}" target="_blank" rel="noopener" class="site${siteVisitedD?' visited':''}" title="${siteLabel(r)}" onclick="markVisited('${r.eid}','visited_site')">${r.name} ↗</a></h1>
   <div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}</div>
 
   <div class="dcols">
@@ -1148,6 +1202,7 @@ function route(){
 }
 window.addEventListener("hashchange", route);
 route();
+loadTriage();
 </script></body></html>"""
 
 
