@@ -1125,10 +1125,18 @@ function renderReviews(eid){
   }).join("") || '<div class="empty">No reviews in this filter.</div>';
   const more=filtered.length>list.length
     ?`<button class="loadmore" onclick="reviewShown+=100;renderReviews('${eid}')">load more (${list.length} of ${filtered.length})</button>`:"";
+  const activeEl=document.activeElement;
+  const restoreSearch=activeEl&&activeEl.classList&&activeEl.classList.contains("rsearch");
+  const selStart=restoreSearch?activeEl.selectionStart:null;
+  const selEnd=restoreSearch?activeEl.selectionEnd:null;
   document.getElementById("reviewsBox").innerHTML=
     `<div class="reviewhead"><div class="rfilters">${filterBtns}${countNote}</div>`+
     (kwChips?`<div class="kwfilters">${kwChips}</div>`:"")+`</div>`+
     `<div class="reviewbody">${rows}${more}</div>`;
+  if(restoreSearch){
+    const input=document.querySelector(".rsearch");
+    if(input){ input.focus(); if(selStart!=null) input.setSelectionRange(selStart,selEnd); }
+  }
 }
 
 // --- router ----------------------------------------------------------------
