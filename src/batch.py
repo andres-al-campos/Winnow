@@ -45,6 +45,8 @@ FILTER_FILE = Path("ref") / "filter.json"      # analyze.analyze() is real work 
                                                 # keyword salience); every run rescored EVERY company
                                                 # unconditionally, cached or not — this skips it when
                                                 # neither the review file nor filter.json has changed.
+# analyze.py's own mtime — part of the cache key so a scoring-code change invalidates cached scores.
+ANALYZE_MTIME = Path(analyze.__file__).stat().st_mtime
 
 
 def _now() -> str:
@@ -241,10 +243,14 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
 
     review_mtime = path.stat().st_mtime
     filter_mtime = FILTER_FILE.stat().st_mtime if FILTER_FILE.exists() else 0
+    # Also key on analyze.py's own mtime: a change to the scoring code (e.g. keyword extraction)
+    # must invalidate the cache, or --rescore-only serves stale scores that ignore the fix.
+    code_mtime = ANALYZE_MTIME
     cache = score_cache if score_cache is not None else {}
     cached = cache.get(eid)
     if (cached and cached.get("review_mtime") == review_mtime
-            and cached.get("filter_mtime") == filter_mtime and cached.get("name") == nm):
+            and cached.get("filter_mtime") == filter_mtime and cached.get("name") == nm
+            and cached.get("code_mtime") == code_mtime):
         a = cached["analysis"] if cached["analysis"] is not None else None
         if a is None:
             return None
@@ -254,7 +260,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         except analyze.NotComplete:
             a = None
         cache[eid] = {"review_mtime": review_mtime, "filter_mtime": filter_mtime,
-                      "name": nm, "analysis": a,
+                      "code_mtime": code_mtime, "name": nm, "analysis": a,
                       "analyzed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         if a is None:
             return None

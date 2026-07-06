@@ -717,13 +717,51 @@ IDF_CACHE = Path("var") / "keyword_idf.json"   # corpus document-frequency, buil
 IDF_CACHE.parent.mkdir(exist_ok=True)
 
 
+_CONTRACTION = re.compile(r"'(s|t|m|re|ll|ve|d)$")  # it's, don't, i'm, they're, we'll, i've, i'd
+# Negation-contraction stubs left after stripping '-t (don't->don, didn't->didn). Not real words;
+# drop them so they can't seed a bigram ('don lie', 'aren expected').
+_CONTRACTION_STUB = {"don", "didn", "doesn", "isn", "wasn", "aren", "weren", "won", "wouldn",
+                     "couldn", "shouldn", "hasn", "haven", "hadn", "ain", "mustn", "needn"}
+
+
+def _norm_word(w: str) -> str:
+    """Lowercase and strip a trailing contraction/possessive ('it's'->'it', 'don't'->'don',
+    'heap's'->'heap') so a stopword's contracted form is caught by the SAME stoplist as its bare
+    form — 'it' is a stopword, so 'it's' should be too. Without this, contractions of stopwords
+    leak into the top-10 (they aren't real topics). A bare trailing apostrophe (plural possessive,
+    "employees'") is stripped too."""
+    return _CONTRACTION.sub("", w.lower()).rstrip("'")
+
+
+# A word contributes to bigrams only if it's a real content token: 3+ chars, not a stopword, not a
+# contraction stub. Anything else (short word, stopword, stub) emits a None that breaks adjacency —
+# so single-letter words like 'a'/'I' also can't be silently skipped over ('find a home' must not
+# yield the bigram 'find home', which is no literal substring).
+def _content(w: str) -> str | None:
+    return w if (len(w) > 2 and w not in _STOP and w not in _CONTRACTION_STUB) else None
+
+
+# Punctuation that ends a clause/sentence — a bigram must NOT bridge it. Without this, two words on
+# opposite sides of a period/comma ('...autonomy. Toxic...') form the bigram 'autonomy toxic', a
+# phrase that appears in no literal run of text, so the dashboard's substring search finds 0.
+_CLAUSE_BREAK = re.compile(r"[.,;:!?()\[\]{}\"/\\|\n\r\t–—…]+")
+
+
 def _tokens(text: str) -> list[str]:
-    """Lowercased word tokens, in order (kept for bigram adjacency). Stop/short words become None
-    so a bigram can't bridge across one ('great the management' won't yield 'great management')."""
-    out = []
-    for m in _WORD.findall(text or ""):
-        w = m.lower()
-        out.append(w if len(w) > 2 and w not in _STOP else None)
+    """Lowercased word tokens, in order (kept for bigram adjacency). A None is emitted for each
+    stop/short word AND at every clause/sentence break, so a bigram can't bridge across one
+    ('great the management' won't yield 'great management', and 'autonomy. Toxic' won't yield
+    'autonomy toxic'). This keeps every bigram a literal substring of the source text."""
+    out: list[str] = []
+    segments = _CLAUSE_BREAK.split(text or "")
+    for si, seg in enumerate(segments):
+        if si:
+            out.append(None)   # break adjacency across the punctuation that split these segments
+        # tokenize on whitespace so EVERY word (incl. single-char 'a'/'I') becomes a slot; short/
+        # stop words null out but still break adjacency, so no bigram silently skips over them.
+        for raw in seg.split():
+            m = _WORD.match(raw)
+            out.append(_content(_norm_word(m.group())) if m else None)
     return out
 
 
@@ -735,6 +773,19 @@ def _terms(text: str) -> set[str]:
     for a, b in zip(toks, toks[1:]):
         if a and b:
             terms.add(f"{a} {b}")
+    return terms
+
+
+def _review_terms(r: dict) -> set[str]:
+    """Salient terms for one review, extracted PER FIELD (pros / cons / summary / advice) and
+    unioned. Never over the concatenated review text — otherwise a bigram forms across a field
+    boundary (last word of pros + first word of cons), which is a phrase that appears in NO single
+    field, so the dashboard's per-field substring search finds 0 reviews when you click it."""
+    terms: set[str] = set()
+    for field in ("pros", "cons", "summary", "advice"):
+        val = r.get(field)
+        if val:
+            terms |= _terms(val)
     return terms
 
 
@@ -791,7 +842,7 @@ def build_idf(data_dir: Path = DATA_DIR, min_companies: int = 2) -> dict:
         n += 1
         seen: set[str] = set()
         for r in reviews:
-            seen |= _terms(_review_text(r))
+            seen |= _review_terms(r)   # per-field, matching keyword_axis (no cross-field bigrams)
         for t in seen:
             df[t] += 1
     idf = {"_companies": n, "df": {t: c for t, c in df.items() if c >= min_companies}}
@@ -849,7 +900,7 @@ def keyword_axis(reviews, idf: dict | None = None, company_name: str | None = No
             continue
         bucket = hi if round(v) >= 4 else lo
         text = _review_text(r)
-        for t in _terms(text):
+        for t in _review_terms(r):   # per-field terms — no cross-field bigrams (see _review_terms)
             docfreq[t] += 1
             bucket[t] += 1
         for t in _terms(r.get("pros")):
@@ -873,9 +924,22 @@ def keyword_axis(reviews, idf: dict | None = None, company_name: str | None = No
                 return True
         return False
 
+    # A bigram is only kept if it appears as a LITERAL substring in some review field — the
+    # dashboard's keyword→review search is substring-based, so a bigram it can't find shows 0
+    # reviews on click. Rare normalizations (possessive stripping: "world's knowledge" -> the
+    # bigram "world knowledge") can produce a non-literal pair; this drops those. Built once.
+    haystack = "\n".join(
+        (r.get(fld) or "").lower()
+        for r in reviews for fld in ("pros", "cons", "summary", "advice")
+    )
+
+    def _findable(term: str) -> bool:
+        return " " not in term or term in haystack
+
     # rank a wide candidate pool by salience = in-company docfreq * corpus-rarity weight, then drop
     # proper nouns (names/places/brands) and de-dup overlapping unigram/bigram pairs before top-N.
-    scored = [(t, f * weight(t)) for t, f in docfreq.items() if f >= 2 and not is_proper(t)]
+    scored = [(t, f * weight(t)) for t, f in docfreq.items()
+              if f >= 2 and not is_proper(t) and _findable(t)]
     scored.sort(key=lambda tf: tf[1], reverse=True)
     def _stem(w: str) -> str:
         """Crude singular: drop a trailing plural 's' so 'walker'/'walkers', 'dog'/'dogs' and
