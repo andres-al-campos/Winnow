@@ -403,7 +403,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 --mut:#a3a299;--good:#5dcaa5;--goodbg:#0f3a2e;--bad:#f09595;--badbg:#3a1717;--warn:#ef9f27;--warnbg:#3a2a0c;--visited:#b09aeb;}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;}
-.wrap{max-width:1240px;margin:0 auto;padding:24px;}
+.wrap{max-width:1520px;margin:0 auto;padding:24px;}
 h1{font-size:20px;font-weight:500;margin:0 0 2px;}
 .sub{color:var(--mut);font-size:13px;margin-bottom:18px;}
 .bar{display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;}
@@ -438,11 +438,15 @@ a.more.visited{color:var(--visited);}
 h2 a.site,h1 a.site{color:var(--ink);text-decoration:none;}
 h2 a.site:hover,h1 a.site:hover{color:var(--good);}
 h2 a.site.visited,h1 a.site.visited{color:var(--visited);}
-.starcell{width:20px;text-align:center;cursor:pointer;}
+.starcell,.dislikecell{width:20px;text-align:center;cursor:pointer;}
 .star{color:var(--line);font-size:14px;}
 .star.on{color:var(--warn);}
 .starcell:hover .star{color:var(--warn);opacity:.6;}
 .starcell:hover .star.on{opacity:1;}
+.thumb{color:var(--line);font-size:13px;}
+.thumb.on{color:var(--bad);}
+.dislikecell:hover .thumb{color:var(--bad);opacity:.6;}
+.dislikecell:hover .thumb.on{opacity:1;}
 .favtoggle.on{border-color:var(--warn);color:var(--warn);}
 .tsearch{font-size:13px;padding:4px 10px;border-radius:8px;border:0.5px solid var(--line);background:var(--card);color:var(--ink);min-width:160px;}
 .tsearch:focus{outline:none;border-color:var(--good);}
@@ -569,7 +573,7 @@ h2 a.site.visited,h1 a.site.visited{color:var(--visited);}
 </div>
 <script>
 const DATA = __DATA__;
-// Per-company triage state (starred / visited-site / visited-detail), loaded once from
+// Per-company triage state (liked / disliked / visited-site / visited-detail), loaded once from
 // var/triage.db via the backend. Keyed by eid so it survives company-name changes.
 let TRIAGE={};
 let favoritesOnly=false;
@@ -579,7 +583,7 @@ async function loadTriage(){
   catch(e){ TRIAGE={}; }  // plain http.server (no backend) — triage just no-ops
   route();  // re-render whichever view is active now that triage state is in
 }
-function triageOf(eid){ return TRIAGE[eid]||{starred:false,visited_site:false,visited_detail:false}; }
+function triageOf(eid){ return TRIAGE[eid]||{starred:false,disliked:false,visited_site:false,visited_detail:false}; }
 async function persistTriage(eid,field,value){
   TRIAGE[eid]={...triageOf(eid),[field]:value};
   try{
@@ -587,10 +591,20 @@ async function persistTriage(eid,field,value){
       body:JSON.stringify({eid,field,value})});
   }catch(e){ /* no backend — state still reflected client-side for this session */ }
 }
-function toggleStar(eid,evt){
+// liked/disliked are mutually exclusive (thumbs up XOR thumbs down) — setting one clears the other.
+function toggleLike(eid,evt){
   evt.stopPropagation();  // don't also trigger the row's pick()
-  persistTriage(eid,"starred",!triageOf(eid).starred);
+  const next=!triageOf(eid).starred;
+  persistTriage(eid,"starred",next);
+  if(next) persistTriage(eid,"disliked",false);
   render();  // table-only toggle — safe to re-render the table immediately
+}
+function toggleDislike(eid,evt){
+  evt.stopPropagation();
+  const next=!triageOf(eid).disliked;
+  persistTriage(eid,"disliked",next);
+  if(next) persistTriage(eid,"starred",false);
+  render();
 }
 function markVisited(eid,field){
   // Fired from links that navigate away (new tab or #company= hash) — don't force a
@@ -670,9 +684,9 @@ function verdictRank(r){const v=verdict(r)[0];return _VRANK[v]??3;}
 // sort by it, click again to flip. sortField null = not sortable (verdict is derived). defaultDir
 // is the natural first click: -1 ascending (names A-Z), +1 descending (higher-is-better metrics).
 const COLS=[
-  ["★","",0],["company","name",-1],["avg","published",1],["gd delta","gd_delta",1],["rec","recommend",1],
+  ["company","name",-1],["avg","published",1],["gd delta","gd_delta",1],["rec","recommend",1],
   ["leaver-gap","leaver_gap",1],["trajectory","trajectory",1],
-  ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict","verdict",1],
+  ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict","verdict",1],["","",0],["","",0],
 ];
 let sortKey="leaver_gap", sortDir=1, selected=null;
 const byName = name => DATA.find(x=>x.name===name);
@@ -743,7 +757,7 @@ function renderTable(){
 <div class="bar">
   <span class="hint">click a column header to sort</span>
   <input class="tsearch" type="search" placeholder="search keywords…" value="${esc(tableSearch)}" oninput="onTableSearchInput(this.value)">
-  <button class="favtoggle${favoritesOnly?' on':''}" onclick="toggleFavoritesOnly()">★ favorites only</button>
+  <button class="favtoggle${favoritesOnly?' on':''}" onclick="toggleFavoritesOnly()">★ liked only</button>
   <span style="margin-left:auto" id="count"></span>
 </div>
 <div class="layout">
@@ -760,12 +774,13 @@ function renderTable(){
   document.getElementById("tbody").innerHTML=rs.map((r,i)=>{
     const [vl,vc]=verdict(r);
     const vcell=vl?`<span class="pill ${vc}">${vl}</span>`:'<span style="color:var(--mut)">clean</span>';
-    const starred=triageOf(r.eid).starred;
+    const {starred,disliked}=triageOf(r.eid);
     return `<tr class="row ${selected===r.name?'sel':''}" onclick="pick('${encodeURIComponent(r.name)}')">
-      <td class="starcell" onclick="toggleStar('${r.eid}',event)"><span class="star${starred?' on':''}">★</span></td>
       <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${gdDelta(r)}</td><td>${fmtPct(r.recommend)}</td>
       <td>${tdGap(r.leaver_gap)}</td><td>${tdTraj(r)}</td>
-      <td>${r.keywords_green??"—"}/10</td><td>${tdHire(r)}</td><td>${vcell}</td></tr>`;
+      <td>${r.keywords_green??"—"}/10</td><td>${tdHire(r)}</td><td>${vcell}</td>
+      <td class="starcell" onclick="toggleLike('${r.eid}',event)"><span class="star${starred?' on':''}">★</span></td>
+      <td class="dislikecell" onclick="toggleDislike('${r.eid}',event)"><span class="thumb${disliked?' on':''}">✕</span></td></tr>`;
   }).join("");
 }
 function render(){ renderTable(); }
