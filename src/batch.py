@@ -307,9 +307,10 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "low_confidence": n.get("lowConfidence", False),  # < analyze.MIN_REVIEWS — scores are noisy
         "avg": a["averageRating"],
         "published": a.get("publishedRating"),  # Glassdoor's own number — the filter gate
-        # raw histogram mean minus published composite; positive = Glassdoor under-rates it.
+        # published composite minus raw histogram mean; positive = Glassdoor rates it HIGHER than
+        # our computed average, negative = Glassdoor rates it LOWER. Computed avg is the reference.
         # Precomputed here so the table can sort by it (the JS gdDelta() only formats the cell).
-        "gd_delta": (round(a["averageRating"] - a["publishedRating"], 2)
+        "gd_delta": (round(a["publishedRating"] - a["averageRating"], 2)
                      if a["averageRating"] is not None and a.get("publishedRating") is not None else None),
         "recommend": c.get("recommendPositive"),
         "ceo": c.get("ceoApprove"),
@@ -598,13 +599,14 @@ function markVisited(eid,field){
 }
 const fmtPct = v => v==null?"—":Math.round(v*100)+"%";
 const fmtNum = v => v==null?"—":(+v).toFixed(2);
-// raw histogram mean minus Glassdoor's published composite. Positive = Glassdoor UNDER-rates this
-// company vs its own reviews (the gem this filter hunts); colored green up / red down.
+// Glassdoor's published composite minus our computed average. Positive = Glassdoor rates it
+// HIGHER than its own reviews compute to; negative = Glassdoor UNDER-rates it (the gem this
+// filter hunts, shown green). Computed avg is the reference point, not Glassdoor.
 function gdDelta(r){
   if(r.avg==null||r.published==null) return '<span class="mut">—</span>';
-  const d=r.avg-r.published, s=(d>0?"+":"")+d.toFixed(2);
-  const c=d>=0.15?"g":d<=-0.15?"b":"";
-  return `<span class="${c}" title="avg ${r.avg} − Glassdoor ${r.published}">${s}</span>`;
+  const d=r.published-r.avg, s=(d>0?"+":"")+d.toFixed(2);
+  const c=d<=-0.15?"g":d>=0.15?"b":"";
+  return `<span class="${c}" title="Glassdoor ${r.published} − avg ${r.avg}">${s}</span>`;
 }
 const esc = s => (""+s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 // Best link for a company name to point at: its real site (Glassdoor's own record) first,
@@ -706,13 +708,13 @@ function headerSort(key){
 }
 // gap = ex - current (higher/closer-to-0 = leavers stayed warm = good; very negative = propped)
 function tdGap(v){if(v==null)return "—";const c=v>-1.0?"g":v<-1.5?"b":"";return `<span class="${c}">${fmtNum(v)}</span>`;}
-// Lead with Glassdoor's published rating (the filter gate); when the Winnow recompute over the
-// recent window diverges (capped companies), show it small alongside — that gap IS the signal.
+// Lead with Winnow's own computed average (the real signal); when Glassdoor's published rating
+// diverges (capped companies), show it small alongside — that gap IS the signal.
 function tdAvg(r){
   const p=r.published, w=r.avg;
-  if(p==null) return w==null?"—":(""+w);
-  if(w!=null && w!==p) return `${p} <span class="mut" title="Winnow recompute over recent window">(${w})</span>`;
-  return ""+p;
+  if(w==null) return p==null?"—":(""+p);
+  if(p!=null && p!==w) return `${w} <span class="mut" title="Glassdoor's own published rating">(${p})</span>`;
+  return ""+w;
 }
 function tdTraj(r){
   const t=r.trajectory;
