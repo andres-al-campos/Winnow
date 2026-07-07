@@ -443,10 +443,12 @@ h2 a.site.visited,h1 a.site.visited{color:var(--visited);}
 .star.on{color:var(--warn);}
 .starcell:hover .star{color:var(--warn);opacity:.6;}
 .starcell:hover .star.on{opacity:1;}
-.thumb{color:var(--line);font-size:13px;}
-.thumb.on{color:var(--bad);}
-.dislikecell:hover .thumb{color:var(--bad);opacity:.6;}
+.thumb{font-size:13px;filter:grayscale(1);opacity:.35;}
+.thumb.on{filter:none;opacity:1;}
+.dislikecell:hover .thumb{opacity:.7;}
 .dislikecell:hover .thumb.on{opacity:1;}
+tr.row.disliked{opacity:.45;}
+tr.row.disliked:hover{opacity:.7;}
 .favtoggle.on{border-color:var(--warn);color:var(--warn);}
 .tsearch{font-size:13px;padding:4px 10px;border-radius:8px;border:0.5px solid var(--line);background:var(--card);color:var(--ink);min-width:160px;}
 .tsearch:focus{outline:none;border-color:var(--good);}
@@ -775,12 +777,12 @@ function renderTable(){
     const [vl,vc]=verdict(r);
     const vcell=vl?`<span class="pill ${vc}">${vl}</span>`:'<span style="color:var(--mut)">clean</span>';
     const {liked,disliked}=triageOf(r.eid);
-    return `<tr class="row ${selected===r.name?'sel':''}" onclick="pick('${encodeURIComponent(r.name)}')">
+    return `<tr class="row ${selected===r.name?'sel':''}${disliked?' disliked':''}" onclick="pick('${encodeURIComponent(r.name)}')">
       <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${gdDelta(r)}</td><td>${fmtPct(r.recommend)}</td>
       <td>${tdGap(r.leaver_gap)}</td><td>${tdTraj(r)}</td>
       <td>${r.keywords_green??"—"}/10</td><td>${tdHire(r)}</td><td>${vcell}</td>
-      <td class="starcell" onclick="toggleLike('${r.eid}',event)"><span class="star${liked?' on':''}">★</span></td>
-      <td class="dislikecell" onclick="toggleDislike('${r.eid}',event)"><span class="thumb${disliked?' on':''}">✕</span></td></tr>`;
+      <td class="starcell" onclick="toggleLike('${r.eid}',event)" title="${liked?'liked':'mark as liked'}"><span class="star${liked?' on':''}">★</span></td>
+      <td class="dislikecell" onclick="toggleDislike('${r.eid}',event)" title="${disliked?'disliked':'mark as disliked'}"><span class="thumb${disliked?' on':''}">👎</span></td></tr>`;
   }).join("");
 }
 function render(){ renderTable(); }
