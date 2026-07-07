@@ -665,7 +665,7 @@ function trustVerdict(r){
 const arrow = t => t==null?"":t>0.15?"↑↑":t>0?"↑":t<-0.15?"↓↓":"↓";
 const hiringRel = r => (r.hire_core||0)+(r.hire_adjacent||0);   // total roles I'd take, right now
 function verdict(r){
-  if(r.spread!=null&&r.spread>0.15) return ["incoherent","wp"];
+  if(r.spread!=null&&r.spread>0.15) return ["mixed","wp"];
   // only flag sliding when the decline is statistically real
   if(r.traj_sig&&r.trajectory!=null&&r.trajectory<-0.10) return ["sliding","bp"];
   if(r.leaver_gap!=null&&r.leaver_gap<-1.5) return ["propped","bp"];
@@ -673,22 +673,22 @@ function verdict(r){
   // r.avg is the RAW histogram mean, which runs ~0.15 below Glassdoor's published composite in
   // this corpus (the weighting inflates). 4.25 raw ≈ the old published-4.4 bar (~top quartile).
   const great=r.avg>=4.25&&r.recommend>=0.85&&(r.leaver_gap==null||r.leaver_gap>-1.0)&&r.keywords_green>=8;
-  if(great&&r.hire_core>0) return ["★ apply now","gp"];
+  if(great&&r.hire_core>0) return ["★ apply","gp"];
   if(great) return ["outlier","gp"];
   if(r.hire_core>0) return ["hiring","gp"];
   return ["",""];
 }
 // Numeric rank for sorting the verdict column: best (apply now) high, worst (propped) low, so a
 // descending sort leads with the companies worth acting on. Derived from verdict()'s label.
-const _VRANK={"★ apply now":6,"outlier":5,"hiring":4,"":3,"incoherent":2,"sliding":1,"propped":0};
+const _VRANK={"★ apply":6,"outlier":5,"hiring":4,"":3,"mixed":2,"sliding":1,"propped":0};
 function verdictRank(r){const v=verdict(r)[0];return _VRANK[v]??3;}
 // Each column: [display label, sortField, defaultDir]. The header IS the sort control — click to
 // sort by it, click again to flip. sortField null = not sortable (verdict is derived). defaultDir
 // is the natural first click: -1 ascending (names A-Z), +1 descending (higher-is-better metrics).
 const COLS=[
-  ["company","name",-1],["avg","published",1],["gd delta","gd_delta",1],["rec","recommend",1],
+  ["company","name",-1],["avg","avg",1],["gd delta","gd_delta",1],["rec","recommend",1],
   ["leaver-gap","leaver_gap",1],["trajectory","trajectory",1],
-  ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict","verdict",1],["","",0],["","",0],
+  ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict","verdict",1],["★","",0],["👎","",0],
 ];
 let sortKey="leaver_gap", sortDir=1, selected=null;
 const byName = name => DATA.find(x=>x.name===name);
