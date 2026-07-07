@@ -583,7 +583,7 @@ async function loadTriage(){
   catch(e){ TRIAGE={}; }  // plain http.server (no backend) — triage just no-ops
   route();  // re-render whichever view is active now that triage state is in
 }
-function triageOf(eid){ return TRIAGE[eid]||{starred:false,disliked:false,visited_site:false,visited_detail:false}; }
+function triageOf(eid){ return TRIAGE[eid]||{liked:false,disliked:false,visited_site:false,visited_detail:false}; }
 async function persistTriage(eid,field,value){
   TRIAGE[eid]={...triageOf(eid),[field]:value};
   try{
@@ -594,8 +594,8 @@ async function persistTriage(eid,field,value){
 // liked/disliked are mutually exclusive (thumbs up XOR thumbs down) — setting one clears the other.
 function toggleLike(eid,evt){
   evt.stopPropagation();  // don't also trigger the row's pick()
-  const next=!triageOf(eid).starred;
-  persistTriage(eid,"starred",next);
+  const next=!triageOf(eid).liked;
+  persistTriage(eid,"liked",next);
   if(next) persistTriage(eid,"disliked",false);
   render();  // table-only toggle — safe to re-render the table immediately
 }
@@ -603,7 +603,7 @@ function toggleDislike(eid,evt){
   evt.stopPropagation();
   const next=!triageOf(eid).disliked;
   persistTriage(eid,"disliked",next);
-  if(next) persistTriage(eid,"starred",false);
+  if(next) persistTriage(eid,"liked",false);
   render();
 }
 function markVisited(eid,field){
@@ -700,7 +700,7 @@ function cmp(a,b,key){
 }
 function sorted(){
   let rs=[...DATA];
-  if(favoritesOnly) rs=rs.filter(r=>triageOf(r.eid).starred);
+  if(favoritesOnly) rs=rs.filter(r=>triageOf(r.eid).liked);
   if(tableSearch) rs=rs.filter(r=>(r.keywords||[]).some(k=>k.term.toLowerCase().includes(tableSearch)));
   if(sortKey==="verdict"){
     // verdict is derived, not a stored field — sort by its rank (apply-now high, propped low)
@@ -774,12 +774,12 @@ function renderTable(){
   document.getElementById("tbody").innerHTML=rs.map((r,i)=>{
     const [vl,vc]=verdict(r);
     const vcell=vl?`<span class="pill ${vc}">${vl}</span>`:'<span style="color:var(--mut)">clean</span>';
-    const {starred,disliked}=triageOf(r.eid);
+    const {liked,disliked}=triageOf(r.eid);
     return `<tr class="row ${selected===r.name?'sel':''}" onclick="pick('${encodeURIComponent(r.name)}')">
       <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${gdDelta(r)}</td><td>${fmtPct(r.recommend)}</td>
       <td>${tdGap(r.leaver_gap)}</td><td>${tdTraj(r)}</td>
       <td>${r.keywords_green??"—"}/10</td><td>${tdHire(r)}</td><td>${vcell}</td>
-      <td class="starcell" onclick="toggleLike('${r.eid}',event)"><span class="star${starred?' on':''}">★</span></td>
+      <td class="starcell" onclick="toggleLike('${r.eid}',event)"><span class="star${liked?' on':''}">★</span></td>
       <td class="dislikecell" onclick="toggleDislike('${r.eid}',event)"><span class="thumb${disliked?' on':''}">✕</span></td></tr>`;
   }).join("");
 }

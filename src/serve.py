@@ -4,7 +4,7 @@
 Drop-in replacement for `python3 -m http.server` — serves the repo root exactly
 the same way, but adds:
   GET  /search?eid=<employer_id>&q=<query>   FTS5 review search (var/reviews.db)
-  GET  /triage                               full {eid: {starred, disliked,
+  GET  /triage                               full {eid: {liked, disliked,
                                                visited_site, visited_detail}} map
                                                (var/triage.db)
   POST /triage  {eid, field, value}          upsert one triage field
@@ -22,12 +22,12 @@ from urllib.parse import parse_qs, urlparse
 
 DB_PATH = Path("var") / "reviews.db"
 TRIAGE_DB_PATH = Path("var") / "triage.db"
-TRIAGE_FIELDS = {"starred", "disliked", "visited_site", "visited_detail"}
+TRIAGE_FIELDS = {"liked", "disliked", "visited_site", "visited_detail"}
 
 TRIAGE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS triage (
   employer_id     TEXT PRIMARY KEY,
-  starred         INTEGER NOT NULL DEFAULT 0,
+  liked           INTEGER NOT NULL DEFAULT 0,
   disliked        INTEGER NOT NULL DEFAULT 0,
   visited_site    INTEGER NOT NULL DEFAULT 0,
   visited_detail  INTEGER NOT NULL DEFAULT 0
@@ -38,8 +38,12 @@ CREATE TABLE IF NOT EXISTS triage (
 def _ensure_schema(con: sqlite3.Connection) -> None:
     con.executescript(TRIAGE_SCHEMA)
     # CREATE TABLE IF NOT EXISTS is a no-op against a pre-existing table from an older
-    # schema version — patch in columns added since (e.g. `disliked`) so old DBs keep working.
+    # schema version — patch in columns added/renamed since so old DBs keep working.
     cols = {row[1] for row in con.execute("PRAGMA table_info(triage)")}
+    if "starred" in cols and "liked" not in cols:
+        con.execute("ALTER TABLE triage RENAME COLUMN starred TO liked")
+        cols.discard("starred")
+        cols.add("liked")
     if "disliked" not in cols:
         con.execute("ALTER TABLE triage ADD COLUMN disliked INTEGER NOT NULL DEFAULT 0")
 
@@ -50,10 +54,10 @@ def triage_all() -> dict:
     con = sqlite3.connect(TRIAGE_DB_PATH)
     try:
         _ensure_schema(con)
-        cur = con.execute("SELECT employer_id, starred, disliked, visited_site, visited_detail FROM triage")
+        cur = con.execute("SELECT employer_id, liked, disliked, visited_site, visited_detail FROM triage")
         return {
-            eid: {"starred": bool(s), "disliked": bool(d), "visited_site": bool(vs), "visited_detail": bool(vd)}
-            for eid, s, d, vs, vd in cur.fetchall()
+            eid: {"liked": bool(li), "disliked": bool(d), "visited_site": bool(vs), "visited_detail": bool(vd)}
+            for eid, li, d, vs, vd in cur.fetchall()
         }
     finally:
         con.close()
