@@ -1224,9 +1224,9 @@ function renderReviews(eid){
     const bh=k.backhanded?`<span class="kwbh" title="Praised-review reviewers still file this under Cons — a backhanded topic">†</span>`:"";
     return `<span class="kw ${c}${on?' on':''}" onclick="setKeywordFilter('${eid}','${esc(k.term).replace(/'/g,"\\\\'")}')">${k.term}${pct}${bh}</span>`;
   }).join("");
-  const kwNote=`<div class="kwnote">% = share of mentions in the <b>Pros</b> box (vs Cons) — the reviewer's own good/bad verdict on the topic. `+
-    `<span class="gp">green</span> ≥60% pros · <span class="np">grey</span> 40–60% (mixed) · <span class="bp">red</span> ≤40%. `+
-    `<span class="kwbh">†</span> = green by star rating but filed under Cons (backhanded).</div>`;
+  const kwNote=`<div class="kwnote">% = mentions in <b>Pros</b> vs Cons · `+
+    `<span class="gp">green</span> ≥60% · <span class="np">grey</span> 40–60% · <span class="bp">red</span> ≤40% · `+
+    `<span class="kwbh">†</span> backhanded (green by star, filed under Cons)</div>`;
   const countNote=(reviewFilter!=null||keywordFilter||searchMatchIds)?`<span class="rcount">${filtered.length} <span class="mut" style="font-weight:400">of ${all.length}</span></span>`:"";
   const hlTerm=keywordFilter||searchTerm;
   const rows=list.map(rv=>{

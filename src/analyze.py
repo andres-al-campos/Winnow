@@ -777,12 +777,16 @@ def _terms(text: str) -> set[str]:
 
 
 def _review_terms(r: dict) -> set[str]:
-    """Salient terms for one review, extracted PER FIELD (pros / cons / summary / advice) and
-    unioned. Never over the concatenated review text — otherwise a bigram forms across a field
-    boundary (last word of pros + first word of cons), which is a phrase that appears in NO single
-    field, so the dashboard's per-field substring search finds 0 reviews when you click it."""
+    """Salient terms for one review, extracted PER FIELD (pros / cons / summary) and unioned. Never
+    over the concatenated review text — otherwise a bigram forms across a field boundary (last word
+    of pros + first word of cons), a phrase that appears in NO single field, so the dashboard's
+    per-field substring search finds 0 reviews when you click it.
+
+    Advice-to-management is deliberately excluded: the dashboard neither displays nor searches that
+    field, so a keyword drawn only from advice is a phantom chip — it matches 0 reviews on click and
+    has no pros/cons box to color it. Keep extraction to the three fields the browser actually shows."""
     terms: set[str] = set()
-    for field in ("pros", "cons", "summary", "advice"):
+    for field in ("pros", "cons", "summary"):
         val = r.get(field)
         if val:
             terms |= _terms(val)
@@ -930,7 +934,7 @@ def keyword_axis(reviews, idf: dict | None = None, company_name: str | None = No
     # bigram "world knowledge") can produce a non-literal pair; this drops those. Built once.
     haystack = "\n".join(
         (r.get(fld) or "").lower()
-        for r in reviews for fld in ("pros", "cons", "summary", "advice")
+        for r in reviews for fld in ("pros", "cons", "summary")
     )
 
     def _findable(term: str) -> bool:
