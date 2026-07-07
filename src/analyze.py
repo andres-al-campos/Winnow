@@ -961,16 +961,29 @@ def keyword_axis(reviews, idf: dict | None = None, company_name: str | None = No
         first} and dedup against each other."""
         return {_stem(w) for w in re.split(r"[\s\-]+", term) if w}
 
+    def _canon(term: str) -> str:
+        """A spelling-variant key: hyphens DELETED (not spaced), words stemmed, joined. Collapses
+        'e-commerce'/'ecommerce' and 'full-time'/'fulltime' — the hyphen-as-nothing case that the
+        space-splitting _stems can't see (it splits 'e-commerce' into {e, commerce}, which doesn't
+        subset-match the single word {ecommerce})."""
+        return "".join(_stem(w) for w in re.split(r"[\s\-]+", term) if w)
+
     chosen: list[str] = []
     taken_words: set[str] = set()   # stems already represented, so plural/hyphen twins don't double up
+    taken_canon: set[str] = set()   # canonical spelling keys already picked, so ecommerce/e-commerce don't double up
     for term, _s in scored:
         stems = _stems(term)
         # skip if every (stemmed) word in this term is already represented by an earlier, higher-
-        # salience pick — covers plural twins, hyphen variants, and bigram/unigram overlaps.
+        # salience pick — covers plural twins, hyphen-as-space variants, and bigram/unigram overlaps.
         if stems and stems <= taken_words:
+            continue
+        # skip a pure spelling twin of an earlier pick (hyphen deleted rather than spaced).
+        canon = _canon(term)
+        if canon and canon in taken_canon:
             continue
         chosen.append(term)
         taken_words.update(stems)
+        taken_canon.add(canon)
         if len(chosen) >= TOP_KEYWORDS:
             break
 
