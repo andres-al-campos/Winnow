@@ -1221,12 +1221,12 @@ function renderReviews(eid){
     // pct = share of this word's mentions typed in the Pros box (vs Cons). The reviewer's own
     // good/bad verdict on the topic. null = only appeared in summaries, no pros/cons box.
     const pct=(k.prosShare==null)?"":`<span class="kwpct">${Math.round(k.prosShare*100)}%</span>`;
-    const bh=k.backhanded?`<span class="kwbh" title="Praised-review reviewers still file this under Cons — a backhanded topic">†</span>`:"";
+    const bh=k.backhanded?`<span class="kwbh" title="Mentioned mostly in high-star reviews, but those reviewers still filed it under Cons — they like the company and still call this a downside.">†</span>`:"";
     return `<span class="kw ${c}${on?' on':''}" onclick="setKeywordFilter('${eid}','${esc(k.term).replace(/'/g,"\\\\'")}')">${k.term}${pct}${bh}</span>`;
   }).join("");
   const kwNote=`<div class="kwnote">% = mentions in <b>Pros</b> vs Cons · `+
     `<span class="gp">green</span> ≥60% · <span class="np">grey</span> 40–60% · <span class="bp">red</span> ≤40% · `+
-    `<span class="kwbh">†</span> backhanded (green by star, filed under Cons)</div>`;
+    `<span class="kwbh">†</span> liked overall, still filed under Cons</div>`;
   const countNote=(reviewFilter!=null||keywordFilter||searchMatchIds)?`<span class="rcount">${filtered.length} <span class="mut" style="font-weight:400">of ${all.length}</span></span>`:"";
   const hlTerm=keywordFilter||searchTerm;
   const rows=list.map(rv=>{

@@ -968,24 +968,43 @@ def keyword_axis(reviews, idf: dict | None = None, company_name: str | None = No
         subset-match the single word {ecommerce})."""
         return "".join(_stem(w) for w in re.split(r"[\s\-]+", term) if w)
 
-    chosen: list[str] = []
-    taken_words: set[str] = set()   # stems already represented, so plural/hyphen twins don't double up
-    taken_canon: set[str] = set()   # canonical spelling keys already picked, so ecommerce/e-commerce don't double up
-    for term, _s in scored:
-        stems = _stems(term)
-        # skip if every (stemmed) word in this term is already represented by an earlier, higher-
-        # salience pick — covers plural twins, hyphen-as-space variants, and bigram/unigram overlaps.
-        if stems and stems <= taken_words:
-            continue
-        # skip a pure spelling twin of an earlier pick (hyphen deleted rather than spaced).
-        canon = _canon(term)
-        if canon and canon in taken_canon:
-            continue
-        chosen.append(term)
-        taken_words.update(stems)
-        taken_canon.add(canon)
-        if len(chosen) >= TOP_KEYWORDS:
-            break
+    # Drop a bare unigram when one of its own bigrams also makes the cut: 'pizza' next to 'free
+    # pizza', 'commission' next to 'commission structure', 'wellness' next to 'employee wellness'.
+    # The bigram is strictly more specific — it says the actual thing people mean — so the standalone
+    # unigram is a redundant, vaguer twin. This only ever removes the unigram; it never merges two
+    # bigrams, so distinct topics that happen to share a word ('employee wellness' vs 'wellness
+    # industry') both survive. The freed slot goes to the next-ranked term, so the list stays full
+    # and surfaces more of what reviewers actually say instead of the same topic twice.
+    #
+    # Done in two passes: first pick the top-N under the existing dedup, THEN drop any unigram whose
+    # bigram is in that set and backfill from the remaining ranked candidates. (One pass can't do it
+    # — the bigram may rank below the unigram, so we don't know to drop the unigram until both are in.)
+    def _run_dedup(limit: int) -> list[str]:
+        picked: list[str] = []
+        taken_words: set[str] = set()   # stems already represented, so plural/hyphen twins don't double up
+        taken_canon: set[str] = set()   # canonical spelling keys, so ecommerce/e-commerce don't double up
+        for term, _s in scored:
+            stems = _stems(term)
+            # skip if every (stemmed) word is already represented by an earlier, higher-salience pick
+            # — covers plural twins, hyphen-as-space variants, and bigram/unigram overlaps.
+            if stems and stems <= taken_words:
+                continue
+            # skip a pure spelling twin of an earlier pick (hyphen deleted rather than spaced).
+            canon = _canon(term)
+            if canon and canon in taken_canon:
+                continue
+            picked.append(term)
+            taken_words.update(stems)
+            taken_canon.add(canon)
+            if len(picked) >= limit:
+                break
+        return picked
+
+    # Pull a wider slate, drop redundant bare unigrams, keep the first TOP_KEYWORDS survivors. The
+    # slate is oversized so backfill has candidates to promote into the freed slots.
+    slate = _run_dedup(TOP_KEYWORDS * 3)
+    bigram_heads = {w for t in slate if " " in t for w in t.split()}
+    chosen = [t for t in slate if not (" " not in t and t in bigram_heads)][:TOP_KEYWORDS]
 
     top = []
     green = red = neutral = 0
