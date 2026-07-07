@@ -555,6 +555,7 @@ h2 a.site.visited,h1 a.site.visited{color:var(--visited);}
 .review:first-child{border-top:0;}
 .review .meta{font-size:12px;color:var(--mut);margin-bottom:6px;display:flex;gap:8px;align-items:center;}
 .review .stars{color:var(--warn);font-weight:500;}
+.review .date{color:var(--ink);font-weight:500;}
 .review .txt{font-size:13px;line-height:1.6;}
 .review .txt b{font-weight:500;}
 .review .txt mark{background:var(--warnbg);color:var(--ink);border-radius:3px;padding:0 2px;font-weight:600;}
@@ -1158,6 +1159,20 @@ async function runReviewSearch(eid){
   reviewShown=100;
   renderReviews(eid);
 }
+// "YYYY-MM-DD" -> "YYYY-MM-DD (3 months ago)" — coarse buckets (days/months/years), no
+// need for anything finer since reviews aren't time-sensitive at the day level past ~a month.
+function fmtAge(dateStr){
+  if(!dateStr) return "";
+  const then=new Date(dateStr+"T00:00:00Z"), now=new Date();
+  const days=Math.round((now-then)/86400000);
+  if(days<0) return dateStr;
+  let age;
+  if(days<1) age="today";
+  else if(days<31) age=`${days} day${days===1?"":"s"} ago`;
+  else if(days<365) { const m=Math.round(days/30.44); age=`${m} month${m===1?"":"s"} ago`; }
+  else { const y=Math.round(days/365.25*10)/10; age=`${y} year${y===1?"":"s"} ago`; }
+  return `${dateStr} (${age})`;
+}
 function markKeyword(text,term){
   if(!term) return esc(text);
   const t=esc(text);
@@ -1184,13 +1199,13 @@ function renderReviews(eid){
   const countNote=(reviewFilter!=null||keywordFilter||searchMatchIds)?`<span class="rcount">${filtered.length} <span class="mut" style="font-weight:400">of ${all.length}</span></span>`:"";
   const hlTerm=keywordFilter||searchTerm;
   const rows=list.map(rv=>{
-    const date=rv.date||"";
+    const date=fmtAge(rv.date);
     const status=rv.isCurrentJob?"current":"former";
     const title=esc(rv.jobTitle||"");
     const txt=[rv.summary?`<b>${markKeyword(rv.summary,hlTerm)}</b>`:"",
                rv.pros?`<div class="pos">+ ${markKeyword(rv.pros,hlTerm)}</div>`:"",
                rv.cons?`<div class="neg">− ${markKeyword(rv.cons,hlTerm)}</div>`:""].filter(Boolean).join("");
-    return `<div class="review"><div class="meta"><span class="stars">${rv.ratingOverall}★</span><span>${date}</span><span>${status}</span><span>${title}</span></div><div class="txt">${txt}</div></div>`;
+    return `<div class="review"><div class="meta"><span class="stars">${rv.ratingOverall}★</span><span class="date">${date}</span><span>${status}</span><span>${title}</span></div><div class="txt">${txt}</div></div>`;
   }).join("") || '<div class="empty">No reviews in this filter.</div>';
   const more=filtered.length>list.length
     ?`<button class="loadmore" onclick="reviewShown+=100;renderReviews('${eid}')">load more (${list.length} of ${filtered.length})</button>`:"";
