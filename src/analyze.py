@@ -975,21 +975,34 @@ def keyword_axis(reviews, idf: dict | None = None, company_name: str | None = No
     for term in chosen:
         h, l = hi[term], lo[term]
         n = h + l
-        share = h / n if n else 0.0
-        if share > 0.5 + KEYWORD_MARGIN:
+        star_share = h / n if n else 0.0     # share from 4-5★ reviews (the STAR axis)
+        # box-share: of the times the term is typed, what fraction land in the Pros box vs Cons.
+        # This is the reviewer EXPLICITLY sorting the topic into good/bad — the primary signal for
+        # "is this topic a reason it's a good or bad place to work". Less halo-contaminated than the
+        # star axis (a happy reviewer's gripe still reads 4-5★, but they still type it under Cons).
+        pc = in_pros[term] + in_cons[term]
+        pros_share = in_pros[term] / pc if pc else None
+
+        # Color by the BOX axis (pros-share). Grey 40-60% = genuinely split (also where pros_share
+        # is unknown, i.e. the term only appeared in summaries, not the pros/cons boxes).
+        if pros_share is None:
+            color = "neutral"; neutral += 1
+        elif pros_share >= 0.60:
             color = "green"; green += 1
-        elif share < 0.5 - KEYWORD_MARGIN:
+        elif pros_share <= 0.40:
             color = "red"; red += 1
         else:
             color = "neutral"; neutral += 1
-        # box-share: where the term is voiced (pros vs cons). Usually tracks the
-        # star color; a DIVERGENCE (red by star, high pros-share) is a backhanded
-        # topic — only the unhappy bother to mention it, even approvingly.
-        pc = in_pros[term] + in_cons[term]
-        pros_share = round(in_pros[term] / pc, 3) if pc else None
+
+        # star-axis color, kept for the divergence tell: green-by-star + red-by-box = a backhanded
+        # topic (praised-review reviewers still file it as a con).
+        star_color = ("green" if star_share > 0.5 + KEYWORD_MARGIN
+                      else "red" if star_share < 0.5 - KEYWORD_MARGIN else "neutral")
         top.append({"term": term, "reviews": n, "hi": h, "lo": l,
-                    "greenShare": round(share, 3), "color": color,
-                    "prosShare": pros_share})
+                    "greenShare": round(star_share, 3), "starColor": star_color,
+                    "prosShare": round(pros_share, 3) if pros_share is not None else None,
+                    "color": color,
+                    "backhanded": star_color == "green" and color == "red"})
 
     colored = green + red
     return {
@@ -1150,7 +1163,10 @@ def _fmt(x, pct=False, dash="—"):
 HIGH_AVG = 4.4       # the magical-outlier average floor
 HIGH_RECOMMEND = 0.85  # a genuine outlier carries the side-channels with the star
 WIDE_SPREAD = 0.15   # gap between recommend/CEO/outlook that trips the incoherence flag
-GREEN_OUTLIER = 8    # keyword composite (of 10) a real outlier clears
+GREEN_OUTLIER = 7    # keyword composite (of 10) a real outlier clears. Re-tuned 8->7 when keyword
+                     # color switched from the star axis to the pros/cons BOX axis (stricter — a
+                     # topic must be filed as a pro, not just appear in a happy review). Box median
+                     # is 6/10 vs star's 7/10; 7 keeps 'great' at ~36% of the corpus, not 18%.
 
 
 def _verdict(avg, recommend, spread, green, low_conf):
@@ -1189,7 +1205,7 @@ def report(a: dict) -> str:
     L.append("")
     L.append(f"  ★ avg rating        {_fmt(a['averageRating'])}      (higher = better){verdict}")
     L.append(f"  👍 recommend         {_fmt(rec, pct=True)}     (would-recommend rate; spread {_fmt(spread, pct=True)} between the 3 dials)")
-    L.append(f"  🟢 keywords          {k['compositeGreen']} green     (salient topics colored by reviewer star)")
+    L.append(f"  🟢 keywords          {k['compositeGreen']} green     (salient topics colored by pros/cons box share)")
 
     # TRUST LINE — can I believe this average? The cohort signals on 100%-coverage
     # fields: what leavers say vs current staff, and which way the rating is moving.
@@ -1258,7 +1274,7 @@ def report(a: dict) -> str:
 
     k = a["keywords"]
     L.append("")
-    L.append(f"  KEYWORD SENTIMENT {k['compositeGreen']} green   (salient topics, colored by reviewer star)")
+    L.append(f"  KEYWORD SENTIMENT {k['compositeGreen']} green   (salient topics, colored by pros/cons box share)")
     for t in k["top"]:
         mark = {"green": "●", "red": "●", "neutral": "○"}[t["color"]]
         L.append(f"    {mark} {t['term']:16s} {_fmt(t['greenShare'], pct=True):>4}  "

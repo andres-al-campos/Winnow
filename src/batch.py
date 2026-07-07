@@ -317,7 +317,8 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "outlook": c.get("outlookPositive"),
         "spread": c.get("spread"),
         "keywords_green": k.get("green"),
-        "keywords": [{"term": t["term"], "color": t["color"]} for t in (k.get("top") or [])],
+        "keywords": [{"term": t["term"], "color": t["color"], "prosShare": t.get("prosShare"),
+                      "backhanded": t.get("backhanded")} for t in (k.get("top") or [])],
         "leaver_avg": lg.get("exAvg"),
         "current_avg": lg.get("currentAvg"),
         "leaver_gap": lg.get("gap"),
@@ -557,6 +558,12 @@ tr.row.disliked:hover{opacity:.7;}
 .kwfilters{display:flex;gap:6px;flex-wrap:wrap;}
 .kwfilters .kw{cursor:pointer;border-width:1px;background:var(--card);}
 .kwfilters .kw.on{background:var(--line);font-weight:600;}
+.kwpct{margin-left:5px;opacity:0.7;font-variant-numeric:tabular-nums;font-size:10px;}
+.kwbh{margin-left:2px;color:var(--bad);font-weight:700;cursor:help;}
+.kwnote{font-size:11px;color:var(--mut);margin-top:6px;line-height:1.5;}
+.kwnote .gp{color:var(--good);font-weight:600;}
+.kwnote .bp{color:var(--bad);font-weight:600;}
+.kwnote .np{font-weight:600;}
 .review{border-top:0.5px solid var(--line);padding:12px 0;}
 .review:first-child{border-top:0;}
 .review .meta{font-size:12px;color:var(--mut);margin-bottom:6px;display:flex;gap:8px;align-items:center;}
@@ -672,7 +679,7 @@ function verdict(r){
   // the target: a trustworthy company that is ALSO hiring a role I could take right now.
   // r.avg is the RAW histogram mean, which runs ~0.15 below Glassdoor's published composite in
   // this corpus (the weighting inflates). 4.25 raw ≈ the old published-4.4 bar (~top quartile).
-  const great=r.avg>=4.25&&r.recommend>=0.85&&(r.leaver_gap==null||r.leaver_gap>-1.0)&&r.keywords_green>=8;
+  const great=r.avg>=4.25&&r.recommend>=0.85&&(r.leaver_gap==null||r.leaver_gap>-1.0)&&r.keywords_green>=7;
   if(great&&r.hire_core>0) return ["★ apply","gp"];
   if(great) return ["outlier","gp"];
   if(r.hire_core>0) return ["hiring","gp"];
@@ -1211,8 +1218,15 @@ function renderReviews(eid){
   const kwChips=(window._kws||[]).map(k=>{
     const on=keywordFilter===k.term;
     const c=k.color==="green"?"gp":k.color==="red"?"bp":"np";
-    return `<span class="kw ${c}${on?' on':''}" onclick="setKeywordFilter('${eid}','${esc(k.term).replace(/'/g,"\\\\'")}')">${k.term}</span>`;
+    // pct = share of this word's mentions typed in the Pros box (vs Cons). The reviewer's own
+    // good/bad verdict on the topic. null = only appeared in summaries, no pros/cons box.
+    const pct=(k.prosShare==null)?"":`<span class="kwpct">${Math.round(k.prosShare*100)}%</span>`;
+    const bh=k.backhanded?`<span class="kwbh" title="Praised-review reviewers still file this under Cons — a backhanded topic">†</span>`:"";
+    return `<span class="kw ${c}${on?' on':''}" onclick="setKeywordFilter('${eid}','${esc(k.term).replace(/'/g,"\\\\'")}')">${k.term}${pct}${bh}</span>`;
   }).join("");
+  const kwNote=`<div class="kwnote">% = share of mentions in the <b>Pros</b> box (vs Cons) — the reviewer's own good/bad verdict on the topic. `+
+    `<span class="gp">green</span> ≥60% pros · <span class="np">grey</span> 40–60% (mixed) · <span class="bp">red</span> ≤40%. `+
+    `<span class="kwbh">†</span> = green by star rating but filed under Cons (backhanded).</div>`;
   const countNote=(reviewFilter!=null||keywordFilter||searchMatchIds)?`<span class="rcount">${filtered.length} <span class="mut" style="font-weight:400">of ${all.length}</span></span>`:"";
   const hlTerm=keywordFilter||searchTerm;
   const rows=list.map(rv=>{
@@ -1232,7 +1246,7 @@ function renderReviews(eid){
   const selEnd=restoreSearch?activeEl.selectionEnd:null;
   document.getElementById("reviewsBox").innerHTML=
     `<div class="reviewhead"><div class="rfilters">${filterBtns}${countNote}</div>`+
-    (kwChips?`<div class="kwfilters">${kwChips}</div>`:"")+`</div>`+
+    (kwChips?`<div class="kwfilters">${kwChips}</div>${kwNote}`:"")+`</div>`+
     `<div class="reviewbody">${rows}${more}</div>`;
   if(restoreSearch){
     const input=document.querySelector(".rsearch");
