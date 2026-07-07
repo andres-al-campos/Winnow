@@ -318,7 +318,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "spread": c.get("spread"),
         "keywords_green": k.get("green"),
         "keywords": [{"term": t["term"], "color": t["color"], "prosShare": t.get("prosShare"),
-                      "backhanded": t.get("backhanded")} for t in (k.get("top") or [])],
+                      "backhanded": t.get("backhanded"), "reviews": t.get("reviews")} for t in (k.get("top") or [])],
         "leaver_avg": lg.get("exAvg"),
         "current_avg": lg.get("currentAvg"),
         "leaver_gap": lg.get("gap"),
@@ -804,7 +804,7 @@ function pick(enc){
   const trendTxt=(s,sig,p)=>s==null?"—":(sig?`<b>${(s>0?"+":"")+s.toFixed(2)}★/yr</b> ${s>0?'<span class="g">rising</span>':'<span class="b">sliding</span>'}`:`<span class="mut">${(s>0?"+":"")+s.toFixed(2)}★/yr · trend not established${p!=null?` (p=${p})`:""}</span>`);
   const recentTxt=trendTxt(r.trajectory,r.traj_sig,r.traj_p);
   const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
-  const kws=(r.keywords||[]).slice(0,8).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
+  const kws=(r.keywords||[]).slice().sort((a,b)=>(b.reviews||0)-(a.reviews||0)).slice(0,8).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
   const descTxt=r.description?`<div class="desc">${esc(r.description)}</div>`:"";
   const tv=trustVerdict(r);
   // open roles — show EVERY open title always (no collapse), greening the ones I'd take
@@ -1122,7 +1122,7 @@ async function renderDetail(name){
     </div>
   </div>
 </div>`;
-  window._kws=r.keywords||[];
+  window._kws=(r.keywords||[]).slice().sort((a,b)=>(b.reviews||0)-(a.reviews||0));
   loadReviews(r);
   scrollTempToEnd();
 }
