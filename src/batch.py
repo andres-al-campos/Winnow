@@ -307,10 +307,10 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "low_confidence": n.get("lowConfidence", False),  # < analyze.MIN_REVIEWS — scores are noisy
         "avg": a["averageRating"],
         "published": a.get("publishedRating"),  # Glassdoor's own number — the filter gate
-        # published composite minus raw histogram mean; positive = Glassdoor rates it HIGHER than
-        # our computed average, negative = Glassdoor rates it LOWER. Computed avg is the reference.
+        # computed average minus Glassdoor's published composite; positive = our number is HIGHER
+        # than Glassdoor's, negative = LOWER. Computed avg is the reference.
         # Precomputed here so the table can sort by it (the JS gdDelta() only formats the cell).
-        "gd_delta": (round(a["publishedRating"] - a["averageRating"], 2)
+        "gd_delta": (round(a["averageRating"] - a["publishedRating"], 2)
                      if a["averageRating"] is not None and a.get("publishedRating") is not None else None),
         "recommend": c.get("recommendPositive"),
         "ceo": c.get("ceoApprove"),
@@ -599,14 +599,14 @@ function markVisited(eid,field){
 }
 const fmtPct = v => v==null?"—":Math.round(v*100)+"%";
 const fmtNum = v => v==null?"—":(+v).toFixed(2);
-// Glassdoor's published composite minus our computed average. Positive = Glassdoor rates it
-// HIGHER than its own reviews compute to; negative = Glassdoor UNDER-rates it (the gem this
-// filter hunts, shown green). Computed avg is the reference point, not Glassdoor.
+// Our computed average minus Glassdoor's published composite. Positive = Glassdoor UNDER-rates
+// this company vs its own reviews (the gem this filter hunts, shown green); negative = Glassdoor
+// OVER-rates it. Computed avg is the reference point, not Glassdoor.
 function gdDelta(r){
   if(r.avg==null||r.published==null) return '<span class="mut">—</span>';
-  const d=r.published-r.avg, s=(d>0?"+":"")+d.toFixed(2);
-  const c=d<=-0.15?"g":d>=0.15?"b":"";
-  return `<span class="${c}" title="Glassdoor ${r.published} − avg ${r.avg}">${s}</span>`;
+  const d=r.avg-r.published, s=(d>0?"+":"")+d.toFixed(2);
+  const c=d>=0.15?"g":d<=-0.15?"b":"";
+  return `<span class="${c}" title="avg ${r.avg} − Glassdoor ${r.published}">${s}</span>`;
 }
 const esc = s => (""+s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 // Best link for a company name to point at: its real site (Glassdoor's own record) first,
