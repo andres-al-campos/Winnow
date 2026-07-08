@@ -182,6 +182,16 @@ def _size_map():
             if e.get("sizeRaw")}
 
 
+def _industry_map():
+    """employerId -> industry name, from the candidate pool. Like size, only discovery captures it
+    (the review scrape carries a placeholder company dict), so the batch table's industry column and
+    the meta-analysis academic filter both source it here rather than from the review file."""
+    if not CANDIDATES.exists():
+        return {}
+    return {str(e["employerId"]): e.get("industry") for e in json.loads(CANDIDATES.read_text())
+            if e.get("industry")}
+
+
 DESC_CACHE = VAR_DIR / "descriptions.json"  # employerId -> {description, source}; keyless enrich, cached
 
 
@@ -238,7 +248,7 @@ def _read_score_cache() -> dict:
 
 def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
               hires: dict | None = None, score_cache: dict | None = None,
-              sizes: dict | None = None) -> dict | None:
+              sizes: dict | None = None, industries: dict | None = None) -> dict | None:
     """Run the analysis engine; flatten the bits the batch table needs.
 
     analyze.analyze() is real per-company work (permutation tests, keyword salience) — not just a
@@ -287,7 +297,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "eid": eid,
         "file": path.name,   # exact review filename (id + slug) so the browser fetches without globbing
         "distribution": a.get("distribution"),   # {1..5: count} over the analyzed window
-        "industry": co_dict.get("industry") or co_dict.get("industryName"),
+        "industry": (industries or {}).get(eid) or co_dict.get("industry") or co_dict.get("industryName"),
         "size": (sizes or {}).get(eid),   # e.g. "201 to 500 Employees" — only known from discover.py's pool
         "description": desc.get("description"),    # keyless enrich, cached (blank when no clean match)
         # Glassdoor's own record (schema.org url, scoped to this exact employerId — no name-matching
@@ -420,6 +430,29 @@ th.sortable{cursor:pointer;}
 th.sortable:hover{color:var(--ink);}
 th.on{color:var(--ink);font-weight:500;}
 .hint{font-size:13px;color:var(--mut);}
+.tabs{display:flex;gap:2px;margin:0 0 16px;border-bottom:0.5px solid var(--line);}
+.tab{padding:7px 14px;font-size:13px;color:var(--mut);text-decoration:none;border-bottom:2px solid transparent;margin-bottom:-0.5px;}
+.tab:hover{color:var(--ink);}
+.tab.on{color:var(--ink);font-weight:500;border-bottom-color:var(--ink);}
+.metawrap{max-width:900px;}
+.metalede{font-size:14px;line-height:1.6;color:var(--ink);margin:0 0 18px;}
+.metatablewrap{overflow-x:auto;margin-bottom:6px;}
+.metatable{width:auto;min-width:640px;}
+.metatable th{font-size:12px;}
+.metatable td{white-space:nowrap;}
+.metatable .mgreen{color:var(--good);font-weight:600;}
+.metatable .mred{color:var(--bad);font-weight:600;}
+.metaspacer td{border-top:0.5px solid var(--line);padding:0;height:2px;}
+.metanote{font-size:12px;color:var(--mut);margin:6px 0 20px;line-height:1.5;}
+.metah{font-size:13px;font-weight:500;text-transform:uppercase;letter-spacing:.03em;color:var(--mut);margin:24px 0 10px;}
+.metacols{display:grid;grid-template-columns:1fr 1fr;gap:24px;}
+@media(max-width:720px){.metacols{grid-template-columns:1fr;}}
+.metacolh{font-size:13px;font-weight:600;margin-bottom:8px;}
+.metacols .kw{opacity:1;cursor:default;background:var(--card);}
+.metacols .kw.gp{color:var(--good);}
+.metacols .kw.bp{color:var(--bad);}
+.metacols .kw.np{color:var(--ink);}
+.metacols .kwpct{font-weight:600;}
 td{padding:8px;border-top:0.5px solid var(--line);white-space:nowrap;}
 tr.row{cursor:pointer;}
 tr.row:hover td{background:var(--card);}
@@ -773,6 +806,7 @@ function renderTable(){
   const selEnd=restoreSearch?activeEl.selectionEnd:null;
   document.getElementById("app").innerHTML=`
 <h1>Winnow</h1><div class="sub">${DATA.length} companies through the lens — sort, then click a row to drill in.</div>
+${tabBar("companies")}
 <div class="bar">
   <span class="hint">click a column header to sort</span>
   <input class="tsearch" type="search" placeholder="search company or keyword…" value="${esc(tableSearch)}" oninput="onTableSearchInput(this.value)">
@@ -807,6 +841,103 @@ function renderTable(){
   }).join("");
 }
 function render(){ renderTable(); }
+
+// --- tabs + meta analysis --------------------------------------------------
+function tabBar(active){
+  const tab=(id,label)=>`<a class="tab${active===id?' on':''}" href="#${id==='companies'?'':id}">${label}</a>`;
+  return `<div class="tabs">${tab("companies","Companies")}${tab("meta","Meta analysis")}</div>`;
+}
+// Academic = the company is a school/university, not a normal employer. Same rule the meta prose
+// leans on: industry names a college/university/education/school, OR two of its keyword chips are
+// campus-life terms. Universities scrape as high-rating outliers but are their own universe — the
+// meta view lets you read the corpus with and without them.
+const ACAD_KW=new Set(["faculty","professors","professor","university","campus","students",
+  "student worker","student workers","academic","institution","tenure","teaching","adjunct",
+  "provost","beautiful campus","college","dean","semester","classroom"]);
+function isAcademic(r){
+  const ind=((r.industry||"")+" "+(r.sector||"")).toLowerCase();
+  if(/colleg|universit|education|schools/.test(ind)) return true;
+  const kws=(r.keywords||[]).map(k=>k.term);
+  return kws.filter(t=>ACAD_KW.has(t)).length>=2;
+}
+// "501 to 1000 Employees" -> "large"; anything smaller -> "small". The band split the corpus
+// actually spans; sizeRaw is the only size we have (from discover.py's candidate pool).
+function sizeBucket(r){
+  const s=(r.size||"").toLowerCase();
+  if(/501/.test(s)) return "large";
+  if(/51|101|201/.test(s)) return "small";
+  return null;
+}
+function greenCount(r){ return (r.keywords||[]).filter(k=>k.color==="green").length; }
+function redCount(r){ return (r.keywords||[]).filter(k=>k.color==="red").length; }
+function mean(a){ return a.length? a.reduce((x,y)=>x+y,0)/a.length : null; }
+function fmt(x,d){ return x==null? "—" : x.toFixed(d==null?2:d); }
+
+function renderMeta(){
+  const rows=DATA.filter(r=>sizeBucket(r));
+  const cell=(pred)=>{
+    const g=rows.filter(pred);
+    return {n:g.length, green:mean(g.map(greenCount)), red:mean(g.map(redCount)),
+            avg:mean(g.map(r=>r.avg).filter(v=>v!=null))};
+  };
+  const smAll=cell(r=>sizeBucket(r)==="small");
+  const lgAll=cell(r=>sizeBucket(r)==="large");
+  const smNo =cell(r=>sizeBucket(r)==="small"&&!isAcademic(r));
+  const lgNo =cell(r=>sizeBucket(r)==="large"&&!isAcademic(r));
+  const acad =cell(r=>isAcademic(r));
+
+  const row=(label,c,note)=>`<tr><td class="name">${label}</td><td>${c.n}</td>`+
+    `<td>${fmt(c.avg)}</td><td class="mgreen">${fmt(c.green,1)}</td><td class="mred">${fmt(c.red,1)}</td>`+
+    `<td class="mut">${note||""}</td></tr>`;
+
+  // top keywords per band, excluding academia — the "outside the university universe" view
+  function topKw(pred,limit){
+    const df={}, pros={};
+    rows.filter(pred).forEach(r=>(r.keywords||[]).forEach(k=>{
+      df[k.term]=(df[k.term]||0)+1;
+      if(k.prosShare!=null){ (pros[k.term]=pros[k.term]||[]).push(k.prosShare); }
+    }));
+    return Object.entries(df).sort((a,b)=>b[1]-a[1]).slice(0,limit).map(([term,c])=>{
+      const ps=pros[term]; const p=ps&&ps.length? Math.round(100*mean(ps)):null;
+      const cls=p==null?"np":p>=60?"gp":p<=40?"bp":"np";
+      return `<span class="kw ${cls}">${term} <span class="mut">${c}</span>${p==null?"":` <span class="kwpct">${p}%</span>`}</span>`;
+    }).join("");
+  }
+  const smKw=topKw(r=>sizeBucket(r)==="small"&&!isAcademic(r),20);
+  const lgKw=topKw(r=>sizeBucket(r)==="large"&&!isAcademic(r),20);
+
+  document.getElementById("app").innerHTML=`
+<h1>Winnow</h1><div class="sub">Meta analysis — company size vs. the trust signals, across the whole corpus.</div>
+${tabBar("meta")}
+<div class="metawrap">
+  <p class="metalede">Bigger companies have more reviews, but not better ones. The 501–1000 band is
+  inflated by <b>universities</b> — high-rated, but their own universe. Split them out and the picture
+  sharpens: academia rates high yet names <i>fewer</i> concretely-positive topics (the love is diffuse,
+  not pinned to green keywords), while real large companies edge small ones on positive keywords.</p>
+
+  <div class="metatablewrap"><table class="metatable"><thead><tr>
+    <th>segment</th><th># companies</th><th>avg rating</th>
+    <th title="mean count of keyword chips that are green — ≥60% of the topic's mentions filed under Pros">green kw / co</th>
+    <th title="mean count of red chips — ≤40% pros">red kw / co</th><th></th>
+  </tr></thead><tbody>
+    ${row("Small (51–500)",smAll,"all")}
+    ${row("Large (501–1000)",lgAll,"all")}
+    <tr class="metaspacer"><td colspan="6"></td></tr>
+    ${row("Small — ex-academia",smNo)}
+    ${row("Large — ex-academia",lgNo)}
+    ${row("Academia only",acad,"high rating, fewest green topics")}
+  </tbody></table></div>
+  <div class="metanote">green / red = pros-box verdict per keyword (not star rating). A green chip is a
+  topic reviewers mostly filed under <b>Pros</b>; red mostly under <b>Cons</b>.</div>
+
+  <h3 class="metah">What people talk about, outside academia</h3>
+  <div class="metacols">
+    <div><div class="metacolh">Small (51–500)</div><div class="kwfilters">${smKw}</div></div>
+    <div><div class="metacolh">Large (501–1000)</div><div class="kwfilters">${lgKw}</div></div>
+  </div>
+  <div class="metanote">Each chip: term · # of companies it appears in · % of its mentions in Pros.</div>
+</div>`;
+}
 function pick(enc){
   const name=decodeURIComponent(enc); selected=name;
   document.querySelectorAll("tr.row").forEach(tr=>tr.classList.remove("sel"));
@@ -1273,6 +1404,7 @@ function route(){
   const h=location.hash;
   const m=h.match(/^#company=(.+)$/);
   if(m) renderDetail(decodeURIComponent(m[1]));
+  else if(h==="#meta") renderMeta();
   else renderTable();
 }
 window.addEventListener("hashchange", route);
@@ -1372,8 +1504,9 @@ def main(argv=None):
         descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
         hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
         sizes = _size_map()
+        industries = _industry_map()
         score_cache = _read_score_cache()
-        rows = [score_one(p, names, descs, hires, score_cache, sizes) for p in paths]
+        rows = [score_one(p, names, descs, hires, score_cache, sizes, industries) for p in paths]
         SCORE_CACHE.write_text(json.dumps(score_cache))
         rows, cols = write_table(rows, args.sort)
         print_table(rows, cols)
@@ -1477,7 +1610,7 @@ def main(argv=None):
         if path:
             if not existed:
                 scraped_this_run += 1
-            row = score_one(path, _name_map(), score_cache=score_cache, sizes=_size_map())
+            row = score_one(path, _name_map(), score_cache=score_cache, sizes=_size_map(), industries=_industry_map())
             if row:
                 rows.append(row)
                 pub, rec_avg = row.get("published"), row["avg"]
@@ -1508,7 +1641,8 @@ def main(argv=None):
     descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
     hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
     sizes = _size_map()
-    all_rows = [score_one(p, _nm, descs, hires, score_cache, sizes) for p in paths]
+    industries = _industry_map()
+    all_rows = [score_one(p, _nm, descs, hires, score_cache, sizes, industries) for p in paths]
     SCORE_CACHE.write_text(json.dumps(score_cache))
     all_rows, cols = write_table(all_rows, args.sort)
     print()
