@@ -860,17 +860,20 @@ function isAcademic(r){
   const kws=(r.keywords||[]).map(k=>k.term);
   return kws.filter(t=>ACAD_KW.has(t)).length>=2;
 }
-// "501 to 1000 Employees" -> "large"; anything smaller -> "small". The band split the corpus
-// actually spans; sizeRaw is the only size we have (from discover.py's candidate pool).
+// Size band from sizeRaw (the only size we have, from discover.py's pool). Three bands the corpus
+// actually spans: 51-200 (small), 201-500 (mid), 501-1000 (large). Order the /51/ test last so
+// "51 to 200" doesn't get mis-hit by the 201/501 substrings.
 function sizeBucket(r){
   const s=(r.size||"").toLowerCase();
   if(/501/.test(s)) return "large";
-  if(/51|101|201/.test(s)) return "small";
+  if(/201/.test(s)) return "mid";
+  if(/51 to|101|151/.test(s)) return "small";
   return null;
 }
+const SIZE_LABEL={small:"51–200",mid:"201–500",large:"501–1000"};
 function greenCount(r){ return (r.keywords||[]).filter(k=>k.color==="green").length; }
 function redCount(r){ return (r.keywords||[]).filter(k=>k.color==="red").length; }
-function mean(a){ return a.length? a.reduce((x,y)=>x+y,0)/a.length : null; }
+function mean(a){ a=a.filter(v=>v!=null); return a.length? a.reduce((x,y)=>x+y,0)/a.length : null; }
 function fmt(x,d){ return x==null? "—" : x.toFixed(d==null?2:d); }
 
 function renderMeta(){
@@ -878,16 +881,21 @@ function renderMeta(){
   const cell=(pred)=>{
     const g=rows.filter(pred);
     return {n:g.length, green:mean(g.map(greenCount)), red:mean(g.map(redCount)),
-            avg:mean(g.map(r=>r.avg).filter(v=>v!=null))};
+            avg:mean(g.map(r=>r.avg)), gap:mean(g.map(r=>r.leaver_gap)),
+            rec:mean(g.map(r=>r.recommend))};
   };
-  const smAll=cell(r=>sizeBucket(r)==="small");
-  const lgAll=cell(r=>sizeBucket(r)==="large");
-  const smNo =cell(r=>sizeBucket(r)==="small"&&!isAcademic(r));
-  const lgNo =cell(r=>sizeBucket(r)==="large"&&!isAcademic(r));
+  const small=cell(r=>sizeBucket(r)==="small");
+  const mid  =cell(r=>sizeBucket(r)==="mid");
+  const large=cell(r=>sizeBucket(r)==="large");
   const acad =cell(r=>isAcademic(r));
 
+  // leaver-gap is negative (ex-employees rate lower); a SMALLER gap = warmer leavers = better,
+  // so the least-negative cell is the standout. Show it with sign, greener when closer to 0.
+  const gapCell=(v)=>v==null?"—":`<span class="${v>=-0.9?'mgreen':v<=-1.2?'mred':''}">${v.toFixed(2)}</span>`;
   const row=(label,c,note)=>`<tr><td class="name">${label}</td><td>${c.n}</td>`+
-    `<td>${fmt(c.avg)}</td><td class="mgreen">${fmt(c.green,1)}</td><td class="mred">${fmt(c.red,1)}</td>`+
+    `<td>${fmt(c.avg)}</td><td>${c.rec==null?"—":Math.round(c.rec*100)+"%"}</td>`+
+    `<td>${gapCell(c.gap)}</td>`+
+    `<td class="mgreen">${fmt(c.green,1)}</td><td class="mred">${fmt(c.red,1)}</td>`+
     `<td class="mut">${note||""}</td></tr>`;
 
   // top keywords per band, excluding academia — the "outside the university universe" view
@@ -904,36 +912,42 @@ function renderMeta(){
     }).join("");
   }
   const smKw=topKw(r=>sizeBucket(r)==="small"&&!isAcademic(r),20);
-  const lgKw=topKw(r=>sizeBucket(r)==="large"&&!isAcademic(r),20);
+  const mdKw=topKw(r=>sizeBucket(r)==="mid"&&!isAcademic(r),20);
 
   document.getElementById("app").innerHTML=`
 <h1>Winnow</h1><div class="sub">Meta analysis — company size vs. the trust signals, across the whole corpus.</div>
 ${tabBar("meta")}
 <div class="metawrap">
-  <p class="metalede">Bigger companies have more reviews, but not better ones. The 501–1000 band is
-  inflated by <b>universities</b> — high-rated, but their own universe. Split them out and the picture
-  sharpens: academia rates high yet names <i>fewer</i> concretely-positive topics (the love is diffuse,
-  not pinned to green keywords), while real large companies edge small ones on positive keywords.</p>
+  <p class="metalede">Company size doesn't predict quality. Across all three bands the average is a
+  flat ~4.05 — the number everyone looks at can't tell them apart. The <b>51–200 band was long
+  excluded as a presumed burnout band</b>; the data says otherwise. The small companies that clear
+  the filter have the <b>warmest leavers</b> (smallest leaver-gap) and the <b>fewest red keywords</b>
+  of any band — the opposite of a burnout-fest. The burnout ones exist, but they self-exclude at the
+  rating floor before we ever scrape them. Separately, the 501–1000 band is inflated by
+  <b>universities</b>: high-rated, but their own universe, and they name the fewest green topics (the
+  love is diffuse, not pinned to specific keywords).</p>
 
   <div class="metatablewrap"><table class="metatable"><thead><tr>
     <th>segment</th><th># companies</th><th>avg rating</th>
-    <th title="mean count of keyword chips that are green — ≥60% of the topic's mentions filed under Pros">green kw / co</th>
-    <th title="mean count of red chips — ≤40% pros">red kw / co</th><th></th>
+    <th title="share of reviews that recommend the company">recommend</th>
+    <th title="ex-employee avg minus current-employee avg (negative = leavers rate lower). Closer to 0 = warmer leavers = more trustworthy.">leaver-gap</th>
+    <th title="mean count of green chips — ≥60% of the topic's mentions filed under Pros">green kw</th>
+    <th title="mean count of red chips — ≤40% pros">red kw</th><th></th>
   </tr></thead><tbody>
-    ${row("Small (51–500)",smAll,"all")}
-    ${row("Large (501–1000)",lgAll,"all")}
-    <tr class="metaspacer"><td colspan="6"></td></tr>
-    ${row("Small — ex-academia",smNo)}
-    ${row("Large — ex-academia",lgNo)}
+    ${row("Small (51–200)",small,"warmest leavers, fewest reds")}
+    ${row("Mid (201–500)",mid)}
+    ${row("Large (501–1000)",large)}
+    <tr class="metaspacer"><td colspan="8"></td></tr>
     ${row("Academia only",acad,"high rating, fewest green topics")}
   </tbody></table></div>
-  <div class="metanote">green / red = pros-box verdict per keyword (not star rating). A green chip is a
-  topic reviewers mostly filed under <b>Pros</b>; red mostly under <b>Cons</b>.</div>
+  <div class="metanote">leaver-gap is the standout: least-negative (warmest leavers) is best, greened here.
+  green / red = pros-box verdict per keyword (not star rating) — a green chip is a topic reviewers
+  mostly filed under <b>Pros</b>, red mostly under <b>Cons</b>.</div>
 
-  <h3 class="metah">What people talk about, outside academia</h3>
+  <h3 class="metah">What people talk about, by size (outside academia)</h3>
   <div class="metacols">
-    <div><div class="metacolh">Small (51–500)</div><div class="kwfilters">${smKw}</div></div>
-    <div><div class="metacolh">Large (501–1000)</div><div class="kwfilters">${lgKw}</div></div>
+    <div><div class="metacolh">Small (51–200)</div><div class="kwfilters">${smKw}</div></div>
+    <div><div class="metacolh">Mid (201–500)</div><div class="kwfilters">${mdKw}</div></div>
   </div>
   <div class="metanote">Each chip: term · # of companies it appears in · % of its mentions in Pros.</div>
 </div>`;

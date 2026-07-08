@@ -2,9 +2,10 @@
   "_note": "THE Winnow filter \u2014 single source of truth for both discovery (discover.py --graph) and analysis (analyze.py). Defines what a candidate IS. Per-run CLI flags override these (--limit, --pages, --us-only/--no-* etc.). Edit this file, not the code.",
   "discovery": {
     "size_bands": [
+      "51 to 200",
       "201 to 500"
     ],
-    "_size_note": "201-500 = the sweet spot. Below 201 (51-200) is the 996/burnout startup band (and 72%% of the corpus); above 500 starts to feel like an ATS black hole where you're a number. A 501-1000 widening was trialed 2026-06-30 but reverted — band stays 201-500. Server-side EMPLOYEES_COUNT filter (buckets are discrete: 51-200, 201-500, ...).",
+    "_size_note": "201-500 = the sweet spot. Below 201 (51-200) was long excluded as the presumed 996/burnout startup band (and 72%% of the corpus, 74k records at rating>=3.7 — 3x the 201-500 band); above 500 starts to feel like an ATS black hole. 51-200 REOPENED 2026-07-08 to TEST that burnout assumption empirically (capped sample first) — the thesis being that if small companies are burnout-fests the reviews will show it, so exclude-by-assumption was premature. A 501-1000 widening was trialed 2026-06-30 but reverted. Server-side EMPLOYEES_COUNT filter (buckets are discrete: 51-200, 201-500, ...).",
     "us_only": true,
     "tz_min_offset": null,
     "tz_max_offset": 0,
