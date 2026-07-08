@@ -710,7 +710,7 @@ function cmp(a,b,key){
 function sorted(){
   let rs=[...DATA];
   if(favoritesOnly) rs=rs.filter(r=>triageOf(r.eid).liked);
-  if(tableSearch) rs=rs.filter(r=>(r.keywords||[]).some(k=>k.term.toLowerCase().includes(tableSearch)));
+  if(tableSearch) rs=rs.filter(r=>r.name.toLowerCase().includes(tableSearch)||(r.keywords||[]).some(k=>k.term.toLowerCase().includes(tableSearch)));
   if(sortKey==="verdict"){
     // verdict is derived, not a stored field — sort by its rank (apply-now high, propped low)
     rs.sort((a,b)=>sortDir*(verdictRank(b)-verdictRank(a)));
@@ -761,11 +761,19 @@ function onTableSearchInput(val){ tableSearch=val.trim().toLowerCase(); render()
 function toggleFavoritesOnly(){ favoritesOnly=!favoritesOnly; render(); }
 function renderTable(){
   const rs=sorted();
+  // The search input lives inside this innerHTML block, so a naive full replace on every
+  // keystroke destroys and recreates it — the browser drops focus and the user has to
+  // re-click before typing the next character. Save/restore focus + cursor around the
+  // swap, same fix as renderReviews() already uses for its own search box.
+  const activeEl=document.activeElement;
+  const restoreSearch=activeEl&&activeEl.classList&&activeEl.classList.contains("tsearch");
+  const selStart=restoreSearch?activeEl.selectionStart:null;
+  const selEnd=restoreSearch?activeEl.selectionEnd:null;
   document.getElementById("app").innerHTML=`
 <h1>Winnow</h1><div class="sub">${DATA.length} companies through the lens — sort, then click a row to drill in.</div>
 <div class="bar">
   <span class="hint">click a column header to sort</span>
-  <input class="tsearch" type="search" placeholder="search keywords…" value="${esc(tableSearch)}" oninput="onTableSearchInput(this.value)">
+  <input class="tsearch" type="search" placeholder="search company or keyword…" value="${esc(tableSearch)}" oninput="onTableSearchInput(this.value)">
   <button class="favtoggle${favoritesOnly?' on':''}" onclick="toggleFavoritesOnly()">★ liked only</button>
   <span style="margin-left:auto" id="count"></span>
 </div>
@@ -773,6 +781,10 @@ function renderTable(){
   <div class="tablewrap"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
   <div class="panel" id="panel"><div class="empty">Click a company to see its full read.</div></div>
 </div>`;
+  if(restoreSearch){
+    const input=document.querySelector(".tsearch");
+    if(input){ input.focus(); if(selStart!=null) input.setSelectionRange(selStart,selEnd); }
+  }
   document.getElementById("count").textContent=rs.length+(rs.length===DATA.length?" companies":` of ${DATA.length} companies`);
   // Headers ARE the sort controls: click to sort, click again to flip; active one shows ▲/▼.
   document.getElementById("thead").innerHTML="<tr>"+COLS.map(([l,key])=>{
