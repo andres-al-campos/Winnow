@@ -591,6 +591,7 @@ tr.row.disliked:hover{opacity:.7;}
 .rcount{font-size:13px;font-weight:500;color:var(--good);}
 .kwfilters{display:flex;gap:6px;flex-wrap:wrap;}
 .kwfilters .kw{cursor:pointer;background:var(--card);border-color:var(--line);}
+.kwfilters .kw.on{border-width:1px;}
 .kwfilters .kw.gp.on{border-color:var(--good);}
 .kwfilters .kw.bp.on{border-color:var(--bad);}
 .kwfilters .kw.np.on{border-color:var(--mut);}
