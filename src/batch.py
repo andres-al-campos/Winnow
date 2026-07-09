@@ -918,14 +918,16 @@ function renderMeta(){
 <h1>Winnow</h1><div class="sub">Meta analysis — company size vs. the trust signals, across the whole corpus.</div>
 ${tabBar("meta")}
 <div class="metawrap">
-  <p class="metalede">Company size doesn't predict quality. Across all three bands the average is a
-  flat ~4.05 — the number everyone looks at can't tell them apart. The <b>51–200 band was long
-  excluded as a presumed burnout band</b>; the data says otherwise. The small companies that clear
-  the filter have the <b>warmest leavers</b> (smallest leaver-gap) and the <b>fewest red keywords</b>
-  of any band — the opposite of a burnout-fest. The burnout ones exist, but they self-exclude at the
-  rating floor before we ever scrape them. Separately, the 501–1000 band is inflated by
-  <b>universities</b>: high-rated, but their own universe, and they name the fewest green topics (the
-  love is diffuse, not pinned to specific keywords).</p>
+  <p class="metalede"><b>Company size doesn't predict quality.</b> Across all three bands the average
+  is a flat ~4.0 and the leaver-gaps land close together — the size you filter on can't tell good
+  from bad. The <b>51–200 band was long excluded as a presumed burnout band; the data refutes that</b>
+  — at no sample size does it score worse than mid on any trust signal. (An early small sample looked
+  dramatically better, but the finding regressed toward mid as the sample grew — small ≈ mid, not
+  small ≫ mid.) The burnout companies exist, but they self-exclude at the rating floor before we ever
+  scrape them, so the floor does the screening headcount can't. Separately, the 501–1000 band is
+  inflated by <b>universities</b>: high-rated, warmest leavers, but their own universe, and they name
+  the fewest green topics (the love is diffuse, not pinned to specific keywords). Takeaway: filter on
+  the trust signals, not on size.</p>
 
   <div class="metatablewrap"><table class="metatable"><thead><tr>
     <th>segment</th><th># companies</th><th>avg rating</th>
@@ -934,7 +936,7 @@ ${tabBar("meta")}
     <th title="mean count of green chips — ≥60% of the topic's mentions filed under Pros">green kw</th>
     <th title="mean count of red chips — ≤40% pros">red kw</th><th></th>
   </tr></thead><tbody>
-    ${row("Small (51–200)",small,"warmest leavers, fewest reds")}
+    ${row("Small (51–200)",small,"not a burnout band — ≈ mid")}
     ${row("Mid (201–500)",mid)}
     ${row("Large (501–1000)",large)}
     <tr class="metaspacer"><td colspan="8"></td></tr>
