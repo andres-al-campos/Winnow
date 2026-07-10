@@ -26,7 +26,7 @@ import json
 import random
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
 from pathlib import Path
 
 import winnow
@@ -39,6 +39,13 @@ VAR_DIR.mkdir(exist_ok=True)
 CANDIDATES = VAR_DIR / "candidates.json"
 DATA_DIR = Path("data") / "reviews"
 OUT_CSV = VAR_DIR / "batch.csv"
+# Companies that fell below the review floor on page 1. A thin scrape leaves NO review file (it
+# bails before writing), so without this ledger every thin company is re-probed (1 request) every
+# run — hundreds of wasted requests against the rate limit. Keyed eid -> {count, checkedOn}; the
+# gate re-checks one only after THIN_RECHECK_DAYS, since reviews accrue slowly (a company at 40 this
+# month won't cross 120 next week).
+THIN_LEDGER = VAR_DIR / "thin.json"
+THIN_RECHECK_DAYS = 30
 PROGRESS_LOG = VAR_DIR / "logs" / "batch_progress.log"  # append-only, timestamped — tail -f this
 SCORE_CACHE = VAR_DIR / "score_cache.json"     # eid -> {review_mtime, filter_mtime, analysis} —
 FILTER_FILE = Path("ref") / "filter.json"      # analyze.analyze() is real work (permutation tests,
@@ -123,6 +130,16 @@ def _min_rating() -> float | None:
         return json.loads(f.read_text()).get("discovery", {}).get("min_rating")
     return None
 MIN_RATING = _min_rating()
+
+# Which hiring tier the pre-scrape gate accepts. "core" = only companies hiring a core role get
+# scraped (job-seeker default); "core_adjacent" = core OR adjacent (wider — for building a research
+# corpus, where an adjacent opening still marks a live, relevant company worth analyzing).
+def _gate_tier() -> str:
+    f = analyze.FILTER_FILE
+    if f.exists():
+        return json.loads(f.read_text()).get("roles", {}).get("gate_tier", "core")
+    return "core"
+GATE_TIER = _gate_tier()
 
 
 class SkippedThin(Exception):
@@ -244,6 +261,26 @@ def _read_score_cache() -> dict:
         except (json.JSONDecodeError, OSError):
             pass
     return {}
+
+
+def _read_thin_ledger() -> dict:
+    if THIN_LEDGER.exists():
+        try:
+            return json.loads(THIN_LEDGER.read_text())
+        except (json.JSONDecodeError, OSError):
+            pass
+    return {}
+
+
+def _thin_fresh(entry: dict) -> bool:
+    """True if a thin-skip record is recent enough to trust (don't re-probe yet)."""
+    if not entry:
+        return False
+    try:
+        checked = date.fromisoformat(entry.get("checkedOn", ""))
+    except ValueError:
+        return False
+    return (date.today() - checked).days < THIN_RECHECK_DAYS
 
 
 def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
@@ -1640,12 +1677,21 @@ def main(argv=None):
     elif hire_gate:
         hires = hiring.describe_map()
 
+    thin_ledger = _read_thin_ledger()
+
     def gated_out(e):
-        """True if this fresh candidate should skip the expensive scrape: not hiring a core role."""
-        if not hire_gate or find_scraped(e["employerId"]) is not None:
+        """True if this fresh candidate should skip the expensive scrape: not hiring a relevant role,
+        or known-thin and re-checked recently. GATE_TIER decides how wide 'relevant' is — 'core' only,
+        or 'core_adjacent' (core OR adjacent)."""
+        if find_scraped(e["employerId"]) is not None:
+            return False   # already scraped — never gated, its data stays
+        if _thin_fresh(thin_ledger.get(str(e["employerId"]))):
+            return True     # fell below the review floor recently; don't re-probe until stale
+        if not hire_gate:
             return False
         h = hires.get(str(e["employerId"])) or {}
-        return not (h.get("core"))   # no core opening → not worth the review scrape right now
+        hiring_relevant = h.get("core") or (GATE_TIER == "core_adjacent" and h.get("adjacent"))
+        return not hiring_relevant   # no relevant opening → not worth the review scrape right now
 
     log(f"batch start: {total} candidates ({already} already cached) | "
         f"retry={args.retry} | gap {GAP_MIN}-{GAP_MAX}s"
@@ -1663,7 +1709,7 @@ def main(argv=None):
         if gated_out(e):
             skipped_not_hiring += 1
             h = hires.get(str(eid)) or {}
-            log(f"[{i}/{total}] {name} (E{eid})  ⊘ not hiring a core role "
+            log(f"[{i}/{total}] {name} (E{eid})  ⊘ not hiring a {GATE_TIER.replace('_', '/')} role "
                 f"({h.get('total', 0)} open, 0 core) — skipping scrape")
             continue
         log(f"[{i}/{total}] {name} (E{eid}){'  · cached' if existed else ''}")
@@ -1706,6 +1752,9 @@ def main(argv=None):
             break
         except SkippedThin as e:
             skipped_thin += 1
+            thin_ledger[str(eid)] = {"name": name, "count": e.count,
+                                     "checkedOn": date.today().isoformat()}
+            THIN_LEDGER.write_text(json.dumps(thin_ledger, indent=1))  # persist so next run skips it
             log(f"    ⊘ skipped: {e.count} reviews < {REVIEW_FLOOR} floor (1 request)")
             if i < total:
                 time.sleep(random.uniform(GAP_MIN, GAP_MAX))
