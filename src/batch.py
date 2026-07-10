@@ -344,6 +344,8 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "two_star_pct": n.get("twoStarPct"),
         "burst_flagged": a["burstUniformity"]["flagged"],
         "burst_count": a["burstUniformity"]["burstCount"],
+        # per-flagged-burst evidence (week, member review ids, similarity) for the drill-down card
+        "burst_flagged_detail": a["burstUniformity"].get("flaggedBursts") or [],
         "length_ratio": (a["lengthByStar"] or {}).get("ratio"),
         "length_percentile": (a["lengthByStar"] or {}).get("percentile"),
         "length_band": (a["lengthByStar"] or {}).get("band"),
@@ -534,6 +536,16 @@ tr.row.disliked:hover{opacity:.7;}
 .sidesection h3{font-size:11px;font-weight:500;color:var(--mut);text-transform:uppercase;letter-spacing:.03em;margin:0 0 6px;}
 
 .temporal .cardhead{margin-bottom:10px;}
+.tbar:hover rect{opacity:0.9;}
+.datefilter{font-size:12px;color:var(--mut);margin:6px 0 2px;display:flex;align-items:center;gap:8px;}
+.clearfilter{font-size:11px;padding:2px 8px;border-radius:6px;border:0.75px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;}
+.clearfilter:hover{border-color:var(--ink);}
+.burstdetail{margin-top:8px;display:flex;flex-direction:column;gap:8px;}
+.burstitem{border-left:2px solid var(--bad);padding:2px 0 2px 9px;}
+.burstwhen{font-size:12px;color:var(--ink);}
+.burstsim{font-size:11px;color:var(--mut);margin:1px 0 4px;}
+.burstshow{font-size:11px;padding:3px 9px;border-radius:6px;border:0.75px solid var(--bad);background:var(--card);color:var(--bad);cursor:pointer;}
+.burstshow:hover{background:var(--badbg);}
 .tempmetrics{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px;}
 .tempmetrics .dstat .v.burst{color:var(--bad);}
 .tempmetrics .dstat .v.decline{color:var(--warn);}
@@ -584,7 +596,7 @@ tr.row.disliked:hover{opacity:.7;}
 .reviewhead{position:sticky;top:0;background:var(--card);z-index:1;padding:16px 16px 10px;border-bottom:0.5px solid var(--line);}
 .reviewbody{padding:10px 16px 16px;}
 .rfilters{display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;align-items:center;}
-.rfilters button{font-size:12px;padding:3px 10px;border-width:1px;}
+.rfilters button{display:inline-flex;align-items:center;height:22px;box-sizing:border-box;font-size:12px;line-height:normal;padding:0 10px;border-width:1px;}
 .rfilters button.on{background:var(--line);border-color:var(--ink);}
 .rsearch{margin-left:auto;font-size:12px;padding:3px 10px;border-radius:6px;border:0.75px solid var(--line);background:var(--bg);color:var(--ink);min-width:160px;}
 .rsearch:focus{outline:none;border-color:var(--good);}
@@ -998,6 +1010,10 @@ function pick(enc){
 // --- detail page ----------------------------------------------------------
 let reviewCache={}, reviewFilter=null, keywordFilter=null, reviewShown=100;   // reviewCache: eid -> reviews array (fetched once per session)
 let searchTerm="", searchMatchIds=null, searchSeq=0;   // searchMatchIds: null=no search active, else Set of review_ids from /search
+// dateFilter: null, or {label, start?, end?, ids?} — set by clicking a temporal bar (a month range)
+// or a "show these reviews" button on a flagged burst (an explicit review-id set). Filters the
+// review list to that slice; clicking a bar CLEARS the other filters (it's a fresh lens on the spike).
+let dateFilter=null;
 let tempHalfLife="2";      // current half-life preset for the temporal widget's time-EMA line
 let currentDetailName=null; // company name of the open detail panel, for the half-life toggle re-render
 
@@ -1038,7 +1054,10 @@ function temporalWidget(t,eid,rawAvg){
     const green=grp.reduce((s,m)=>s+(m.green||0),0);
     const red=grp.reduce((s,m)=>s+(m.red||0),0);
     const label=monthsPerBar===1?grp[0].m:`${grp[0].m} to ${grp[grp.length-1].m}`;
-    return {green,red,label,time:timeLine[bi],perReview:perReview[bi]};
+    // date range for click-to-filter: this bucket spans grp[0].m .. end of grp[last].m ("YYYY-MM")
+    const start=grp[0].m+"-01";
+    const end=grp[grp.length-1].m+"-31";   // lexical upper bound covers any day that month
+    return {green,red,label,start,end,time:timeLine[bi],perReview:perReview[bi]};
   });
   const maxVol=Math.max(1,...buckets.map(b=>b.green+b.red));
 
@@ -1052,7 +1071,10 @@ function temporalWidget(t,eid,rawAvg){
     let bar="";
     if(redH>0) bar+=`<rect x="${bx}" y="${axisY-redH}" width="${bw}" height="${redH}" fill="#e24b4a" opacity="0.55"/>`;
     if(greenH>0) bar+=`<rect x="${bx}" y="${axisY-redH-greenH}" width="${bw}" height="${greenH}" fill="#639922" opacity="0.55"/>`;
-    return `<g><title>${b.label}: ${b.green} green, ${b.red} red</title>${bar}</g>`;
+    // whole-bar hit target (incl. empty space above the stack) so thin bars are still clickable
+    const hit=`<rect x="${bx}" y="${padTop}" width="${bw}" height="${axisY-padTop}" fill="transparent"/>`;
+    return `<g class="tbar" style="cursor:pointer" onclick="setDateFilter('${eid}',{label:'${b.label}',start:'${b.start}',end:'${b.end}'})">`+
+      `<title>${b.label}: ${b.green} green, ${b.red} red — click to see these reviews</title>${hit}${bar}</g>`;
   }).join("");
 
   const poly=(vals,color,dashed)=>{
@@ -1181,9 +1203,20 @@ async function renderDetail(name){
     const chips=(r.hire_all||[]).map(o=>`<span class="kw ${o.tier?'gp':'np'}">${esc(o.t)}</span>`).join("");
     hireTxt=`<div class="roles" style="max-height:none">${chips}</div><div class="mut" style="font-size:12px;margin-top:4px">${r.hire_core||0} core · ${r.hire_adjacent||0} adjacent of ${r.hire_total} open</div>`;
   }
-  const burstTxt=r.burst_count==null?"not enough reviews to check":r.burst_flagged
+  const burstHead=r.burst_count==null?"not enough reviews to check":r.burst_flagged
     ?`${r.burst_count} templated review-volume burst${r.burst_count===1?"":"s"} found`
     :`${r.burst_count} burst${r.burst_count===1?"":"s"} found, none templated`;
+  // expanded evidence for each templated burst: which week, how many reviews, HOW similar they are
+  // to each other vs the company's normal 5★ reviews, and a button to read exactly those reviews.
+  const burstDetail=(r.burst_flagged_detail||[]).map(b=>{
+    const idsJson=JSON.stringify(b.reviewIds||[]);
+    const times=(b.jaccardBurst&&b.jaccardOff)?(b.jaccardBurst/b.jaccardOff).toFixed(1):null;
+    const simTxt=times?`${times}× the word overlap of its normal 5★ reviews`:"unusually similar wording";
+    return `<div class="burstitem"><div class="burstwhen">${b.start} → ${b.end} · <b>${b.count} reviews</b></div>`+
+      `<div class="burstsim">${simTxt} (jaccard ${b.jaccardBurst} vs ${b.jaccardOff})</div>`+
+      `<button class="burstshow" onclick='setDateFilter("${r.eid}",{label:"burst ${b.start}",ids:new Set(${idsJson})})'>read these ${b.count} reviews →</button></div>`;
+  }).join("");
+  const burstTxt=burstHead+(burstDetail?`<div class="burstdetail">${burstDetail}</div>`:"");
   const lengthTxt=r.length_ratio==null?"not enough reviews in both groups"
     :`<span class="${bandColor(r.length_band)}">${r.length_band}</span> (${r.length_percentile!=null?r.length_percentile+"th pct, ":""}5★/floor ratio ${r.length_ratio})`;
   const panelTxt=r.clustering_cv==null?"not enough 5★ reviews to check"
@@ -1309,14 +1342,30 @@ async function loadReviews(r){
       reviewCache[r.eid]=doc.reviews||[];
     }
     reviewFilter=null; keywordFilter=null; reviewShown=100;
-    searchTerm=""; searchMatchIds=null;
+    searchTerm=""; searchMatchIds=null; dateFilter=null;
     renderReviews(r.eid);
   }catch(e){
     document.getElementById("reviewsBox").innerHTML='<div class="empty">Couldn\\'t load reviews (served over file://? run dashboard.sh instead).</div>';
   }
 }
-function setReviewFilter(eid,star){ reviewFilter=(reviewFilter===star)?null:star; reviewShown=100; renderReviews(eid); }
-function setKeywordFilter(eid,term){ keywordFilter=(keywordFilter===term)?null:term; reviewShown=100; renderReviews(eid); }
+function setReviewFilter(eid,star){ reviewFilter=(reviewFilter===star)?null:star; dateFilter=null; reviewShown=100; renderReviews(eid); }
+function setKeywordFilter(eid,term){ keywordFilter=(keywordFilter===term)?null:term; dateFilter=null; reviewShown=100; renderReviews(eid); }
+// A review matches the date filter if it's in an explicit id set (a flagged burst) OR its date
+// falls in [start,end] (a clicked month bar). Dates are ISO "YYYY-MM-DD" strings — lexical compare works.
+function matchesDateFilter(rv,f){
+  if(f.ids) return f.ids.has(String(rv.reviewId));
+  const d=rv.date; if(!d) return false;
+  return (!f.start||d>=f.start)&&(!f.end||d<=f.end);
+}
+// Clicking a temporal bar or a burst's "show reviews" button: set the date lens and CLEAR the star/
+// keyword/search filters, so you see that slice cleanly. Passing null clears the date filter.
+function setDateFilter(eid,f){
+  dateFilter=f;
+  reviewFilter=null; keywordFilter=null; searchTerm=""; searchMatchIds=null; reviewShown=100;
+  renderReviews(eid);
+  const box=document.getElementById("reviewsBox");
+  if(box&&f) box.scrollIntoView({behavior:"smooth",block:"nearest"});
+}
 function reviewMatchesKeyword(rv,term){
   const t=term.toLowerCase();
   return (rv.summary||"").toLowerCase().includes(t)||(rv.pros||"").toLowerCase().includes(t)||(rv.cons||"").toLowerCase().includes(t);
@@ -1374,6 +1423,7 @@ function renderReviews(eid){
   let filtered=reviewFilter==null?all:all.filter(x=>x.ratingOverall===reviewFilter);
   if(keywordFilter) filtered=filtered.filter(x=>reviewMatchesKeyword(x,keywordFilter));
   if(searchMatchIds) filtered=filtered.filter(x=>searchMatchIds.has(String(x.reviewId)));
+  if(dateFilter) filtered=filtered.filter(x=>matchesDateFilter(x,dateFilter));
   const list=filtered.slice(0,reviewShown);
   const filterBtns=`<button class="${reviewFilter==null?'on':''}" onclick="setReviewFilter('${eid}',null)">all (${all.length})</button>`+
     stars.map(s=>`<button class="${reviewFilter===s?'on':''}" onclick="setReviewFilter('${eid}',${s})">${s}★ (${counts[s]||0})</button>`).join("")+
@@ -1390,7 +1440,8 @@ function renderReviews(eid){
   const kwNote=`<div class="kwnote">% = mentions in <b>Pros</b> vs Cons · `+
     `<span class="gp">green</span> ≥60% · <span class="np">grey</span> 40–60% · <span class="bp">red</span> ≤40% · `+
     `<span class="kwbh">†</span> liked overall, still filed under Cons</div>`;
-  const countNote=(reviewFilter!=null||keywordFilter||searchMatchIds)?`<span class="rcount">${filtered.length} <span class="mut" style="font-weight:400">of ${all.length}</span></span>`:"";
+  const countNote=(reviewFilter!=null||keywordFilter||searchMatchIds||dateFilter)?`<span class="rcount">${filtered.length} <span class="mut" style="font-weight:400">of ${all.length}</span></span>`:"";
+  const dateNote=dateFilter?`<div class="datefilter">showing <b>${esc(dateFilter.label)}</b> <button class="clearfilter" onclick="setDateFilter('${eid}',null)">clear ✕</button></div>`:"";
   const hlTerm=keywordFilter||searchTerm;
   const rows=list.map(rv=>{
     const date=fmtAge(rv.date);
@@ -1408,7 +1459,7 @@ function renderReviews(eid){
   const selStart=restoreSearch?activeEl.selectionStart:null;
   const selEnd=restoreSearch?activeEl.selectionEnd:null;
   document.getElementById("reviewsBox").innerHTML=
-    `<div class="reviewhead"><div class="rfilters">${filterBtns}${countNote}</div>`+
+    `<div class="reviewhead"><div class="rfilters">${filterBtns}${countNote}</div>${dateNote}`+
     (kwChips?`<div class="kwfilters">${kwChips}</div>${kwNote}`:"")+`</div>`+
     `<div class="reviewbody">${rows}${more}</div>`;
   if(restoreSearch){
