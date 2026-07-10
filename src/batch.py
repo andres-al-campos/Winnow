@@ -612,9 +612,12 @@ tr.row.disliked:hover{opacity:.7;}
 .kwrow .kwfilters{flex:1;min-width:0;}
 .kwnote{font-size:10.5px;color:var(--mut);line-height:1.4;text-align:right;white-space:nowrap;flex-shrink:0;padding-top:2px;}
 @media(max-width:640px){.kwrow{flex-direction:column;}.kwnote{text-align:left;white-space:normal;}}
-/* the one active-filter status line: prominent, names what's filtering + count + clear */
-.filterstatus{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;color:var(--ink);}
+/* the active-filter status line: "<count> · <filters> · [clear]  … keyword star-spread on the right" */
+.filterstatus{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;color:var(--ink);flex-wrap:wrap;}
 .filterstatus b{font-weight:600;}
+.fscount{font-weight:500;color:var(--good);}
+.kwspread{margin-left:auto;font-size:12px;color:var(--mut);}
+.kwspread b{color:var(--ink);}
 .review{border-top:0.5px solid var(--line);padding:12px 0;}
 .review:first-child{border-top:0;}
 .review .meta{font-size:12px;color:var(--mut);margin-bottom:6px;display:flex;gap:8px;align-items:center;}
@@ -1361,12 +1364,16 @@ function matchesDateFilter(rv,f){
 }
 // Clicking a temporal bar or a burst's "show reviews" button: set the date lens and CLEAR the star/
 // keyword/search filters, so you see that slice cleanly. Passing null clears the date filter.
+// No auto-scroll — the status line now names exactly what's applied, so the jump is redundant.
 function setDateFilter(eid,f){
   dateFilter=f;
   reviewFilter=null; keywordFilter=null; searchTerm=""; searchMatchIds=null; reviewShown=100;
   renderReviews(eid);
-  const box=document.getElementById("reviewsBox");
-  if(box&&f) box.scrollIntoView({behavior:"smooth",block:"nearest"});
+}
+// The single "clear ✕" on the status line drops EVERY active filter at once (star, keyword, date, search).
+function clearAllFilters(eid){
+  reviewFilter=null; keywordFilter=null; dateFilter=null; searchTerm=""; searchMatchIds=null; reviewShown=100;
+  renderReviews(eid);
 }
 function reviewMatchesKeyword(rv,term){
   const t=term.toLowerCase();
@@ -1442,19 +1449,23 @@ function renderReviews(eid){
   // compact legend: the % is on each chip; colors are self-evident (green good, red bad, grey mixed),
   // so only spell out what the % means and the one non-obvious mark (†).
   const kwNote=`<span class="kwnote">% = appearances in <b>Pros</b> vs Cons · <span class="kwbh">†</span> liked overall, still filed under Cons</span>`;
-  // one active-filter status line: names WHAT is filtering (star / keyword / month / search) + the
-  // count + a clear button. Replaces the buried "X of Y" and the old separate date banner.
-  let filterStatus="";
-  if(reviewFilter!=null) filterStatus=`<b>${reviewFilter}★ reviews</b>`;
-  else if(keywordFilter) filterStatus=`keyword <b>“${esc(keywordFilter)}”</b>`;
-  else if(dateFilter) filterStatus=`<b>${esc(dateFilter.label)}</b>`;
-  else if(searchMatchIds) filterStatus=`search <b>“${esc(searchTerm)}”</b>`;
-  const clearFn=dateFilter?`setDateFilter('${eid}',null)`
-    :keywordFilter?`setKeywordFilter('${eid}',${JSON.stringify(keywordFilter)})`
-    :reviewFilter!=null?`setReviewFilter('${eid}',${reviewFilter})`
-    :`onReviewSearchInput('${eid}','')`;
-  const filterNote=filterStatus?`<div class="filterstatus">${filterStatus} · ${filtered.length} <span class="mut">of ${all.length}</span> `+
-    `<button class="clearfilter" onclick="${clearFn}">clear ✕</button></div>`:"";
+  // active-filter status line: "<count> · <all active filters> · [clear]". Star and keyword STACK
+  // (date/search are exclusive — set by handlers that clear the rest), so list every active one.
+  const parts=[];
+  if(reviewFilter!=null) parts.push(`<b>${reviewFilter}★</b>`);
+  if(keywordFilter) parts.push(`keyword <b>“${esc(keywordFilter)}”</b>`);
+  if(dateFilter) parts.push(`<b>${esc(dateFilter.label)}</b>`);
+  if(searchMatchIds) parts.push(`search <b>“${esc(searchTerm)}”</b>`);
+  // star spread of the active keyword's matches — "appears mostly in 4-5★ reviews", shown at the
+  // right of the row so you see WHERE the topic is talked about without leaving the review list.
+  let kwSpread="";
+  if(keywordFilter){
+    const hi=filtered.filter(x=>x.ratingOverall>=4).length, lo=filtered.length-hi;
+    const lean=filtered.length===0?"":hi>=lo?`mostly <b>4-5★</b> (${hi} of ${filtered.length})`:`mostly <b>1-3★</b> (${lo} of ${filtered.length})`;
+    if(lean) kwSpread=`<span class="kwspread">appears ${lean}</span>`;
+  }
+  const filterNote=parts.length?`<div class="filterstatus"><span class="fscount">${filtered.length} <span class="mut">of ${all.length}</span></span> · ${parts.join(" · ")} `+
+    `<button class="clearfilter" onclick="clearAllFilters('${eid}')">clear ✕</button>${kwSpread}</div>`:"";
   const hlTerm=keywordFilter||searchTerm;
   const rows=list.map(rv=>{
     const date=fmtAge(rv.date);
