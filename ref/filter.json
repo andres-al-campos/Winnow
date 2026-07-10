@@ -3,14 +3,15 @@
   "discovery": {
     "size_bands": [
       "51 to 200",
-      "201 to 500"
+      "201 to 500",
+      "501 to 1000"
     ],
     "_size_note": "201-500 = the sweet spot. Below 201 (51-200) was long excluded as the presumed 996/burnout startup band (and 72%% of the corpus, 74k records at rating>=3.7 — 3x the 201-500 band); above 500 starts to feel like an ATS black hole. 51-200 REOPENED 2026-07-08 to TEST that burnout assumption empirically (capped sample first) — the thesis being that if small companies are burnout-fests the reviews will show it, so exclude-by-assumption was premature. A 501-1000 widening was trialed 2026-06-30 but reverted. Server-side EMPLOYEES_COUNT filter (buckets are discrete: 51-200, 201-500, ...).",
     "us_only": true,
     "tz_min_offset": null,
     "tz_max_offset": 0,
     "_tz_note": "Keep US HQs in the band tz_min_offset <= off <= tz_max_offset (hours from Central; west = negative). null min, 0 max = Central and everything west (Mountain, Pacific, Alaska, Hawaii). Widened 2026-06-30 from {-1, 0} (Central+Mountain only) — still excludes Eastern. null on either bound = open that side.",
-    "min_rating": 3.7,
+    "min_rating": 3.6,
     "_min_rating_note": "Server-side RATING_OVERALL floor on Glassdoor's PUBLISHED rating \u2014 which we now know is a recency + current-employee WEIGHTED composite, not a plain average (analyze.py recomputes the true histogram mean as averageRating). So this floor is the mouth of the funnel, NOT the yield: it gates who gets scraped, then tz-band + industry excludes + hiring gate + the 120-review floor collapse the pool hard (the ~260k in-band at a low floor became ~200 scored). Set 3.7 (2026-07-02, lowered 3.9->3.8->3.7 across the day — the 3.8 sweep surfaced companies published at exactly 3.8 whose raw histogram mean was much higher (CaptivateIQ 3.8->4.35, Reltio 3.8->4.18), so 3.7 opens one more notch to catch the same under-rated gems sitting just below) deliberately WIDE: a company whose true averageRating beats its published composite is exactly the 'Glassdoor under-rates it' gem worth surfacing. NOTE the floor is a discovery-BREADTH lever, not a hiring-yield one — only ~9%%-on-any-given-day of keepers have a core req open (transient), and that rate is independent of the rating floor. 4.0 = tighter; null = no floor.",
     "sort": "rating",
     "_sort_note": "rating | reviews \u2014 how candidates.json is ordered locally."
@@ -25,6 +26,8 @@
   },
   "roles": {
     "_note": "Is the company hiring something I could actually take? Matched against Glassdoor's normalizedJobTitle (clean canonical titles), word-boundary matched (not raw substring — 'process' must not hit 'processing'). A jobs call is cheap (1 request) vs a review scrape (~63s), so this is the FIRST heuristic after the filter — check hiring before spending the expensive scrape. Token-based: a title matches core/adjacent if it has a role_token (engineer/developer/...) AND a core_domain_token or adjacent_domain_token, in either order — catches 'Java Developer', 'GMS Application Engineer Sr.', 'Senior Systems Engineer' without enumerating every phrasing. phrase_core/phrase_adjacent match standalone, no role_token needed — for short titles a token pair can't catch ('sde') or where the role word isn't in role_tokens ('data scientist', 'engineering generalist'/'software generalist' — 'engineering'/'software' aren't role_tokens, and bare 'generalist' as a phrase would drag in HR/Accounting Generalist, so it's a DOMAIN token that needs a role word instead). 'generalist'/'product'/'internal tools' added 2026-07-02 as core domain tokens. AI/agentic core tokens added 2026-07-03 (llm/genai/generative/agent/agentic/nlp/prompt/rag/applied ai/forward deployed) — the analyze-optimize-automate + agentic-coding work the user targets; 'agent'/'prompt' are safe as core domain tokens because the token matcher pair-gates them (needs a role_token too, so 'Support Agent'/'Leasing Agent' don't match). 'ai'/'ml'/'machine learning' stay ADJACENT: a bare 'AI' in a title is often marketing; the specific tokens above are the real signal. poison_domains veto a match even when a role+domain pair hits — kills 'Manufacturing Engineer', 'CNC Programmer', 'Electrical Engineer' without needing per-title exclude entries. exclude (exact normalized-title match) wins over everything on a tie.",
+    "gate_tier": "core_adjacent",
+    "_gate_tier_note": "Which hiring tier the pre-scrape gate in batch.py accepts. 'core' = only scrape companies hiring a CORE role (the job-seeker default — every scraped company is directly relevant). 'core_adjacent' = scrape if hiring core OR adjacent (cloud/devops/ml/security/qa/analytics/...). Set to core_adjacent 2026-07-10 to widen the META-ANALYSIS corpus: an adjacent opening still marks a live, relevant company, and the old core-only gate skipped ~91% of candidates, capping a night's scrape at ~66. Widening lets a night reach many more. Flip back to 'core' for a job-seeker-focused run.",
     "role_tokens": ["engineer", "developer", "architect", "analyst", "programmer", "administrator"],
     "core_domain_tokens": ["software", "data", "application", "systems", "platform", "backend", "back end",
                            "frontend", "front end", "front-end", "back-end", "full stack", "fullstack",
