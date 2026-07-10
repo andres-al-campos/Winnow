@@ -1152,10 +1152,26 @@ def _burst_uniformity(reviews) -> dict:
     random.seed(0)
     bursts = _burst_analyze(reviews)
     flagged = [b for b in bursts if b["case"].startswith("Case 2")]
+    # Keep the evidence for each flagged (templated) burst so the dashboard can show it: which week
+    # it was, the reviews in it (by id, so the UI filters to exactly them), and HOW templated —
+    # jaccard word-overlap in-burst vs the company's normal same-star reviews, and length uniformity.
+    # There's no single "template string"; the tell is a cluster of near-duplicate reviews, so the UI
+    # surfaces the member reviews and lets the reader see the repetition.
+    def _detail(res):
+        b, s = res["burst"], res["stats"]
+        return {
+            "start": b["window_start"].isoformat(),
+            "end": b["window_end"].isoformat(),
+            "count": b["count"],
+            "reviewIds": [str(r.get("reviewId")) for r in b["members"] if r.get("reviewId")],
+            "jaccardBurst": round(s["jaccard_burst"], 3) if s["jaccard_burst"] is not None else None,
+            "jaccardOff": round(s["jaccard_off"], 3) if s["jaccard_off"] is not None else None,
+        }
     return {
         "flagged": bool(flagged),
         "burstCount": len(bursts),
         "flaggedCount": len(flagged),
+        "flaggedBursts": [_detail(b) for b in flagged],
     }
 
 
