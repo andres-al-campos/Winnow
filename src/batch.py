@@ -615,7 +615,8 @@ tr.row.disliked:hover{opacity:.7;}
 /* the active-filter status line: "<count> · <filters> · [clear]  … keyword star-spread on the right" */
 .filterstatus{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;color:var(--ink);flex-wrap:wrap;}
 .filterstatus b{font-weight:600;}
-.fscount{font-weight:500;color:var(--good);}
+.fstext{color:var(--ink);}
+.fscount{font-weight:600;color:var(--good);}
 .kwspread{margin-left:auto;font-size:12px;color:var(--mut);}
 .kwspread b{color:var(--ink);}
 .review{border-top:0.5px solid var(--line);padding:12px 0;}
@@ -1449,13 +1450,21 @@ function renderReviews(eid){
   // compact legend: the % is on each chip; colors are self-evident (green good, red bad, grey mixed),
   // so only spell out what the % means and the one non-obvious mark (†).
   const kwNote=`<span class="kwnote">% = appearances in <b>Pros</b> vs Cons · <span class="kwbh">†</span> liked overall, still filed under Cons</span>`;
-  // active-filter status line: "<count> · <all active filters> · [clear]". Star and keyword STACK
-  // (date/search are exclusive — set by handlers that clear the rest), so list every active one.
-  const parts=[];
-  if(reviewFilter!=null) parts.push(`<b>${reviewFilter}★</b>`);
-  if(keywordFilter) parts.push(`keyword <b>“${esc(keywordFilter)}”</b>`);
-  if(dateFilter) parts.push(`<b>${esc(dateFilter.label)}</b>`);
-  if(searchMatchIds) parts.push(`search <b>“${esc(searchTerm)}”</b>`);
+  // active-filter status line, phrased as one sentence: "42 of 210 reviews with 5 stars and
+  // “management”". Star and keyword STACK and read "reviews with X and Y"; date/search are exclusive
+  // (their handlers clear the rest) and read "reviews from <month>" / "reviews matching <query>".
+  // Clear resets to all-stars + no-keyword.
+  let clause="";   // the "<verb> <filters>" tail after "reviews"
+  if(dateFilter){
+    clause=`from <b>${esc(dateFilter.label)}</b>`;
+  }else if(searchMatchIds){
+    clause=`matching <b>“${esc(searchTerm)}”</b>`;
+  }else{
+    const withParts=[];
+    if(reviewFilter!=null) withParts.push(`<b>${reviewFilter} star${reviewFilter===1?"":"s"}</b>`);
+    if(keywordFilter) withParts.push(`<b>“${esc(keywordFilter)}”</b>`);
+    if(withParts.length) clause="with "+(withParts.length===1?withParts[0]:withParts.join(" and "));
+  }
   // star spread of the active keyword's matches — "appears mostly in 4-5★ reviews", shown at the
   // right of the row so you see WHERE the topic is talked about without leaving the review list.
   let kwSpread="";
@@ -1464,7 +1473,7 @@ function renderReviews(eid){
     const lean=filtered.length===0?"":hi>=lo?`mostly <b>4-5★</b> (${hi} of ${filtered.length})`:`mostly <b>1-3★</b> (${lo} of ${filtered.length})`;
     if(lean) kwSpread=`<span class="kwspread">appears ${lean}</span>`;
   }
-  const filterNote=parts.length?`<div class="filterstatus"><span class="fscount">${filtered.length} <span class="mut">of ${all.length}</span></span> · ${parts.join(" · ")} `+
+  const filterNote=clause?`<div class="filterstatus"><span class="fstext"><span class="fscount">${filtered.length}</span> <span class="mut">of ${all.length}</span> reviews ${clause}</span> `+
     `<button class="clearfilter" onclick="clearAllFilters('${eid}')">clear ✕</button>${kwSpread}</div>`:"";
   const hlTerm=keywordFilter||searchTerm;
   const rows=list.map(rv=>{
