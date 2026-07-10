@@ -537,7 +537,6 @@ tr.row.disliked:hover{opacity:.7;}
 
 .temporal .cardhead{margin-bottom:10px;}
 .tbar:hover rect{opacity:0.9;}
-.datefilter{font-size:12px;color:var(--mut);margin:6px 0 2px;display:flex;align-items:center;gap:8px;}
 .clearfilter{font-size:11px;padding:2px 8px;border-radius:6px;border:0.75px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;}
 .clearfilter:hover{border-color:var(--ink);}
 .burstdetail{margin-top:8px;display:flex;flex-direction:column;gap:8px;}
@@ -600,7 +599,6 @@ tr.row.disliked:hover{opacity:.7;}
 .rfilters button.on{background:var(--line);border-color:var(--ink);}
 .rsearch{margin-left:auto;font-size:12px;padding:3px 10px;border-radius:6px;border:0.75px solid var(--line);background:var(--bg);color:var(--ink);min-width:160px;}
 .rsearch:focus{outline:none;border-color:var(--good);}
-.rcount{font-size:13px;font-weight:500;color:var(--good);}
 .kwfilters{display:flex;gap:6px;flex-wrap:wrap;}
 .kwfilters .kw{cursor:pointer;background:var(--card);border-color:var(--line);}
 .kwfilters .kw.on{background:var(--line);}
@@ -609,10 +607,14 @@ tr.row.disliked:hover{opacity:.7;}
 .kwfilters .kw.np.on{border-color:var(--ink);}
 .kwpct{margin-left:5px;opacity:0.7;font-variant-numeric:tabular-nums;font-size:10px;}
 .kwbh{margin-left:2px;color:var(--bad);font-weight:700;}
-.kwnote{font-size:11px;color:var(--mut);margin-top:6px;line-height:1.5;}
-.kwnote .gp{color:var(--good);font-weight:600;}
-.kwnote .bp{color:var(--bad);font-weight:600;}
-.kwnote .np{font-weight:600;}
+/* chips on the left, compact legend pushed to the right of the same row */
+.kwrow{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;}
+.kwrow .kwfilters{flex:1;min-width:0;}
+.kwnote{font-size:10.5px;color:var(--mut);line-height:1.4;text-align:right;white-space:nowrap;flex-shrink:0;padding-top:2px;}
+@media(max-width:640px){.kwrow{flex-direction:column;}.kwnote{text-align:left;white-space:normal;}}
+/* the one active-filter status line: prominent, names what's filtering + count + clear */
+.filterstatus{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;color:var(--ink);}
+.filterstatus b{font-weight:600;}
 .review{border-top:0.5px solid var(--line);padding:12px 0;}
 .review:first-child{border-top:0;}
 .review .meta{font-size:12px;color:var(--mut);margin-bottom:6px;display:flex;gap:8px;align-items:center;}
@@ -1437,11 +1439,22 @@ function renderReviews(eid){
     const bh=k.backhanded?`<span class="kwbh" title="Mentioned mostly in high-star reviews, but those reviewers still filed it under Cons — they like the company and still call this a downside.">†</span>`:"";
     return `<span class="kw ${c}${on?' on':''}" onclick="setKeywordFilter('${eid}','${esc(k.term).replace(/'/g,"\\\\'")}')">${k.term}${pct}${bh}</span>`;
   }).join("");
-  const kwNote=`<div class="kwnote">% = mentions in <b>Pros</b> vs Cons · `+
-    `<span class="gp">green</span> ≥60% · <span class="np">grey</span> 40–60% · <span class="bp">red</span> ≤40% · `+
-    `<span class="kwbh">†</span> liked overall, still filed under Cons</div>`;
-  const countNote=(reviewFilter!=null||keywordFilter||searchMatchIds||dateFilter)?`<span class="rcount">${filtered.length} <span class="mut" style="font-weight:400">of ${all.length}</span></span>`:"";
-  const dateNote=dateFilter?`<div class="datefilter">showing <b>${esc(dateFilter.label)}</b> <button class="clearfilter" onclick="setDateFilter('${eid}',null)">clear ✕</button></div>`:"";
+  // compact legend: the % is on each chip; colors are self-evident (green good, red bad, grey mixed),
+  // so only spell out what the % means and the one non-obvious mark (†).
+  const kwNote=`<span class="kwnote">% = appearances in <b>Pros</b> vs Cons · <span class="kwbh">†</span> liked overall, still filed under Cons</span>`;
+  // one active-filter status line: names WHAT is filtering (star / keyword / month / search) + the
+  // count + a clear button. Replaces the buried "X of Y" and the old separate date banner.
+  let filterStatus="";
+  if(reviewFilter!=null) filterStatus=`<b>${reviewFilter}★ reviews</b>`;
+  else if(keywordFilter) filterStatus=`keyword <b>“${esc(keywordFilter)}”</b>`;
+  else if(dateFilter) filterStatus=`<b>${esc(dateFilter.label)}</b>`;
+  else if(searchMatchIds) filterStatus=`search <b>“${esc(searchTerm)}”</b>`;
+  const clearFn=dateFilter?`setDateFilter('${eid}',null)`
+    :keywordFilter?`setKeywordFilter('${eid}',${JSON.stringify(keywordFilter)})`
+    :reviewFilter!=null?`setReviewFilter('${eid}',${reviewFilter})`
+    :`onReviewSearchInput('${eid}','')`;
+  const filterNote=filterStatus?`<div class="filterstatus">${filterStatus} · ${filtered.length} <span class="mut">of ${all.length}</span> `+
+    `<button class="clearfilter" onclick="${clearFn}">clear ✕</button></div>`:"";
   const hlTerm=keywordFilter||searchTerm;
   const rows=list.map(rv=>{
     const date=fmtAge(rv.date);
@@ -1459,8 +1472,9 @@ function renderReviews(eid){
   const selStart=restoreSearch?activeEl.selectionStart:null;
   const selEnd=restoreSearch?activeEl.selectionEnd:null;
   document.getElementById("reviewsBox").innerHTML=
-    `<div class="reviewhead"><div class="rfilters">${filterBtns}${countNote}</div>${dateNote}`+
-    (kwChips?`<div class="kwfilters">${kwChips}</div>${kwNote}`:"")+`</div>`+
+    `<div class="reviewhead"><div class="rfilters">${filterBtns}</div>`+
+    (kwChips?`<div class="kwrow"><div class="kwfilters">${kwChips}</div>${kwNote}</div>`:"")+
+    `${filterNote}</div>`+
     `<div class="reviewbody">${rows}${more}</div>`;
   if(restoreSearch){
     const input=document.querySelector(".rsearch");
