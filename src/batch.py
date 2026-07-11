@@ -848,8 +848,8 @@ function verdictRank(r){const v=verdict(r)[0];return _VRANK[v]??3;}
 // sort by it, click again to flip. sortField null = not sortable (verdict is derived). defaultDir
 // is the natural first click: -1 ascending (names A-Z), +1 descending (higher-is-better metrics).
 const COLS=[
-  ["company","name",-1],["avg","avg",1],["gd delta","gd_delta",1],["rec","recommend",1],
-  ["leaver-gap","leaver_gap",1],["surplus","surplus_warmth",1],["trajectory","trajectory",1],
+  ["company","name",-1],["avg","avg",1],["rec","recommend",1],
+  ["leaver-gap","leaver_gap",1],["SW","surplus_warmth",1],["trajectory","trajectory",1],
   ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict","verdict",1],["★","",0],["👎","",0],
 ];
 let sortKey="leaver_gap", sortDir=1, selected=null;
@@ -956,7 +956,7 @@ ${tabBar("companies")}
     const vcell=vl?`<span class="pill ${vc}">${vl}</span>`:'<span style="color:var(--mut)">clean</span>';
     const {liked,disliked}=triageOf(r.eid);
     return `<tr class="row ${selected===r.name?'sel':''}${disliked?' disliked':''}" onclick="pick('${encodeURIComponent(r.name)}')">
-      <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${gdDelta(r)}</td><td>${fmtPct(r.recommend)}</td>
+      <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${fmtPct(r.recommend)}</td>
       <td>${tdGap(r.leaver_gap)}</td><td>${tdSurplus(r.surplus_warmth)}</td><td>${tdTraj(r)}</td>
       <td>${r.keywords_green??"—"}/10</td><td>${tdHire(r)}</td><td>${vcell}</td>
       <td class="starcell" onclick="toggleLike('${r.eid}',event)" title="${liked?'liked':'mark as liked'}"><span class="star${liked?' on':''}">★</span></td>
