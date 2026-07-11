@@ -331,17 +331,24 @@ def leaver_gap(reviews) -> dict:
     cur_a, ex_a = _avg_rating(cur), _avg_rating(ex)
     gap = round(ex_a - cur_a, 2) if (cur_a is not None and ex_a is not None) else None
 
-    # tenure split among leavers (lengthOfEmployment is 100%, in years; 0 = <1yr)
-    short = [r for r in ex if isinstance(r.get("lengthOfEmployment"), (int, float))
-             and r["lengthOfEmployment"] < 2]
-    long = [r for r in ex if isinstance(r.get("lengthOfEmployment"), (int, float))
-            and r["lengthOfEmployment"] >= 2]
+    # tenure split among leavers. lengthOfEmployment is NOT a year count — it's Glassdoor's coarse
+    # tenure BUCKET code (observed values 0,1,2,4,6,9,20 → <1yr, 1-2, 3-4, 5-7, ...). The one clean,
+    # unambiguous cut is bucket 0 = "left in under a year"; the rest is too coarse to rank on.
+    dated = [r for r in ex if isinstance(r.get("lengthOfEmployment"), (int, float))]
+    short = [r for r in dated if r["lengthOfEmployment"] < 2]
+    long = [r for r in dated if r["lengthOfEmployment"] >= 2]
+    # % of dated leavers who left in under a year. Pairs with a warm gap to spot the "revolving door
+    # that parts on good terms" — but short tenure is often innocent (student workers graduate,
+    # growth-stage churn, layoffs), so this is CONTEXT, not a demerit. See the drill-down footnote.
+    under1yr_pct = round(100.0 * sum(1 for r in dated if r["lengthOfEmployment"] < 1) / len(dated), 1) \
+        if dated else None
     return {
         "currentAvg": _rd(cur_a, 2), "currentN": len(cur),
         "exAvg": _rd(ex_a, 2), "exN": len(ex),
         "gap": gap,
         "shortLeaverAvg": _rd(_avg_rating(short), 2), "shortLeaverN": len(short),
         "longLeaverAvg": _rd(_avg_rating(long), 2), "longLeaverN": len(long),
+        "under1yrPct": under1yr_pct, "datedLeaverN": len(dated),
     }
 
 

@@ -370,6 +370,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "current_avg": lg.get("currentAvg"),
         "leaver_gap": lg.get("gap"),
         "leaver_n": lg.get("exN"),         # former-employee pool size — gates surplus_warmth stability
+        "leaver_under1yr_pct": lg.get("under1yrPct"),   # % of dated leavers gone in <1yr (context, not a demerit)
         "perk_only_pct": a.get("perkOnlyPct"),   # % of 4-5* Pros that are perk-only (see analyze.py)
         # trajectory is now a regression slope (stars/yr) gated by significance.
         # traj_sig flags whether to trust it; non-significant ones grey out in the UI.
@@ -890,6 +891,16 @@ function tdGap(v){if(v==null)return "—";const c=v>-1.0?"g":v<-1.5?"b":"";retur
 // surplus_warmth: leavers rate it warmer (+) or colder (−) than its perk-density predicts.
 // Positive is the outlier we want; ≥+0.5 is the top-decile "compass" hit, ≤−0.5 the anti-outlier.
 function tdSurplus(v){if(v==null)return "—";const c=v>=0.5?"g":v<=-0.5?"b":"";return `<span class="${c}">${v>0?"+":""}${fmtNum(v)}</span>`;}
+// A warm SW built partly on leavers who left FAST is worth a caveat: warmth ≠ retention. But short
+// tenure is usually innocent (student workers graduate, growth-stage churn, layoffs), and the tenure
+// data is coarse (Glassdoor buckets, not months), so this is a neutral footnote, never a demerit.
+// Fires only when SW is warm (>=+0.3) and >40% of dated leavers were gone inside a year.
+function swTenureFootnote(r){
+  if(r.surplus_warmth==null||r.surplus_warmth<0.3) return "";
+  const p=r.leaver_under1yr_pct;
+  if(p==null||p<40) return "";
+  return `<div class="mut" style="margin-top:3px;font-size:11px">↳ but ${Math.round(p)}% of leavers left within a year — warm exits, short tenures (graduating student staff, growth-stage churn, or layoffs?). Warmth isn't retention; check which.</div>`;
+}
 // Lead with Winnow's own computed average (the real signal); when Glassdoor's published rating
 // diverges (capped companies), show it small alongside — that gap IS the signal.
 function tdAvg(r){
@@ -1406,6 +1417,10 @@ async function renderDetail(name){
             <div class="sl">leavers vs. current staff</div>
             <div class="sv">${fmtNum(r.leaver_avg)} <span class="mut">vs</span> ${fmtNum(r.current_avg)} ${gapFlag}</div>
           </div>
+          ${r.surplus_warmth==null?"":`<div class="sigrow ${r.surplus_warmth>=0.5?'good':r.surplus_warmth<=-0.5?'bad':''}">
+            <div class="sl">surplus warmth (SW)</div>
+            <div class="sv">${r.surplus_warmth>0?"+":""}${fmtNum(r.surplus_warmth)} <span class="mut">— leavers rate it ${r.surplus_warmth>=0?"warmer":"colder"} than its perk-density predicts</span>${swTenureFootnote(r)}</div>
+          </div>`}
           <div class="sigrow ${r.burst_flagged?'bad':r.burst_count===0?'good':''}">
             <div class="sl">burst uniformity</div>
             <div class="sv">${burstTxt}</div>
