@@ -1296,7 +1296,7 @@ function distChart(dist,eid){
     const n=dist[s]||0, pct=n/max*100, share=Math.round(n/total*100);
     return `<div class="drow" onclick="setReviewFilter('${eid}',${s})" title="${n} reviews (${share}%)">`+
       `<span class="dl">${s}★</span><div class="dbar-track"><div class="dbar s${s}" style="width:${pct}%"></div></div>`+
-      `<span class="dn">${n}</span></div>`;
+      `<span class="dn">${n} <span class="mut">${share}%</span></span></div>`;
   }).join("")+`</div>`;
 }
 function bandColor(band){
