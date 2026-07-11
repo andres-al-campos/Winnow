@@ -369,6 +369,8 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "leaver_avg": lg.get("exAvg"),
         "current_avg": lg.get("currentAvg"),
         "leaver_gap": lg.get("gap"),
+        "leaver_n": lg.get("exN"),         # former-employee pool size — gates surplus_warmth stability
+        "perk_only_pct": a.get("perkOnlyPct"),   # % of 4-5* Pros that are perk-only (see analyze.py)
         # trajectory is now a regression slope (stars/yr) gated by significance.
         # traj_sig flags whether to trust it; non-significant ones grey out in the UI.
         "trajectory": tj.get("slopePerYear"),
@@ -401,10 +403,70 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
 # Sort keys: which direction is "better" (for the default ranking). Higher-is-better
 # columns sort descending; the gap/trajectory are nuanced so we sort by their raw value.
 _NUMERIC = ("avg", "gd_delta", "recommend", "keywords_green", "leaver_avg", "leaver_gap",
-            "trajectory", "spread", "reviews", "hire_core", "hire_adjacent", "hire_total")
+            "surplus_warmth", "trajectory", "spread", "reviews", "hire_core", "hire_adjacent", "hire_total")
+
+
+def _is_academia(industry) -> bool:
+    i = (industry or "").lower()
+    return any(w in i for w in ("college", "universit", "school", "education",
+                                "research & development"))
+
+
+def _fit_line(pairs):
+    """OLS y = a + b*x over (x, y) pairs. Returns (a, b) or None if degenerate."""
+    n = len(pairs)
+    if n < 8:                       # too few to fit a stable line for a group
+        return None
+    mx = sum(x for x, _ in pairs) / n
+    my = sum(y for _, y in pairs) / n
+    sxx = sum((x - mx) ** 2 for x, _ in pairs)
+    if sxx == 0:
+        return None
+    b = sum((x - mx) * (y - my) for x, y in pairs) / sxx
+    return (my - b * mx, b)
+
+
+# surplus_warmth: leaver_gap residual off a perk_only_pct line, fit SEPARATELY for academia and
+# everyone-else (the confound test showed academia is its own universe — warm at exit despite high
+# perk-talk — while the other sectors are one cold cluster where sector adds nothing). Positive =
+# leavers rate the company WARMER than its perk-density predicts = the outlier we're hunting. Gated:
+# needs a real leaver pool (leaver_n) so a thin-ex-pool gap doesn't ride noise to the top.
+_SURPLUS_MIN_LEAVER_N = 25
+
+
+def _attach_surplus_warmth(rows):
+    """Mutates rows in place, adding 'surplus_warmth'. Two single-variable fits (academia / rest)
+    over confident rows with both perk_only_pct and a stable leaver_gap. None where inputs missing
+    or the leaver pool is too thin to trust the gap."""
+    def eligible(r):
+        return (r and not r.get("low_confidence")
+                and r.get("perk_only_pct") is not None
+                and r.get("leaver_gap") is not None
+                and (r.get("leaver_n") or 0) >= _SURPLUS_MIN_LEAVER_N)
+
+    groups = {True: [], False: []}
+    for r in rows:
+        if eligible(r):
+            groups[_is_academia(r.get("industry"))].append(r)
+    fits = {g: _fit_line([(r["perk_only_pct"], r["leaver_gap"]) for r in rs])
+            for g, rs in groups.items()}
+
+    for r in rows:
+        if not r:
+            continue
+        r["surplus_warmth"] = None
+        if not eligible(r):
+            continue
+        fit = fits.get(_is_academia(r.get("industry")))
+        if fit is None:                 # group too small to fit its own line
+            continue
+        a, b = fit
+        predicted = a + b * r["perk_only_pct"]
+        r["surplus_warmth"] = round(r["leaver_gap"] - predicted, 2)
 
 
 def write_table(rows, sort_key, out=OUT_CSV):
+    _attach_surplus_warmth(rows)
     rows = [r for r in rows if r]
     # Drop sub-floor leakers: Glassdoor's soft RATING_OVERALL filter lets a few sub-4.0 companies
     # slip onto disk. The table is the artifact, so it gates on the PUBLISHED rating (the filter's
@@ -425,7 +487,8 @@ def write_table(rows, sort_key, out=OUT_CSV):
     if sort_key in _NUMERIC:
         rows.sort(key=lambda r: (r.get(sort_key) is None, -(r.get(sort_key) or 0)))
     cols = ["name", "reviews", "low_confidence", "published", "avg", "recommend", "spread", "keywords_green",
-            "leaver_avg", "current_avg", "leaver_gap", "trajectory", "jaggedness", "two_star_pct",
+            "leaver_avg", "current_avg", "leaver_gap", "perk_only_pct", "surplus_warmth",
+            "trajectory", "jaggedness", "two_star_pct",
             "burst_flagged", "burst_count", "length_ratio", "length_band",
             "clustering_cv", "current_employee_pct", "subrating_variance",
             "subrating_gap_widest", "subrating_gap_value",
@@ -786,7 +849,7 @@ function verdictRank(r){const v=verdict(r)[0];return _VRANK[v]??3;}
 // is the natural first click: -1 ascending (names A-Z), +1 descending (higher-is-better metrics).
 const COLS=[
   ["company","name",-1],["avg","avg",1],["gd delta","gd_delta",1],["rec","recommend",1],
-  ["leaver-gap","leaver_gap",1],["trajectory","trajectory",1],
+  ["leaver-gap","leaver_gap",1],["surplus","surplus_warmth",1],["trajectory","trajectory",1],
   ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict","verdict",1],["★","",0],["👎","",0],
 ];
 let sortKey="leaver_gap", sortDir=1, selected=null;
@@ -824,6 +887,9 @@ function headerSort(key){
 }
 // gap = ex - current (higher/closer-to-0 = leavers stayed warm = good; very negative = propped)
 function tdGap(v){if(v==null)return "—";const c=v>-1.0?"g":v<-1.5?"b":"";return `<span class="${c}">${fmtNum(v)}</span>`;}
+// surplus_warmth: leavers rate it warmer (+) or colder (−) than its perk-density predicts.
+// Positive is the outlier we want; ≥+0.5 is the top-decile "compass" hit, ≤−0.5 the anti-outlier.
+function tdSurplus(v){if(v==null)return "—";const c=v>=0.5?"g":v<=-0.5?"b":"";return `<span class="${c}">${v>0?"+":""}${fmtNum(v)}</span>`;}
 // Lead with Winnow's own computed average (the real signal); when Glassdoor's published rating
 // diverges (capped companies), show it small alongside — that gap IS the signal.
 function tdAvg(r){
@@ -891,7 +957,7 @@ ${tabBar("companies")}
     const {liked,disliked}=triageOf(r.eid);
     return `<tr class="row ${selected===r.name?'sel':''}${disliked?' disliked':''}" onclick="pick('${encodeURIComponent(r.name)}')">
       <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${gdDelta(r)}</td><td>${fmtPct(r.recommend)}</td>
-      <td>${tdGap(r.leaver_gap)}</td><td>${tdTraj(r)}</td>
+      <td>${tdGap(r.leaver_gap)}</td><td>${tdSurplus(r.surplus_warmth)}</td><td>${tdTraj(r)}</td>
       <td>${r.keywords_green??"—"}/10</td><td>${tdHire(r)}</td><td>${vcell}</td>
       <td class="starcell" onclick="toggleLike('${r.eid}',event)" title="${liked?'liked':'mark as liked'}"><span class="star${liked?' on':''}">★</span></td>
       <td class="dislikecell" onclick="toggleDislike('${r.eid}',event)" title="${disliked?'disliked':'mark as disliked'}"><span class="thumb${disliked?' on':''}">👎</span></td></tr>`;

@@ -345,6 +345,45 @@ def leaver_gap(reviews) -> dict:
     }
 
 
+# perk_only_pct: the one CODE signal that tracks meaning (vs Haiku work_share -0.45), orthogonal
+# to star, and self-persistent across time (early->late +0.70). Two-gate AND-NOT over 4-5* Pros:
+# a Pro is "perk-only" if it names a concrete PERK and NO substance (mission/growth/people/craft/
+# management). High perk-only% = praise is just the paycheck-and-snacks = the pure-narrative-absent
+# / hollow trap. Lexicons frozen from the validated definition (exact-matched the original corpus).
+_PERK_RX = re.compile(r"\b(" + "|".join([
+    r"pay", r"salary", r"compensat", r"wage", r"income", r"money", r"bonus", r"commission",
+    r"benefit", r"401k", r"retirement", r"pension", r"insurance", r"health\s?care", r"medical", r"dental",
+    r"pto", r"vacation", r"time off", r"paid leave", r"sick (leave|day)", r"holiday", r"days off",
+    r"free (lunch|food|snack|coffee|beer|drink|meal)", r"catered", r"cater", r"kitchen", r"snack", r"stocked",
+    r"perk", r"flexib", r"remote", r"work from home", r"\bwfh\b", r"work.?life", r"balance",
+    r"\bhours\b", r"schedule", r"commut", r"\bgym\b", r"discount", r"stock", r"equity", r"rsu",
+    r"\beasy\b", r"chill", r"laid.?back", r"relaxed", r"low stress", r"\bpto\b", r"unlimited",
+    r"parking", r"office", r"location", r"campus", r"amenit",
+]) + r")", re.I)
+_SUBSTANCE_RX = re.compile(r"\b(" + "|".join([
+    r"mission", r"meaning", r"impact", r"purpose", r"owner", r"autonom", r"growth", r"grow\b",
+    r"learn", r"challeng", r"mentor", r"develop", r"career", r"promot", r"advance",
+    r"smart", r"talent", r"brilliant", r"respect", r"integrity", r"honest", r"ethic",
+    r"passion", r"rewarding", r"fulfil", r"matters", r"responsibilit", r"proud", r"love (the|my) (work|job)",
+    r"innovat", r"cutting edge", r"interesting (work|problem)", r"meaningful",
+    r"leadership", r"manager", r"\bceo\b", r"transparen", r"communicat",
+    r"people", r"team", r"colleague", r"coworker", r"culture", r"support", r"family", r"community",
+    r"help", r"customer", r"client", r"product", r"quality",
+]) + r")", re.I)
+_PERK_MIN_POS = 30   # need this many 4-5* Pros with text for a stable proportion; else None
+
+
+def perk_only_pct(reviews) -> "float | None":
+    """% of 4-5* Pros that name a PERK and NO substance. None if fewer than _PERK_MIN_POS
+    qualifying Pros (proportion too noisy on a thin pool). Feeds surplus_warmth downstream."""
+    pos = [" ".join((r.get("pros") or "").split()) for r in reviews
+           if r.get("ratingOverall") in (4, 5) and (r.get("pros") or "").strip()]
+    if len(pos) < _PERK_MIN_POS:
+        return None
+    perk_only = sum(1 for p in pos if _PERK_RX.search(p) and not _SUBSTANCE_RX.search(p))
+    return round(100.0 * perk_only / len(pos), 1)
+
+
 _TRAJ_SIG = 0.05    # p below this = a real trend we'll trust on the headline
 
 
@@ -1128,6 +1167,7 @@ def analyze(doc: dict, company_name: str | None = None) -> dict:
         "coherence": coherence(reviews, star_avg),
         "keywords": keyword_axis(reviews, company_name=company_name),
         "leaverGap": leaver_gap(reviews),
+        "perkOnlyPct": perk_only_pct(reviews),
         # trajectory gets BOTH windows: the capped recent set (current direction) and the
         # full history (lifetime arc) — a company rising recently but declining long-term
         # is a real, separable story.
