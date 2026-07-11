@@ -686,10 +686,10 @@ tr.row.disliked:hover{opacity:.7;}
 .flag{font-size:11px;padding:4px 9px;border-radius:6px;}
 
 .distchart{display:flex;flex-direction:column;gap:4px;}
-.drow{display:grid;grid-template-columns:22px 1fr 26px;align-items:center;gap:5px;cursor:pointer;padding:1px 0;border-radius:6px;}
+.drow{display:grid;grid-template-columns:22px 1fr 50px;align-items:center;gap:5px;cursor:pointer;padding:1px 0;border-radius:6px;}
 .drow:hover{background:var(--bg);}
 .drow .dl{font-size:10px;color:var(--mut);text-align:right;}
-.drow .dn{font-size:10px;color:var(--mut);}
+.drow .dn{font-size:10px;color:var(--mut);white-space:nowrap;}
 .dbar-track{background:var(--line);border-radius:4px;height:9px;overflow:hidden;}
 .dbar{height:100%;border-radius:4px;min-width:2px;}
 .dbar.s5,.dbar.s4{background:var(--good);}
