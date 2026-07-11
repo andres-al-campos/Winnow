@@ -217,6 +217,16 @@ def _avg_rating(reviews):
     return mean(v) if v else None
 
 
+def _sd_rating(reviews):
+    """Population SD of the overall ratings in a cohort — feeds the empirical-Bayes shrink of
+    surplus_warmth (within-company noise). None if fewer than 2 rated reviews."""
+    v = [r["ratingOverall"] for r in reviews if isinstance(r.get("ratingOverall"), (int, float))]
+    if len(v) < 2:
+        return None
+    m = sum(v) / len(v)
+    return (sum((x - m) ** 2 for x in v) / len(v)) ** 0.5
+
+
 # --------------------------------------------------------------------------- #
 # confidence helpers — every estimate should carry "...but trust me only this much"
 #
@@ -345,6 +355,7 @@ def leaver_gap(reviews) -> dict:
     return {
         "currentAvg": _rd(cur_a, 2), "currentN": len(cur),
         "exAvg": _rd(ex_a, 2), "exN": len(ex),
+        "exSD": _rd(_sd_rating(ex), 3),   # within-cohort rating spread → empirical-Bayes shrink k
         "gap": gap,
         "shortLeaverAvg": _rd(_avg_rating(short), 2), "shortLeaverN": len(short),
         "longLeaverAvg": _rd(_avg_rating(long), 2), "longLeaverN": len(long),

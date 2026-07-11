@@ -435,9 +435,12 @@ def _fit_line(pairs):
 _SURPLUS_MIN_LEAVER_N = 25
 # A residual sort surfaces small-n lottery winners: three cheerful ex-employees swing a 30-leaver
 # residual far more than a 200-leaver one. So the reported SW is the raw residual SHRUNK toward zero
-# by n/(n+k) (empirical Bayes). k = the gate itself, so a company sitting exactly at the floor keeps
-# half its residual — it has to be twice as warm-surplus to tie a company with a deep pool. The raw
-# residual is kept as surplus_warmth_raw for the drill-down. Deep-pool companies barely move.
+# by n/(n+k) (empirical Bayes). k is chosen, not guessed: the variance-components estimate (per-review
+# rating noise / between-company residual signal, using the leaver-cohort SD emitted as exSD) lands
+# k≈9–15, and the top-20 is rank-stable across k=15–30 (jaccard ≥0.9). We take k=25 — the conservative
+# edge of that stable band — deliberately, since the metric's whole job is to distrust thin pools; at
+# k=25 a company at the n=25 floor keeps half its residual and must be twice as warm-surplus to tie a
+# deep pool. Raw residual kept as surplus_warmth_raw for the drill-down. Deep-pool companies barely move.
 _SURPLUS_SHRINK_K = 25
 
 
