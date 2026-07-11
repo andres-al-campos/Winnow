@@ -651,6 +651,15 @@ def avg_word_count_by_star(reviews) -> dict:
             for s in range(1, 6)}
 
 
+def avg_word_count(reviews) -> "float|None":
+    """Mean words per review over the combined text — a liveness signal: real reviewers
+    write; hollow/placeholder profiles (test entries, drive-by noise) run terse. None if
+    no rated reviews. Its meaning is corpus-relative, so batch.py attaches the percentile."""
+    counts = [len(_review_text(r).split()) for r in reviews
+              if isinstance(r.get("ratingOverall"), (int, float))]
+    return round(mean(counts), 1) if counts else None
+
+
 # --------------------------------------------------------------------------- #
 # boolean coherence
 # --------------------------------------------------------------------------- #
@@ -1182,6 +1191,7 @@ def analyze(doc: dict, company_name: str | None = None) -> dict:
             "subRatingVariance": _rd(subrating_variance(reviews)),
         },
         "wordCountByStar": avg_word_count_by_star(reviews),
+        "avgWordCount": avg_word_count(reviews),   # liveness; percentile attached in batch.py
         "coherence": coherence(reviews, star_avg),
         "keywords": keyword_axis(reviews, company_name=company_name),
         "leaverGap": leaver_gap(reviews),

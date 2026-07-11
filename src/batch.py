@@ -389,6 +389,8 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "length_ratio": (a["lengthByStar"] or {}).get("ratio"),
         "length_percentile": (a["lengthByStar"] or {}).get("percentile"),
         "length_band": (a["lengthByStar"] or {}).get("band"),
+        "avg_words": a.get("avgWordCount"),           # liveness; corpus percentile attached below
+        "words_percentile": None,                     # filled by _attach_liveness (corpus-relative)
         "clustering_cv": a["fivestarPanel"].get("clusteringCV"),
         "current_employee_pct": a["fivestarPanel"].get("currentEmployeePct"),
         "subrating_variance": a["fivestarPanel"].get("subRatingVariance"),
@@ -479,8 +481,22 @@ def _attach_surplus_warmth(rows):
         r["surplus_warmth"] = round(resid * n / (n + _SURPLUS_SHRINK_K), 2)
 
 
+def _attach_liveness(rows):
+    """Mutates rows in place, filling 'words_percentile' — where each company's avg_words falls in
+    the corpus (0 = tersest). A liveness read, not a quality one: the floor flags hollow/placeholder
+    profiles (blahblah.com sits at ~0) that every fraud-detector passes because noise has no tells."""
+    vals = sorted(r["avg_words"] for r in rows if r and r.get("avg_words") is not None)
+    n = len(vals)
+    for r in rows:
+        if not r or r.get("avg_words") is None:
+            continue
+        below = sum(1 for v in vals if v < r["avg_words"])
+        r["words_percentile"] = round(100 * below / n) if n else None
+
+
 def write_table(rows, sort_key, out=OUT_CSV):
     _attach_surplus_warmth(rows)
+    _attach_liveness(rows)
     rows = [r for r in rows if r]
     # Drop sub-floor leakers: Glassdoor's soft RATING_OVERALL filter lets a few sub-4.0 companies
     # slip onto disk. The table is the artifact, so it gates on the PUBLISHED rating (the filter's
@@ -909,6 +925,18 @@ function tdSurplus(v){if(v==null)return "—";const c=v>=0.5?"g":v<=-0.5?"b":"";
 // tenure is usually innocent (student workers graduate, growth-stage churn, layoffs), and the tenure
 // data is coarse (Glassdoor buckets, not months), so this is a neutral footnote, never a demerit.
 // Fires only when SW is warm (>=+0.3) and >40% of dated leavers were gone inside a year.
+// A tiny 10-cell curve showing where a company's avg review length sits in the corpus (0 = tersest).
+// The lit cell is its percentile bin; the leftmost bins are the hollow/placeholder floor.
+function wordsCurve(pct){
+  if(pct==null) return "";
+  const lit=Math.min(9,Math.floor(pct/10));
+  let s="";
+  for(let i=0;i<10;i++){
+    const on=i===lit;
+    s+=`<span style="display:inline-block;width:5px;height:10px;margin-right:1px;vertical-align:middle;border-radius:1px;background:${on?(pct<=3?'var(--warn)':'var(--ink)'):'var(--line)'}"></span>`;
+  }
+  return `<span title="${pct}th percentile of corpus avg review length">${s}</span>`;
+}
 function swTenureFootnote(r){
   if(r.surplus_warmth==null||r.surplus_warmth<0.3) return "";
   const p=r.leaver_under1yr_pct;
@@ -1364,6 +1392,8 @@ async function renderDetail(name){
   const burstTxt=burstHead+(burstDetail?`<div class="burstdetail">${burstDetail}</div>`:"");
   const lengthTxt=r.length_ratio==null?"not enough reviews in both groups"
     :`<span class="${bandColor(r.length_band)}">${r.length_band}</span> (${r.length_percentile!=null?r.length_percentile+"th pct, ":""}5★/floor ratio ${r.length_ratio})`;
+  const livenessTxt=r.avg_words==null?"no rated reviews"
+    :`<b>${r.avg_words}</b> words/review · ${wordsCurve(r.words_percentile)} <span class="mut">${r.words_percentile}th pct of corpus${r.words_percentile!=null&&r.words_percentile<=3?" — terse; verify it's a real single company (see locations)":""}</span>`;
   const panelTxt=r.clustering_cv==null?"not enough 5★ reviews to check"
     :`clustering CV ${r.clustering_cv} · ${fmtPct(r.current_employee_pct)} from current staff · sub-rating var ${r.subrating_variance}`;
   const subgapTxt=r.subrating_gap_widest==null?"not enough leaver/current coverage per dimension"
@@ -1453,6 +1483,10 @@ async function renderDetail(name){
           <div class="sigrow ${r.length_band&&r.length_band.startsWith('far below')?'bad':''}">
             <div class="sl">5★ length vs own floor</div>
             <div class="sv">${lengthTxt}</div>
+          </div>
+          <div class="sigrow ${r.words_percentile!=null&&r.words_percentile<=3?'warn':''}">
+            <div class="sl">liveness · avg review length</div>
+            <div class="sv">${livenessTxt}</div>
           </div>
           <div class="sigrow ${r.current_employee_pct!=null&&r.current_employee_pct>0.9?'warn':''}">
             <div class="sl">5★ panel</div>
