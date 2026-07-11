@@ -433,12 +433,18 @@ def _fit_line(pairs):
 # leavers rate the company WARMER than its perk-density predicts = the outlier we're hunting. Gated:
 # needs a real leaver pool (leaver_n) so a thin-ex-pool gap doesn't ride noise to the top.
 _SURPLUS_MIN_LEAVER_N = 25
+# A residual sort surfaces small-n lottery winners: three cheerful ex-employees swing a 30-leaver
+# residual far more than a 200-leaver one. So the reported SW is the raw residual SHRUNK toward zero
+# by n/(n+k) (empirical Bayes). k = the gate itself, so a company sitting exactly at the floor keeps
+# half its residual — it has to be twice as warm-surplus to tie a company with a deep pool. The raw
+# residual is kept as surplus_warmth_raw for the drill-down. Deep-pool companies barely move.
+_SURPLUS_SHRINK_K = 25
 
 
 def _attach_surplus_warmth(rows):
-    """Mutates rows in place, adding 'surplus_warmth'. Two single-variable fits (academia / rest)
-    over confident rows with both perk_only_pct and a stable leaver_gap. None where inputs missing
-    or the leaver pool is too thin to trust the gap."""
+    """Mutates rows in place, adding 'surplus_warmth' (n-shrunk) and 'surplus_warmth_raw' (residual).
+    Two single-variable fits (academia / rest) over confident rows with both perk_only_pct and a
+    stable leaver_gap. None where inputs missing or the leaver pool is too thin to trust the gap."""
     def eligible(r):
         return (r and not r.get("low_confidence")
                 and r.get("perk_only_pct") is not None
@@ -456,6 +462,7 @@ def _attach_surplus_warmth(rows):
         if not r:
             continue
         r["surplus_warmth"] = None
+        r["surplus_warmth_raw"] = None
         if not eligible(r):
             continue
         fit = fits.get(_is_academia(r.get("industry")))
@@ -463,7 +470,10 @@ def _attach_surplus_warmth(rows):
             continue
         a, b = fit
         predicted = a + b * r["perk_only_pct"]
-        r["surplus_warmth"] = round(r["leaver_gap"] - predicted, 2)
+        resid = r["leaver_gap"] - predicted
+        n = r["leaver_n"]
+        r["surplus_warmth_raw"] = round(resid, 2)
+        r["surplus_warmth"] = round(resid * n / (n + _SURPLUS_SHRINK_K), 2)
 
 
 def write_table(rows, sort_key, out=OUT_CSV):
@@ -488,7 +498,8 @@ def write_table(rows, sort_key, out=OUT_CSV):
     if sort_key in _NUMERIC:
         rows.sort(key=lambda r: (r.get(sort_key) is None, -(r.get(sort_key) or 0)))
     cols = ["name", "reviews", "low_confidence", "published", "avg", "recommend", "spread", "keywords_green",
-            "leaver_avg", "current_avg", "leaver_gap", "perk_only_pct", "surplus_warmth",
+            "leaver_avg", "current_avg", "leaver_gap", "leaver_n", "perk_only_pct",
+            "surplus_warmth", "surplus_warmth_raw",
             "trajectory", "jaggedness", "two_star_pct",
             "burst_flagged", "burst_count", "length_ratio", "length_band",
             "clustering_cv", "current_employee_pct", "subrating_variance",
@@ -900,6 +911,17 @@ function swTenureFootnote(r){
   const p=r.leaver_under1yr_pct;
   if(p==null||p<40) return "";
   return `<div class="mut" style="margin-top:3px;font-size:11px">↳ but ${Math.round(p)}% of leavers left within a year — warm exits, short tenures (graduating student staff, growth-stage churn, or layoffs?). Warmth isn't retention; check which.</div>`;
+}
+// SW is the raw residual shrunk toward 0 by n/(n+25) so thin leaver pools can't top the sort on a
+// few cheerful ex-employees. Show the pool size, and when the raw residual was pulled down materially
+// (thin pool), name it — a big residual on a small pool is a rumor until the pool deepens.
+function swShrinkFootnote(r){
+  const n=r.leaver_n, raw=r.surplus_warmth_raw;
+  if(n==null) return "";
+  let s=`<div class="mut" style="margin-top:3px;font-size:11px">↳ on ${n} leaver reviews`;
+  if(raw!=null && Math.abs(raw-r.surplus_warmth)>=0.15)
+    s+=`; raw residual ${raw>0?"+":""}${fmtNum(raw)}, shrunk for the thin pool`;
+  return s+`.</div>`;
 }
 // Lead with Winnow's own computed average (the real signal); when Glassdoor's published rating
 // diverges (capped companies), show it small alongside — that gap IS the signal.
@@ -1419,7 +1441,7 @@ async function renderDetail(name){
           </div>
           ${r.surplus_warmth==null?"":`<div class="sigrow ${r.surplus_warmth>=0.5?'good':r.surplus_warmth<=-0.5?'bad':''}">
             <div class="sl">surplus warmth (SW)</div>
-            <div class="sv">${r.surplus_warmth>0?"+":""}${fmtNum(r.surplus_warmth)} <span class="mut">— leavers rate it ${r.surplus_warmth>=0?"warmer":"colder"} than its perk-density predicts</span>${swTenureFootnote(r)}</div>
+            <div class="sv">${r.surplus_warmth>0?"+":""}${fmtNum(r.surplus_warmth)} <span class="mut">— leavers rate it ${r.surplus_warmth>=0?"warmer":"colder"} than its perk-density predicts</span>${swShrinkFootnote(r)}${swTenureFootnote(r)}</div>
           </div>`}
           <div class="sigrow ${r.burst_flagged?'bad':r.burst_count===0?'good':''}">
             <div class="sl">burst uniformity</div>
