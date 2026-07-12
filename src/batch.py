@@ -407,7 +407,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
 # Sort keys: which direction is "better" (for the default ranking). Higher-is-better
 # columns sort descending; the gap/trajectory are nuanced so we sort by their raw value.
 _NUMERIC = ("avg", "gd_delta", "recommend", "keywords_green", "leaver_avg", "leaver_gap",
-            "surplus_warmth", "trajectory", "spread", "reviews", "hire_core", "hire_adjacent", "hire_total")
+            "surplus_warmth", "omega", "trajectory", "spread", "reviews", "hire_core", "hire_adjacent", "hire_total")
 
 
 def _is_academia(industry) -> bool:
@@ -515,9 +515,82 @@ def _attach_liveness(rows):
         r["words_percentile"] = round(100 * below / n) if n else None
 
 
+# Omega (Ω) — the composite this session converged on. Ranks on the axes that SURVIVED falsification,
+# floors on the ones that only ever correlated with the average. avg is an admission ticket (>=3.8),
+# never a ranking term (everything correlates with it — see the day's meta findings). SW is the trust
+# spine; perk% a hype penalty (low perk = good, hence the minus); neg/pos length ratio the liveness
+# tilt (orthogonal to avg, r=-0.07). Two hard docks: a terse profile (bottom-decile word count = the
+# hollow-junk tell blahblah.com trips) and an inverted neg/pos ratio (<1.0 = coached-praise shape).
+# trajectory is deliberately absent — it's biased by the incomplete most-recent time bucket.
+_OMEGA_W = {"surplus_warmth": 0.55, "perk_only_pct": -0.22, "negpos_ratio": 0.23}
+_OMEGA_AVG_FLOOR = 3.8
+_OMEGA_TERSE_PCTL = 10       # words_percentile <= this = terse → dock
+_OMEGA_INVERT_RATIO = 1.0    # neg/pos ratio < this = inverted (praise out-writes grievance) → dock
+_OMEGA_TERSE_DOCK = 0.5
+_OMEGA_INVERT_DOCK = 0.5
+
+
+def _npr(r):
+    """neg/pos length ratio as a bare float, or None. Stored as a dict ({} when ungated: <10 pos/neg)."""
+    d = r.get("negpos_ratio") or {}
+    return d.get("ratio")
+
+
+def _attach_omega(rows):
+    """Mutates rows in place, adding 'omega' — the pinned composite (see _OMEGA_W). Must run AFTER
+    _attach_surplus_warmth and _attach_liveness (it reads their outputs). Score is a weighted sum of
+    z-scores over the ELIGIBLE pool (confident, SW present, avg>=floor), so it's corpus-relative: change
+    the corpus and the numbers move — that's intended, it's a within-pool standing, not an absolute.
+    A gated-out neg/pos ratio contributes z=0 (neutral) rather than dropping the company, so the ~half
+    of the pool below the 10-pos/10-neg gate still gets an Omega from its SW + perk. None when ineligible."""
+    def eligible(r):
+        return (r and r.get("surplus_warmth") is not None
+                and not r.get("low_confidence")
+                and r.get("avg") is not None and r["avg"] >= _OMEGA_AVG_FLOOR)
+
+    pool = [r for r in rows if eligible(r)]
+    for r in rows:
+        if r is not None:
+            r["omega"] = None
+    if len(pool) < 3:                    # too few to z-score meaningfully
+        return
+
+    # z-score stats per axis over the eligible pool. neg/pos uses only companies that HAVE a ratio,
+    # so the mean/sd reflect the real distribution; missing rows then map to z=0 (the pool mean).
+    def _get(r, k):
+        return _npr(r) if k == "negpos_ratio" else r.get(k)
+
+    stats = {}
+    for k in _OMEGA_W:
+        vals = [_get(r, k) for r in pool]
+        vals = [v for v in vals if v is not None]
+        if len(vals) < 2:
+            stats[k] = (0.0, 1.0)
+            continue
+        mu = sum(vals) / len(vals)
+        var = sum((v - mu) ** 2 for v in vals) / len(vals)
+        stats[k] = (mu, (var ** 0.5) or 1.0)
+
+    for r in pool:
+        score = 0.0
+        for k, w in _OMEGA_W.items():
+            v = _get(r, k)
+            mu, sd = stats[k]
+            z = 0.0 if v is None else (v - mu) / sd     # missing → neutral
+            score += w * z
+        if (r.get("words_percentile") is not None
+                and r["words_percentile"] <= _OMEGA_TERSE_PCTL):
+            score -= _OMEGA_TERSE_DOCK
+        npr = _npr(r)
+        if npr is not None and npr < _OMEGA_INVERT_RATIO:
+            score -= _OMEGA_INVERT_DOCK
+        r["omega"] = round(score, 2)
+
+
 def write_table(rows, sort_key, out=OUT_CSV):
     _attach_surplus_warmth(rows)
     _attach_liveness(rows)
+    _attach_omega(rows)
     rows = [r for r in rows if r]
     # Drop sub-floor leakers: Glassdoor's soft RATING_OVERALL filter lets a few sub-4.0 companies
     # slip onto disk. The table is the artifact, so it gates on the PUBLISHED rating (the filter's
@@ -539,7 +612,7 @@ def write_table(rows, sort_key, out=OUT_CSV):
         rows.sort(key=lambda r: (r.get(sort_key) is None, -(r.get(sort_key) or 0)))
     cols = ["name", "reviews", "low_confidence", "published", "avg", "recommend", "spread", "keywords_green",
             "leaver_avg", "current_avg", "leaver_gap", "leaver_n", "perk_only_pct",
-            "surplus_warmth", "surplus_warmth_raw",
+            "surplus_warmth", "surplus_warmth_raw", "omega",
             "trajectory", "jaggedness", "two_star_pct",
             "burst_flagged", "burst_count", "length_ratio", "length_band",
             "clustering_cv", "current_employee_pct", "subrating_variance",
@@ -903,7 +976,7 @@ function verdictRank(r){const v=verdict(r)[0];return _VRANK[v]??3;}
 // is the natural first click: -1 ascending (names A-Z), +1 descending (higher-is-better metrics).
 const COLS=[
   ["company","name",-1],["avg","avg",1],["rec","recommend",1],
-  ["leaver-gap","leaver_gap",1],["SW","surplus_warmth",1],["trajectory","trajectory",1],
+  ["leaver-gap","leaver_gap",1],["SW","surplus_warmth",1],["Ω","omega",1],["trajectory","trajectory",1],
   ["keywords","keywords_green",1],["hiring","hire_core",1],["verdict","verdict",1],["★","",0],["👎","",0],
 ];
 let sortKey="leaver_gap", sortDir=1, selected=null;
@@ -944,6 +1017,10 @@ function tdGap(v){if(v==null)return "—";const c=v>-1.0?"g":v<-1.5?"b":"";retur
 // surplus_warmth: leavers rate it warmer (+) or colder (−) than its perk-density predicts.
 // Positive is the outlier we want; ≥+0.5 is the top-decile "compass" hit, ≤−0.5 the anti-outlier.
 function tdSurplus(v){if(v==null)return "—";const c=v>=0.5?"g":v<=-0.5?"b":"";return `<span class="${c}">${v>0?"+":""}${fmtNum(v)}</span>`;}
+// Ω — the pinned composite: 0.55·z(SW) − 0.22·z(perk) + 0.23·z(neg/pos ratio), minus 0.5 for a terse
+// profile and 0.5 for an inverted ratio; gated to avg≥3.8. Corpus-relative, so it's a within-pool
+// standing (change the pool, the numbers move). "—" for anything that misses the avg gate or lacks SW.
+function tdOmega(v){if(v==null)return '<span class="mut">—</span>';const c=v>=0.6?"g":v<=-0.6?"b":"";return `<span class="${c}" title="Ω composite (avg≥3.8 gate; SW − perk + neg/pos, docked for terse/inverted)">${v>0?"+":""}${fmtNum(v)}</span>`;}
 // A warm SW built partly on leavers who left FAST is worth a caveat: warmth ≠ retention. But short
 // tenure is usually innocent (student workers graduate, growth-stage churn, layoffs), and the tenure
 // data is coarse (Glassdoor buckets, not months), so this is a neutral footnote, never a demerit.
@@ -1044,7 +1121,7 @@ ${tabBar("companies")}
     const {liked,disliked}=triageOf(r.eid);
     return `<tr class="row ${selected===r.name?'sel':''}${disliked?' disliked':''}" onclick="pick('${encodeURIComponent(r.name)}')">
       <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${fmtPct(r.recommend)}</td>
-      <td>${tdGap(r.leaver_gap)}</td><td>${tdSurplus(r.surplus_warmth)}</td><td>${tdTraj(r)}</td>
+      <td>${tdGap(r.leaver_gap)}</td><td>${tdSurplus(r.surplus_warmth)}</td><td>${tdOmega(r.omega)}</td><td>${tdTraj(r)}</td>
       <td>${r.keywords_green??"—"}/10</td><td>${tdHire(r)}</td><td>${vcell}</td>
       <td class="starcell" onclick="toggleLike('${r.eid}',event)" title="${liked?'liked':'mark as liked'}"><span class="star${liked?' on':''}">★</span></td>
       <td class="dislikecell" onclick="toggleDislike('${r.eid}',event)" title="${disliked?'disliked':'mark as disliked'}"><span class="thumb${disliked?' on':''}">👎</span></td></tr>`;
