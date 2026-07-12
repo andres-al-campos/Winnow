@@ -86,6 +86,12 @@ DUNBAR = 150                          # below this, flag the analysis as low-con
 STAGE_A_THROTTLE_RETRIES = 3
 STAGE_A_THROTTLE_PAUSE = 20           # seconds, multiplied by attempt number
 
+# Backfill tolerates far more than a page-crawl: it's a long unattended sweep of thousands of single
+# companies, and a lone failure just means "skip, retry next run" — cheap. Only a CONSECUTIVE streak
+# signals real rate-limiting. Give up after this many in a row (not cumulative — reset on any success).
+BACKFILL_MAX_CONSEC = 8
+BACKFILL_FAIL_PAUSE = 15              # seconds, multiplied by the current consecutive-failure streak
+
 # The Glassdoor size bands that overlap the target. From the filter file (ref/filter.json).
 KEEP_BANDS = set(FILTER["discovery"]["size_bands"])
 ALL_BANDS = ["1 to 50", "51 to 200", "201 to 500", "501 to 1000",
@@ -844,29 +850,34 @@ def backfill_counts(s, candidates: list[dict], limit: int | None = None,
         print(f"Backfill — {total} in-band candidates missing reviewCount"
               + (f"; doing {len(todo)} this run (--limit {limit})" if limit else "")
               + f"\n  ~{len(todo) * 1.4 / 60:.0f} min at 1.2s/company (writes candidates.json as it goes)")
-    filled = throttles = 0
+    # CONSECUTIVE failures (reset on any success) are the real rate-limit signal — a lone bad company
+    # (malformed profile, transient blip) should be skipped and left null, not counted toward a global
+    # give-up budget. Only a back-to-back run of failures means we're actually throttled; then back off
+    # + re-bootstrap, and give up only after BACKFILL_MAX_CONSEC in a row. Skips are cheap (the next run
+    # retries every still-null company), so we tolerate a lot before stopping.
+    filled = consec_fail = 0
     winnow.report_status("backfill", state="starting", total=len(todo), i=0, filled=0)
     for c in todo:
         eid, name = c["employerId"], c.get("name") or "?"
         try:
             c["reviewCount"] = _count_from_bff(s, int(eid))
         except Exception as e:
-            # Treat any fetch failure like Stage A/B do: back off, re-bootstrap, retry once. Leave
-            # reviewCount None on repeated failure so the next run retries it (never poisons the field).
-            if throttles >= STAGE_A_THROTTLE_RETRIES:
+            consec_fail += 1
+            if consec_fail >= BACKFILL_MAX_CONSEC:
                 if verbose:
-                    print(f"  E{eid} {name}: still failing after {throttles} retries ({type(e).__name__}); "
-                          f"leaving null, stopping (filled {filled})")
+                    print(f"  E{eid} {name}: {consec_fail} failures in a row ({type(e).__name__}) — "
+                          f"likely rate-limited; stopping (filled {filled}, re-run to resume)")
                 break
-            throttles += 1
-            wait = STAGE_A_THROTTLE_PAUSE * throttles
+            # Back off proportionally to the streak + re-bootstrap the session, then move on to the NEXT
+            # company (this one stays null and gets retried next run). A short streak barely pauses.
+            wait = BACKFILL_FAIL_PAUSE * consec_fail
             if verbose:
-                print(f"  E{eid} {name}: fetch failed ({type(e).__name__}); "
-                      f"re-bootstrap + retry in {wait}s ({throttles}/{STAGE_A_THROTTLE_RETRIES})")
+                print(f"  E{eid} {name}: fetch failed ({type(e).__name__}); skip + "
+                      f"re-bootstrap, {wait}s pause ({consec_fail}/{BACKFILL_MAX_CONSEC} in a row)")
             time.sleep(wait)
             s = winnow.new_session()
             continue
-        throttles = 0
+        consec_fail = 0
         rc = c["reviewCount"]
         conf = "low" if (rc is not None and rc < DUNBAR) else ("ok" if rc else "unknown")
         c["confidence"] = conf
