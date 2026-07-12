@@ -446,11 +446,31 @@ _SURPLUS_MIN_LEAVER_N = 25
 # deep pool. Raw residual kept as surplus_warmth_raw for the drill-down. Deep-pool companies barely move.
 _SURPLUS_SHRINK_K = 25
 
+# The gap alone is level-blind: a small gap over a LOW leaver base ("leavers rate it 2.9, current 3.1")
+# scores the same surplus as a small gap over a warm base ("leavers 4.1, current 4.3") — but only the
+# second is actually a warm company. surplus_warmth is a SURPLUS-above-a-threshold metric, so it must
+# know the threshold. warm_gap docks the gap by however far the leaver level sits BELOW this floor;
+# a company whose leavers clear it is untouched (max(0, ...) = 0), one below it is penalized in
+# proportion to the shortfall. 3.5 = the "clears it" line (Lucasfilm sits just above; see the
+# threshold sweep — the population has no natural valley, so this is a chosen floor, not a found one).
+_SURPLUS_WARM_FLOOR = 3.5
+
+
+def _warm_gap(r):
+    """leaver_gap docked by how far the leaver LEVEL falls short of the warmth floor. Equals the raw
+    gap when leavers already clear the floor. Feeds surplus_warmth so it measures surplus-above-a-bar,
+    not surplus-relative-to-itself. leaver_gap/leaver_avg themselves are left UNCHANGED — this only
+    reshapes the SW input."""
+    la = r.get("leaver_avg")
+    penalty = max(0.0, _SURPLUS_WARM_FLOOR - la) if la is not None else 0.0
+    return r["leaver_gap"] - penalty
+
 
 def _attach_surplus_warmth(rows):
     """Mutates rows in place, adding 'surplus_warmth' (n-shrunk) and 'surplus_warmth_raw' (residual).
     Two single-variable fits (academia / rest) over confident rows with both perk_only_pct and a
-    stable leaver_gap. None where inputs missing or the leaver pool is too thin to trust the gap."""
+    stable leaver_gap. None where inputs missing or the leaver pool is too thin to trust the gap.
+    The fit and residual use warm_gap (level-aware), not the raw gap — see _warm_gap."""
     def eligible(r):
         return (r and not r.get("low_confidence")
                 and r.get("perk_only_pct") is not None
@@ -461,7 +481,7 @@ def _attach_surplus_warmth(rows):
     for r in rows:
         if eligible(r):
             groups[_is_academia(r.get("industry"))].append(r)
-    fits = {g: _fit_line([(r["perk_only_pct"], r["leaver_gap"]) for r in rs])
+    fits = {g: _fit_line([(r["perk_only_pct"], _warm_gap(r)) for r in rs])
             for g, rs in groups.items()}
 
     for r in rows:
@@ -476,7 +496,7 @@ def _attach_surplus_warmth(rows):
             continue
         a, b = fit
         predicted = a + b * r["perk_only_pct"]
-        resid = r["leaver_gap"] - predicted
+        resid = _warm_gap(r) - predicted
         n = r["leaver_n"]
         r["surplus_warmth_raw"] = round(resid, 2)
         r["surplus_warmth"] = round(resid * n / (n + _SURPLUS_SHRINK_K), 2)
@@ -835,7 +855,9 @@ const siteLabel = r => r.website?"website":r.wiki?"wikipedia":"search";
 function trustFlags(r){
   const flags=[];
   if(r.leaver_gap!=null&&r.leaver_gap<-1.5) flags.push(["leavers disagree sharply with current staff","bad"]);
-  else if(r.leaver_gap!=null&&r.leaver_gap>=-1.0) flags.push(["leavers still rate it highly","good"]);
+  // "still rate it highly" must mean the LEVEL is actually high — a small gap over a low base isn't
+  // warmth (leavers at 2.9 vs current 3.1 has gap -0.2 but nobody rates it highly). Gate on leaver_avg.
+  else if(r.leaver_avg!=null&&r.leaver_avg>=3.5&&r.leaver_gap!=null&&r.leaver_gap>=-1.0) flags.push(["leavers still rate it highly","good"]);
   if(r.burst_flagged) flags.push([`${r.burst_count} templated review-volume burst${r.burst_count===1?"":"s"}`,"bad"]);
   else if(r.burst_count===0) flags.push(["no review bursts detected","good"]);
   if(r.length_band&&r.length_band.startsWith("far below")) flags.push(["5★ reviews are suspiciously short","bad"]);
@@ -1148,7 +1170,9 @@ function pick(enc){
   const idx=sorted().findIndex(x=>x.name===name);
   if(idx>=0) document.querySelectorAll("tr.row")[idx]?.classList.add("sel");
   const r=byName(name);
-  const gapFlag=r.leaver_gap==null?"":r.leaver_gap>-1.0?'<span class="g">★ still high</span>':r.leaver_gap<-1.5?'<span class="b">⚠ propped</span>':"";
+  // ★ still high requires the leaver LEVEL to clear the warmth floor (3.5), not just a small gap —
+  // otherwise a low-base company with a narrow gap wears a green "still high" it hasn't earned.
+  const gapFlag=r.leaver_gap==null?"":(r.leaver_avg!=null&&r.leaver_avg>=3.5&&r.leaver_gap>-1.0)?'<span class="g">★ still high</span>':r.leaver_gap<-1.5?'<span class="b">⚠ propped</span>':"";
   // trajectory shows recent + lifetime slopes; only a SIGNIFICANT slope gets a direction word
   const trendTxt=(s,sig,p)=>s==null?"—":(sig?`<b>${(s>0?"+":"")+s.toFixed(2)}★/yr</b> ${s>0?'<span class="g">rising</span>':'<span class="b">sliding</span>'}`:`<span class="mut">${(s>0?"+":"")+s.toFixed(2)}★/yr · trend not established${p!=null?` (p=${p})`:""}</span>`);
   const recentTxt=trendTxt(r.trajectory,r.traj_sig,r.traj_p);
@@ -1365,7 +1389,9 @@ async function renderDetail(name){
   if(!r){ document.getElementById("app").innerHTML='<a href="#" class="back">← back</a><div class="empty">Unknown company.</div>'; return; }
   currentDetailName=name;
   tempHalfLife="2";
-  const gapFlag=r.leaver_gap==null?"":r.leaver_gap>-1.0?'<span class="g">★ still high</span>':r.leaver_gap<-1.5?'<span class="b">⚠ propped</span>':"";
+  // ★ still high requires the leaver LEVEL to clear the warmth floor (3.5), not just a small gap —
+  // otherwise a low-base company with a narrow gap wears a green "still high" it hasn't earned.
+  const gapFlag=r.leaver_gap==null?"":(r.leaver_avg!=null&&r.leaver_avg>=3.5&&r.leaver_gap>-1.0)?'<span class="g">★ still high</span>':r.leaver_gap<-1.5?'<span class="b">⚠ propped</span>':"";
   const trendTxt=(s,sig,p)=>s==null?"—":(sig?`<b>${(s>0?"+":"")+s.toFixed(2)}★/yr</b> ${s>0?'<span class="g">rising</span>':'<span class="b">sliding</span>'}`:`<span class="mut">${(s>0?"+":"")+s.toFixed(2)}★/yr · trend not established${p!=null?` (p=${p})`:""}</span>`);
   const recentTxt=trendTxt(r.trajectory,r.traj_sig,r.traj_p);
   const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
@@ -1477,7 +1503,7 @@ async function renderDetail(name){
       <div class="sidesection">
         <h3>Trust signals</h3>
         <div class="siglist">
-          <div class="sigrow ${r.leaver_gap!=null&&r.leaver_gap<-1.5?'bad':r.leaver_gap!=null&&r.leaver_gap>=-1.0?'good':''}">
+          <div class="sigrow ${r.leaver_gap!=null&&r.leaver_gap<-1.5?'bad':(r.leaver_avg!=null&&r.leaver_avg>=3.5&&r.leaver_gap!=null&&r.leaver_gap>=-1.0)?'good':''}">
             <div class="sl">leavers vs. current staff</div>
             <div class="sv">${fmtNum(r.leaver_avg)} <span class="mut">vs</span> ${fmtNum(r.current_avg)} ${gapFlag}</div>
           </div>
