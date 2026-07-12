@@ -660,6 +660,33 @@ def avg_word_count(reviews) -> "float|None":
     return round(mean(counts), 1) if counts else None
 
 
+def neg_pos_length_ratio(reviews) -> "dict|None":
+    """How much wordier are the negative (1-2★) reviews than the positive (4-5★) ones.
+    A second liveness axis, orthogonal to the star average (corr -0.07): the ordinary
+    human shape is ~2x (a grievance is a story, praise is a shrug); 3x+ means a maximally
+    alive workforce (unfaked essays); below ~1.2x, and especially inverted below 1.0x,
+    is the astroturf tell — coached praise out-writing real grievance. Gated: needs >=10
+    positive AND >=10 negative reviews (thin pools give wild ratios, same trap as
+    leaver-gap). Returns {ratio, pos_words, neg_words, pos_n, neg_n} or None if ungated."""
+    pos, neg = [], []
+    for r in reviews:
+        v = r.get("ratingOverall")
+        if not isinstance(v, (int, float)):
+            continue
+        w = len(_review_text(r).split())
+        if round(v) >= 4:
+            pos.append(w)
+        elif round(v) <= 2:
+            neg.append(w)
+    if len(pos) < 10 or len(neg) < 10:
+        return None
+    pa, na = mean(pos), mean(neg)
+    if not pa:
+        return None
+    return {"ratio": round(na / pa, 2), "pos_words": round(pa, 1),
+            "neg_words": round(na, 1), "pos_n": len(pos), "neg_n": len(neg)}
+
+
 # --------------------------------------------------------------------------- #
 # boolean coherence
 # --------------------------------------------------------------------------- #
@@ -1192,6 +1219,7 @@ def analyze(doc: dict, company_name: str | None = None) -> dict:
         },
         "wordCountByStar": avg_word_count_by_star(reviews),
         "avgWordCount": avg_word_count(reviews),   # liveness; percentile attached in batch.py
+        "negPosLengthRatio": neg_pos_length_ratio(reviews),   # liveness axis 2; gated >=10 pos/neg
         "coherence": coherence(reviews, star_avg),
         "keywords": keyword_axis(reviews, company_name=company_name),
         "leaverGap": leaver_gap(reviews),

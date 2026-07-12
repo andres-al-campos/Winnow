@@ -391,6 +391,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "length_band": (a["lengthByStar"] or {}).get("band"),
         "avg_words": a.get("avgWordCount"),           # liveness; corpus percentile attached below
         "words_percentile": None,                     # filled by _attach_liveness (corpus-relative)
+        "negpos_ratio": (a.get("negPosLengthRatio") or {}),   # liveness axis 2; {} if ungated (<10 pos/neg)
         "clustering_cv": a["fivestarPanel"].get("clusteringCV"),
         "current_employee_pct": a["fivestarPanel"].get("currentEmployeePct"),
         "subrating_variance": a["fivestarPanel"].get("subRatingVariance"),
@@ -1394,6 +1395,14 @@ async function renderDetail(name){
     :`<span class="${bandColor(r.length_band)}">${r.length_band}</span> (${r.length_percentile!=null?r.length_percentile+"th pct, ":""}5★/floor ratio ${r.length_ratio})`;
   const livenessTxt=r.avg_words==null?"no rated reviews"
     :`<b>${r.avg_words}</b> words/review · ${wordsCurve(r.words_percentile)} <span class="mut">${r.words_percentile}th pct of corpus${r.words_percentile!=null&&r.words_percentile<=3?" — terse; verify it's a real single company (see locations)":""}</span>`;
+  const np=r.negpos_ratio||{}, npr=np.ratio;
+  const npNote=npr==null?""
+    :npr<1?" — inverted: praise out-writes grievance; verify it isn't coached"
+    :npr<1.2?" — flat: negatives barely wordier than positives"
+    :npr>=3?" — highly engaged: leavers write essays, hard to fake"
+    :"";
+  const negPosTxt=npr==null?"not enough reviews in both groups (need ≥10 each)"
+    :`negatives <b>${npr}×</b> the length of positives <span class="mut">(neg ${np.neg_words}w vs pos ${np.pos_words}w · ${np.pos_n}+/${np.neg_n}−)${npNote}</span>`;
   const panelTxt=r.clustering_cv==null?"not enough 5★ reviews to check"
     :`clustering CV ${r.clustering_cv} · ${fmtPct(r.current_employee_pct)} from current staff · sub-rating var ${r.subrating_variance}`;
   const subgapTxt=r.subrating_gap_widest==null?"not enough leaver/current coverage per dimension"
@@ -1487,6 +1496,10 @@ async function renderDetail(name){
           <div class="sigrow ${r.words_percentile!=null&&r.words_percentile<=3?'warn':''}">
             <div class="sl">liveness · avg review length</div>
             <div class="sv">${livenessTxt}</div>
+          </div>
+          <div class="sigrow ${npr!=null&&npr<1.2?'warn':''}">
+            <div class="sl">liveness · neg vs pos length</div>
+            <div class="sv">${negPosTxt}</div>
           </div>
           <div class="sigrow ${r.current_employee_pct!=null&&r.current_employee_pct>0.9?'warn':''}">
             <div class="sl">5★ panel</div>
