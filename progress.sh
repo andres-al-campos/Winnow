@@ -108,9 +108,18 @@ if live:
     print(line)
     # A finished phase leaves state="done" in the status file and stops updating it. Say so
     # plainly — otherwise the watcher just shows an ever-older heartbeat and never announces the end.
+    #
+    # Only 'scraping' and 'backfill' are TERMINAL — nothing runs after them, so their 'done' is the
+    # end of the run. 'discover'/'hiring-check' also write 'done', but that's just a handoff: the next
+    # phase (a separate process) starts moments later, so exiting there would quit mid-pipeline.
+    TERMINAL = ("scraping", "backfill")
     if state == "done":
-        print(f"\n✓ {label} COMPLETE — {live.get('i','?')}/{live.get('total','?')} done. "
-              f"(this phase has finished; the watcher will keep idling until you Ctrl-C)")
+        if live_phase in TERMINAL:
+            print(f"\n✓ {label} COMPLETE — {live.get('i','?')}/{live.get('total','?')} done. "
+                  f"Run finished.")
+            print("__WINNOW_DONE__")   # sentinel: the watch loop greps for this to stop watching
+        else:
+            print(f"\n✓ {label} done — handing off to the next phase…")
     elif age is not None:
         stale = "   ⚠ STALE (>120s) — may have died" if age > 120 and state not in ("STOPPED_RATE_LIMIT",) else ""
         print(f"heartbeat {age}s ago{stale}")
@@ -120,16 +129,22 @@ PY
 }
 
 case "${1:-watch}" in
-  once) summary ;;
+  once) summary | grep -v '^__WINNOW_DONE__$' ;;
   log)
     [ -f "$LOG" ] || { echo "no $LOG yet — the scrape log only exists once phase 2 (batch.py) starts."; exit 1; }
     tail -f "$LOG" ;;
   watch|*)
+    # Default: watch live, then auto-exit once the LAST phase is done (summary prints a
+    # __WINNOW_DONE__ sentinel on a terminal 'done'). Pass 'watch --no-exit' to idle forever
+    # instead (Ctrl-C to leave) — useful if you want the panel to stay up after the run ends.
+    no_exit=""
+    [ "${2:-}" = "--no-exit" ] && no_exit=1
     while true; do
+      out="$(summary)"
       clear
       echo "Winnow batch  ·  $(date '+%H:%M:%S')  ·  Ctrl-C to stop watching (batch keeps running)"
       echo "────────────────────────────────────────────────────────────────────"
-      summary
+      echo "$out" | grep -v '^__WINNOW_DONE__$'
       echo
       # The scrape log is written only by phase 2. During phase 1 (discover) it holds a PRIOR
       # session's scrape tail — misleading — so suppress it and point at the live discover line above.
@@ -139,6 +154,13 @@ case "${1:-watch}" in
       else
         echo "recent:"
         [ -f "$LOG" ] && tail -6 "$LOG" | sed 's/^/  /'
+      fi
+      # Terminal phase finished → stop watching (unless --no-exit). The batch process itself
+      # already exited; there's nothing left to update, so idling would just spin.
+      if [ -z "$no_exit" ] && printf '%s' "$out" | grep -q '^__WINNOW_DONE__$'; then
+        echo
+        echo "watcher exiting (run complete). Re-run ./progress.sh once to re-check, or watch --no-exit to idle."
+        break
       fi
       sleep 5
     done ;;
