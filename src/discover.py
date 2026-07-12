@@ -845,6 +845,7 @@ def backfill_counts(s, candidates: list[dict], limit: int | None = None,
               + (f"; doing {len(todo)} this run (--limit {limit})" if limit else "")
               + f"\n  ~{len(todo) * 1.4 / 60:.0f} min at 1.2s/company (writes candidates.json as it goes)")
     filled = throttles = 0
+    winnow.report_status("backfill", state="starting", total=len(todo), i=0, filled=0)
     for c in todo:
         eid, name = c["employerId"], c.get("name") or "?"
         try:
@@ -873,7 +874,10 @@ def backfill_counts(s, candidates: list[dict], limit: int | None = None,
         if verbose:
             print(f"  E{eid} {name:<40} reviews={rc} ({conf})")
         CANDIDATES.write_text(json.dumps(candidates, indent=2, ensure_ascii=False))
+        winnow.report_status("backfill", state="filling", total=len(todo), i=filled,
+                             filled=filled, company=name, reviews=rc)
         time.sleep(1.2)
+    winnow.report_status("backfill", state="done", total=len(todo), i=filled, filled=filled)
     return filled
 
 
@@ -1104,8 +1108,13 @@ def main():
         print(f"\n→ candidates.json ({len(candidates)} total; +{filled} counts backfilled this run)")
         remaining = sum(1 for c in candidates
                         if c.get("reviewCount") is None and c.get("sizeBand") in KEEP_BANDS)
-        print(f"  {remaining} in-band candidates still missing reviewCount"
-              + ("" if remaining == 0 else " — re-run to continue"))
+        if remaining == 0:
+            floor = FILTER.get("analysis", {}).get("min_reviews", DUNBAR)   # pipeline's low-confidence floor
+            ready = sum(1 for c in candidates if (c.get("reviewCount") or 0) >= floor)
+            print(f"\n✓ BACKFILL COMPLETE — every in-band candidate now has a reviewCount.")
+            print(f"  {ready} candidates clear the {floor}-review floor and are ready to scrape.")
+        else:
+            print(f"  {remaining} in-band candidates still missing reviewCount — re-run to continue")
         return 0
 
     # Graph mode takes its standing defaults from the filter file; flags still override (a passed

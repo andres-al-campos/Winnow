@@ -36,7 +36,8 @@ live = load(status_path)
 history = load(history_path)
 
 PHASES = ("discover", "hiring-check", "scraping")
-LABELS = {"discover": "discover", "hiring-check": "hiring-check", "scraping": "scrape"}
+LABELS = {"discover": "discover", "hiring-check": "hiring-check", "scraping": "scrape",
+          "backfill": "backfill-counts"}
 
 # Older status files (pre-multi-phase) have no "phase" key. Their state vocabularies don't
 # overlap except "done", so infer from state as a fallback rather than showing a bare "?".
@@ -93,6 +94,10 @@ if live:
         line = f"→ {label}: {state}  |  {live.get('i','?')}/{live.get('total','?')}  |  hiring {live.get('hiring','?')}"
         if live.get("company"):
             line += f"  |  last: {live['company']}"
+    elif live_phase == "backfill":
+        line = f"→ {label}: {state}  |  {live.get('i','?')}/{live.get('total','?')} filled"
+        if live.get("company"):
+            line += f"  |  last: {live['company']} ({live.get('reviews','?')} reviews)"
     else:
         line = f"→ {label}: {state}  |  {live.get('company','-')} ({live.get('i','?')}/{live.get('total','?')})"
         if live.get("page"):
@@ -101,8 +106,13 @@ if live:
             line += f"  |  {live['waiting']}"
         line += f"  |  scraped this run: {live.get('scraped_this_run','?')}"
     print(line)
-    if age is not None:
-        stale = "   ⚠ STALE (>120s) — may have died" if age > 120 and state not in ("done", "STOPPED_RATE_LIMIT") else ""
+    # A finished phase leaves state="done" in the status file and stops updating it. Say so
+    # plainly — otherwise the watcher just shows an ever-older heartbeat and never announces the end.
+    if state == "done":
+        print(f"\n✓ {label} COMPLETE — {live.get('i','?')}/{live.get('total','?')} done. "
+              f"(this phase has finished; the watcher will keep idling until you Ctrl-C)")
+    elif age is not None:
+        stale = "   ⚠ STALE (>120s) — may have died" if age > 120 and state not in ("STOPPED_RATE_LIMIT",) else ""
         print(f"heartbeat {age}s ago{stale}")
 
 print(f"on disk: {len([f for f in os.listdir('data/reviews') if f.startswith('employer-')]) if os.path.isdir('data/reviews') else 0} companies scraped total")
