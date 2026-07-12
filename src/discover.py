@@ -823,6 +823,60 @@ def stage_b(s, employers: dict[int, str], sort_by: str = "reviews",
     return candidates
 
 
+def backfill_counts(s, candidates: list[dict], limit: int | None = None,
+                    verbose=True) -> int:
+    """Fill in reviewCount for backlog candidates the /graph path left null.
+
+    The directory search returns the 7 ratings but not the review count (see _graph_candidate),
+    so companies discovered that way carry reviewCount=None. This walks them and backfills the
+    count from the reviews BFF — one cheap call per company, ~150-600x cheaper than a full scrape,
+    the same number Stage C gates against. Skips companies whose sizeBand isn't a keeper (they'd be
+    gated on size anyway — no point spending the call). Mutates candidates in place, writing
+    candidates.json after each fill so a throttle or kill loses at most one company; a resumed run
+    picks up the remaining nulls automatically. `limit` caps how many are backfilled this run (the
+    'do a chunk in the background' knob). Returns the number filled."""
+    todo = [c for c in candidates
+            if c.get("reviewCount") is None and c.get("sizeBand") in KEEP_BANDS]
+    total = len(todo)
+    if limit is not None:
+        todo = todo[:limit]
+    if verbose:
+        print(f"Backfill — {total} in-band candidates missing reviewCount"
+              + (f"; doing {len(todo)} this run (--limit {limit})" if limit else "")
+              + f"\n  ~{len(todo) * 1.4 / 60:.0f} min at 1.2s/company (writes candidates.json as it goes)")
+    filled = throttles = 0
+    for c in todo:
+        eid, name = c["employerId"], c.get("name") or "?"
+        try:
+            c["reviewCount"] = _count_from_bff(s, int(eid))
+        except Exception as e:
+            # Treat any fetch failure like Stage A/B do: back off, re-bootstrap, retry once. Leave
+            # reviewCount None on repeated failure so the next run retries it (never poisons the field).
+            if throttles >= STAGE_A_THROTTLE_RETRIES:
+                if verbose:
+                    print(f"  E{eid} {name}: still failing after {throttles} retries ({type(e).__name__}); "
+                          f"leaving null, stopping (filled {filled})")
+                break
+            throttles += 1
+            wait = STAGE_A_THROTTLE_PAUSE * throttles
+            if verbose:
+                print(f"  E{eid} {name}: fetch failed ({type(e).__name__}); "
+                      f"re-bootstrap + retry in {wait}s ({throttles}/{STAGE_A_THROTTLE_RETRIES})")
+            time.sleep(wait)
+            s = winnow.new_session()
+            continue
+        throttles = 0
+        rc = c["reviewCount"]
+        conf = "low" if (rc is not None and rc < DUNBAR) else ("ok" if rc else "unknown")
+        c["confidence"] = conf
+        filled += 1
+        if verbose:
+            print(f"  E{eid} {name:<40} reviews={rc} ({conf})")
+        CANDIDATES.write_text(json.dumps(candidates, indent=2, ensure_ascii=False))
+        time.sleep(1.2)
+    return filled
+
+
 def _sort_candidates(candidates: list[dict], sort_by: str) -> None:
     """In-place sort for the checkpoint. 'tz' puts earlier-than-Central HQs first (unknown last);
     'rating' is descending overall star (graph path); 'reviews' is descending review count."""
@@ -1033,7 +1087,26 @@ def main():
                     help="After discovery, run the full batch scrape+analyze pass over the updated "
                          "candidates.json — the whole pipeline (filter → candidates → hiring gate → "
                          "scrape → analyze → winnow.html) in one command. Writes the dashboard.")
+    ap.add_argument("--backfill-counts", action="store_true",
+                    help="Backfill reviewCount for existing candidates the /graph path left null "
+                         "(count-only, one cheap BFF call each, ~1.2s/company). No new discovery. "
+                         "Skips out-of-band companies. Writes candidates.json incrementally so it's "
+                         "resumable; pair with --limit N to do a chunk (e.g. in the background).")
     args = ap.parse_args()
+
+    # Backfill mode: no discovery, just fill reviewCount on the existing backlog. Runs before any
+    # of the graph/jobs default-wrangling below (none of it applies).
+    if args.backfill_counts:
+        s = winnow.new_session()
+        candidates = _load_candidates()
+        limit = args.limit if args.limit != 10 else None   # --limit defaults to 10; treat unset as all
+        filled = backfill_counts(s, candidates, limit=limit)
+        print(f"\n→ candidates.json ({len(candidates)} total; +{filled} counts backfilled this run)")
+        remaining = sum(1 for c in candidates
+                        if c.get("reviewCount") is None and c.get("sizeBand") in KEEP_BANDS)
+        print(f"  {remaining} in-band candidates still missing reviewCount"
+              + ("" if remaining == 0 else " — re-run to continue"))
+        return 0
 
     # Graph mode takes its standing defaults from the filter file; flags still override (a passed
     # --sort / --no-us-only / --tz-max-offset wins). The jobs path keeps its original behavior.
