@@ -77,7 +77,20 @@ def report_status(phase: str, **fields) -> None:
     already finished — the two together are what progress.sh renders.
     """
     fields["phase"] = phase
-    fields["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    fields["updated"] = now
+    # Preserve the run's start time across the phase's updates: 'starting' stamps it,
+    # later 'filling'/'scanning' writes carry the same STATUS_FILE's 'started' forward
+    # (as long as the phase hasn't changed), so progress.sh can show "batch started HH:MM".
+    started = now if fields.get("state") == "starting" else None
+    if started is None and STATUS_FILE.exists():
+        try:
+            prev = json.loads(STATUS_FILE.read_text())
+            if prev.get("phase") == phase and prev.get("started"):
+                started = prev["started"]
+        except (json.JSONDecodeError, OSError):
+            pass
+    fields["started"] = started or now
     STATUS_FILE.parent.mkdir(exist_ok=True)
     STATUS_FILE.write_text(json.dumps(fields, indent=2))
     if fields.get("state") in ("done", "STOPPED_RATE_LIMIT"):

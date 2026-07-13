@@ -35,6 +35,41 @@ def load(p):
 live = load(status_path)
 history = load(history_path)
 
+# When did this run start? report_status stamps 'started' on the live phase and carries it
+# forward. Print it above the phase checklist so the panel opens with "batch started HH:MM".
+# Fallback for a run whose process predates the 'started' field: read the phase process's
+# own start time from ps (robust — survives status-file churn), matched by its script name.
+started = live.get("started")
+if not started and live.get("phase"):
+    import subprocess, re
+    tag = {"backfill": "--backfill-counts", "discover": "discover.py",
+           "scraping": "batch.py", "hiring-check": "hiring.py"}.get(live["phase"])
+    if tag:
+        try:
+            out = subprocess.run(["ps", "-axo", "lstart=,command="],
+                                 capture_output=True, text=True, timeout=3).stdout
+            for ln in out.splitlines():
+                if tag in ln and "grep" not in ln and "progress.sh" not in ln:
+                    import datetime
+                    m = re.match(r"(.{24})\s", ln)
+                    if m:
+                        t = datetime.datetime.strptime(m.group(1).strip(), "%c")
+                        started = t.strftime("%Y-%m-%d %H:%M:%S")
+                        break
+        except Exception:
+            pass
+if started:
+    try:
+        import datetime
+        t0 = datetime.datetime.strptime(started, "%Y-%m-%d %H:%M:%S")
+        elapsed = datetime.datetime.now() - t0
+        mins = int(elapsed.total_seconds() // 60)
+        ago = f"{mins//60}h {mins%60}m ago" if mins >= 60 else f"{mins}m ago"
+        print(f"batch started: {started}  ({ago})")
+    except ValueError:
+        print(f"batch started: {started}")
+    print()
+
 PHASES = ("discover", "hiring-check", "scraping")
 LABELS = {"discover": "discover", "hiring-check": "hiring-check", "scraping": "scrape",
           "backfill": "backfill-counts"}
@@ -146,15 +181,18 @@ case "${1:-watch}" in
       echo "────────────────────────────────────────────────────────────────────"
       echo "$out" | grep -v '^__WINNOW_DONE__$'
       echo
-      # The scrape log is written only by phase 2. During phase 1 (discover) it holds a PRIOR
-      # session's scrape tail — misleading — so suppress it and point at the live discover line above.
+      # The scrape log (batch_progress.log) is written ONLY by the phase-2 scrape. For any other
+      # phase — discover, backfill — it holds a PRIOR session's scrape tail, which is misleading
+      # noise (the recent-reviews scroll took most of a past run but says nothing about THIS one).
+      # So only tail it while scraping/hiring-check are live; otherwise point at the live line above.
       phase="$(cat "$PHASE_MARKER" 2>/dev/null)"
-      if [ "$phase" = "discover" ]; then
-        echo "recent: (discovery writes no per-line log — see the live 'discover' line above)"
-      else
-        echo "recent:"
-        [ -f "$LOG" ] && tail -6 "$LOG" | sed 's/^/  /'
-      fi
+      case "$phase" in
+        scraping|hiring-check)
+          echo "recent:"
+          [ -f "$LOG" ] && tail -6 "$LOG" | sed 's/^/  /' ;;
+        *)
+          echo "recent: (no per-line log this phase — see the live '$phase' line above)" ;;
+      esac
       # Terminal phase finished → stop watching (unless --no-exit). The batch process itself
       # already exited; there's nothing left to update, so idling would just spin.
       if [ -z "$no_exit" ] && printf '%s' "$out" | grep -q '^__WINNOW_DONE__$'; then
