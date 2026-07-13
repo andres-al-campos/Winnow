@@ -11,6 +11,9 @@ var/
 winnow.html
 launchd/com.winnow.track.plist
 
+# Research notes — writing/analysis, not needed to run the code
+docs/
+
 # Env / secrets
 .env
 
