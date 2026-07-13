@@ -365,7 +365,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "spread": c.get("spread"),
         "keywords_green": k.get("green"),
         "keywords": [{"term": t["term"], "color": t["color"], "prosShare": t.get("prosShare"),
-                      "backhanded": t.get("backhanded"), "reviews": t.get("reviews")} for t in (k.get("top") or [])],
+                      "starColor": t.get("starColor"), "reviews": t.get("reviews")} for t in (k.get("top") or [])],
         "leaver_avg": lg.get("exAvg"),
         "current_avg": lg.get("currentAvg"),
         "leaver_gap": lg.get("gap"),
@@ -831,19 +831,13 @@ tr.row.disliked:hover{opacity:.7;}
 .kwfilters .kw.bp.on{border-color:var(--bad);}
 .kwfilters .kw.np.on{border-color:var(--ink);}
 .kwpct{margin-left:5px;opacity:0.7;font-variant-numeric:tabular-nums;font-size:10px;}
-.kwbh{margin-left:2px;color:var(--bad);font-weight:700;}
-/* chips on the left, compact legend pushed to the right of the same row */
-.kwrow{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;}
-.kwrow .kwfilters{flex:1;min-width:0;}
-.kwnote{font-size:10.5px;color:var(--mut);line-height:1.4;text-align:right;white-space:nowrap;flex-shrink:0;padding-top:2px;}
-@media(max-width:640px){.kwrow{flex-direction:column;}.kwnote{text-align:left;white-space:normal;}}
-/* the active-filter status line: "<count> · <filters> · [clear]  … keyword star-spread on the right" */
+.kwbh{margin-left:2px;color:var(--good);font-weight:700;}
+.kwlegend{font-size:10.5px;color:var(--mut);line-height:1.4;text-align:right;margin-top:4px;}
+/* the active-filter status line: "<count> · <filters> · [clear]" */
 .filterstatus{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;color:var(--ink);flex-wrap:wrap;}
 .filterstatus b{font-weight:600;}
 .fstext{color:var(--ink);}
 .fscount{font-weight:600;color:var(--good);}
-.kwspread{margin-left:auto;font-size:12px;color:var(--mut);}
-.kwspread b{color:var(--ink);}
 .review{border-top:0.5px solid var(--line);padding:12px 0;}
 .review:first-child{border-top:0;}
 .review .meta{font-size:12px;color:var(--mut);margin-bottom:6px;display:flex;gap:8px;align-items:center;}
@@ -1737,12 +1731,9 @@ function renderReviews(eid){
     // pct = share of this word's mentions typed in the Pros box (vs Cons). The reviewer's own
     // good/bad verdict on the topic. null = only appeared in summaries, no pros/cons box.
     const pct=(k.prosShare==null)?"":`<span class="kwpct">${Math.round(k.prosShare*100)}%</span>`;
-    const bh=k.backhanded?`<span class="kwbh" title="Mentioned mostly in high-star reviews, but those reviewers still filed it under Cons — they like the company and still call this a downside.">†</span>`:"";
+    const bh=k.starColor==="green"?`<span class="kwbh" title="Mentioned mostly in 4-5★ reviews.">†</span>`:"";
     return `<span class="kw ${c}${on?' on':''}" onclick="setKeywordFilter('${eid}','${esc(k.term).replace(/'/g,"\\\\'")}')">${k.term}${pct}${bh}</span>`;
   }).join("");
-  // compact legend: the % is on each chip; colors are self-evident (green good, red bad, grey mixed),
-  // so only spell out what the % means and the one non-obvious mark (†).
-  const kwNote=`<span class="kwnote">% = appearances in <b>Pros</b> vs Cons · <span class="kwbh">†</span> liked overall, still filed under Cons</span>`;
   // active-filter status line, phrased as one sentence: "42 of 210 reviews with 5 stars and
   // “management”". Star and keyword STACK and read "reviews with X and Y"; date/search are exclusive
   // (their handlers clear the rest) and read "reviews from <month>" / "reviews matching <query>".
@@ -1758,16 +1749,8 @@ function renderReviews(eid){
     if(keywordFilter) withParts.push(`<b>“${esc(keywordFilter)}”</b>`);
     if(withParts.length) clause="with "+(withParts.length===1?withParts[0]:withParts.join(" and "));
   }
-  // star spread of the active keyword's matches — "appears mostly in 4-5★ reviews", shown at the
-  // right of the row so you see WHERE the topic is talked about without leaving the review list.
-  let kwSpread="";
-  if(keywordFilter){
-    const hi=filtered.filter(x=>x.ratingOverall>=4).length, lo=filtered.length-hi;
-    const lean=filtered.length===0?"":hi>=lo?`mostly <b>4-5★</b> (${hi} of ${filtered.length})`:`mostly <b>1-3★</b> (${lo} of ${filtered.length})`;
-    if(lean) kwSpread=`<span class="kwspread">appears ${lean}</span>`;
-  }
   const filterNote=clause?`<div class="filterstatus"><span class="fstext"><span class="fscount">${filtered.length}</span> <span class="mut">of ${all.length}</span> reviews ${clause}</span> `+
-    `<button class="clearfilter" onclick="clearAllFilters('${eid}')">clear ✕</button>${kwSpread}</div>`:"";
+    `<button class="clearfilter" onclick="clearAllFilters('${eid}')">clear ✕</button></div>`:"";
   const hlTerm=keywordFilter||searchTerm;
   const rows=list.map(rv=>{
     const date=fmtAge(rv.date);
@@ -1786,7 +1769,8 @@ function renderReviews(eid){
   const selEnd=restoreSearch?activeEl.selectionEnd:null;
   document.getElementById("reviewsBox").innerHTML=
     `<div class="reviewhead"><div class="rfilters">${filterBtns}</div>`+
-    (kwChips?`<div class="kwrow"><div class="kwfilters">${kwChips}</div>${kwNote}</div>`:"")+
+    (kwChips?`<div class="kwrow"><div class="kwfilters">${kwChips}</div>`+
+      `<div class="kwlegend">% = appearances in <b>Pros</b> vs Cons · <span class="kwbh">†</span> mentioned mostly in 4-5★ reviews</div></div>`:"")+
     `${filterNote}</div>`+
     `<div class="reviewbody">${rows}${more}</div>`;
   if(restoreSearch){
