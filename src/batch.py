@@ -522,7 +522,17 @@ def _attach_liveness(rows):
 # tilt (orthogonal to avg, r=-0.07). Two hard docks: a terse profile (bottom-decile word count = the
 # hollow-junk tell blahblah.com trips) and an inverted neg/pos ratio (<1.0 = coached-praise shape).
 # trajectory is deliberately absent — it's biased by the incomplete most-recent time bucket.
-_OMEGA_W = {"surplus_warmth": 0.55, "perk_only_pct": -0.22, "negpos_ratio": 0.23}
+#
+# The weights are ROLE-STRUCTURED, not fitted. A disjoint-window forecast test (2026-07-13) showed
+# warmth is the strongest and most self-persistent axis (predicts future warmth at +0.56 vs the raw
+# star's +0.22), so it dominates. perk% and neg/pos can't be ranked against it by forecast — warmth
+# contaminates any target it's part of, and both are too data-hungry to measure on a 6-month window
+# (n=11-19). So they stay SMALL: perk big enough to dock the hype cluster without fighting warmth,
+# neg/pos a provisional liveness nudge until more data lets it be measured. The forecast-optimal blend
+# is warmth-only, but that's deliberately NOT used — it would rank a warm-but-hollow hyped company at
+# the top, which the perk/neg-pos penalties exist to prevent (a ranking-quality goal the forecast can't
+# see). Exact decimals sit in a flat basin; warmth-dominant is the only part the data forces. 60/20/20.
+_OMEGA_W = {"surplus_warmth": 0.60, "perk_only_pct": -0.20, "negpos_ratio": 0.20}
 _OMEGA_AVG_FLOOR = 3.8
 _OMEGA_TERSE_PCTL = 10       # words_percentile <= this = terse → dock
 _OMEGA_INVERT_RATIO = 1.0    # neg/pos ratio < this = inverted (praise out-writes grievance) → dock
