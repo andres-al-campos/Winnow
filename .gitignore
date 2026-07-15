@@ -14,9 +14,11 @@ launchd/com.winnow.track.plist
 # Research notes — writing/analysis, not needed to run the code
 docs/
 
-# One-off analysis scripts + archived residue
+# One-off analysis scripts + archived residue — experiments that steered
+# development direction; kept on disk for reference, not needed to run the code
 scratchpad/
 scratchpad_*
+scripts/analysis/
 
 # Env / secrets
 .env
