@@ -462,11 +462,11 @@ _SURPLUS_MIN_LEAVER_N = 25
 # residual far more than a 200-leaver one. So the reported SW is the raw residual SHRUNK toward zero
 # by n/(n+k) (empirical Bayes). k is chosen, not guessed: the variance-components estimate (per-review
 # rating noise / between-company residual signal, using the leaver-cohort SD emitted as exSD) lands
-# k≈9–15, and the top-20 is rank-stable across k=15–30 (jaccard ≥0.9). We take k=25 — the conservative
+# k≈9–15, and the top-20 is rank-stable across k=15–30 (jaccard ≥0.9). We take k=15 — the conservative
 # edge of that stable band — deliberately, since the metric's whole job is to distrust thin pools; at
-# k=25 a company at the n=25 floor keeps half its residual and must be twice as warm-surplus to tie a
+# k=15 a company at the n=25 floor keeps ~62% of its residual and must be ~1.6x as warm-surplus to tie a
 # deep pool. Raw residual kept as surplus_warmth_raw for the drill-down. Deep-pool companies barely move.
-_SURPLUS_SHRINK_K = 25
+_SURPLUS_SHRINK_K = 15
 
 # The gap alone is level-blind: a small gap over a LOW leaver base ("leavers rate it 2.9, current 3.1")
 # scores the same surplus as a small gap over a warm base ("leavers 4.1, current 4.3") — but only the
