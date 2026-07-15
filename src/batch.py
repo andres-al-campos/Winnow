@@ -82,7 +82,10 @@ GAP_MIN, GAP_MAX = 4.0, 9.0
 # Consecutive 403s that trip the IP-block circuit breaker. A stale session 403s once
 # then recovers (winnow re-bootstraps); a run of them means the IP itself is blocked, and
 # continuing only hardens a temporary ban. Mirrors discover.py's BACKFILL_MAX_CONSEC.
-MAX_CONSEC_403 = 8
+# 10 = 3.3× the worst consecutive-403 streak ever seen in a healthy run (3, per the
+# overnight logs), so false stops are effectively impossible, and a real ban stops after
+# ~10 wasted requests instead of thousands.
+MAX_CONSEC_403 = 10
 
 
 def load_candidates():
