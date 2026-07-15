@@ -196,12 +196,12 @@ The tracker surfaces the evidence and lets you judge. Details in [`docs/VERIFY.m
 | `progress.sh` | Live view of a running batch (working / waiting / dead) |
 | `src/enrich.py` | Keyless company descriptions (website + Wikipedia chain) |
 | `src/track.py`, `src/diff.py` | Hiring-velocity collection + analysis (secondary) |
-| `src/install_schedule.py` | launchd plist for scheduled tracking |
-| `launchd/` | The plist template + the generated, machine-specific plist (gitignored) |
-| `data/` | `reviews/` (scraped, parsed) + `raw/` (pre-parse API responses) + `analysis/` (scored output) + `intervals/` (hiring-velocity store) — all gitignored |
+| `scripts/install-tracker.sh` | Install the daily tracker as a launchd agent |
+| `launchd/` | The generated, machine-specific plist (gitignored); template + installer live in `scripts/` |
+| `data/` | `reviews/` (scraped, parsed) + `raw/` (pre-parse API responses) + `analysis/` (scored output) + `postings/` (job-posting history store) — all gitignored |
 | `var/` | Generated/runtime files — candidate pool, caches, dashboard, heartbeat, logs (gitignored) |
 | `ref/` | `filter.json` (the candidate definition) + `industries.json` |
-| `probes/` | Throwaway diagnostics that proved the endpoint shapes |
+| `scripts/` | Standalone tools: tracker installer + plist template, and throwaway endpoint-shape probes (`probe*.py`) |
 | `docs/` | `SPEC.md` (original spec), `VERIFY.md` (live-confirmed truth), `QUESTIONS.md` |
 
 `docs/SPEC.md` is the original specification; `docs/VERIFY.md` records what's been confirmed against
