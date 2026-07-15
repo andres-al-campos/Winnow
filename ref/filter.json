@@ -133,5 +133,16 @@
     "Private Households",
     "Real Estate Agencies"
   ],
-  "_exclude_note": "Discovery exclude list for Winnow. Industries to SKIP when paging /graph. Built 2026-06-29 from the user's rules: no services/extrovert-heavy, no legal, no marketing, no defense, no gov-spending-embedded, no healthcare, no gambling. KEPT (against first instinct): all finance, energy/mining/utilities, education. Match is by industry id against ref/industries.json."
+  "_exclude_note": "Discovery exclude list for Winnow. Industries to SKIP when paging /graph. Built 2026-06-29 from the user's rules: no services/extrovert-heavy, no legal, no marketing, no defense, no gov-spending-embedded, no healthcare, no gambling. KEPT (against first instinct): all finance, energy/mining/utilities, education. Match is by industry id against ref/industries.json.",
+  "omega": {
+    "surplus_warmth": 0.60,
+    "perk_only_pct": -0.20,
+    "negpos_ratio": 0.20,
+    "avg_floor": 3.8,
+    "terse_pctl": 10,
+    "terse_dock": 0.5,
+    "invert_ratio": 1.0,
+    "invert_dock": 0.5,
+    "_note": "Weights for the Ω composite score. Applied as z-score weighted sum over eligible pool (surplus_warmth present, low_confidence=False, avg>=avg_floor). negpos_ratio gate: companies without ratio (need >=10 pos & >=10 neg reviews) get z=0 (neutral). Two hard docks: terse (words_percentile <= terse_pctl) subtracts terse_dock; inverted neg/pos ratio (< invert_ratio) subtracts invert_dock. Weights are role-structured (hand-tuned for ranking quality), not fitted. Forecast-optimal blend is warmth-only, but perk/neg-pos penalties exist to prevent warm-but-hollow companies ranking high — a ranking-quality goal the forecast can't see."
+  }
 }

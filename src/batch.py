@@ -421,7 +421,8 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
                                  if a["subratingCohortGap"].get("sufficient") else None),
         # monthly stacked-bar + dual-EMA series for the temporal trust widget (detail page only;
         # not a CSV column — too large, and the table view doesn't render charts).
-        "temporal": a.get("temporal"),
+        # Temporal is lazy-loaded via /temporal/{eid} endpoint — not embedded in the main HTML payload.
+        # "temporal": a.get("temporal"),
     }
 
 
@@ -544,21 +545,35 @@ def _attach_liveness(rows):
 # hollow-junk tell blahblah.com trips) and an inverted neg/pos ratio (<1.0 = coached-praise shape).
 # trajectory is deliberately absent — it's biased by the incomplete most-recent time bucket.
 #
-# The weights are ROLE-STRUCTURED, not fitted. A disjoint-window forecast test (2026-07-13) showed
-# warmth is the strongest and most self-persistent axis (predicts future warmth at +0.56 vs the raw
-# star's +0.22), so it dominates. perk% and neg/pos can't be ranked against it by forecast — warmth
-# contaminates any target it's part of, and both are too data-hungry to measure on a 6-month window
-# (n=11-19). So they stay SMALL: perk big enough to dock the hype cluster without fighting warmth,
-# neg/pos a provisional liveness nudge until more data lets it be measured. The forecast-optimal blend
-# is warmth-only, but that's deliberately NOT used — it would rank a warm-but-hollow hyped company at
-# the top, which the perk/neg-pos penalties exist to prevent (a ranking-quality goal the forecast can't
-# see). Exact decimals sit in a flat basin; warmth-dominant is the only part the data forces. 60/20/20.
-_OMEGA_W = {"surplus_warmth": 0.60, "perk_only_pct": -0.20, "negpos_ratio": 0.20}
-_OMEGA_AVG_FLOOR = 3.8
-_OMEGA_TERSE_PCTL = 10       # words_percentile <= this = terse → dock
-_OMEGA_INVERT_RATIO = 1.0    # neg/pos ratio < this = inverted (praise out-writes grievance) → dock
-_OMEGA_TERSE_DOCK = 0.5
-_OMEGA_INVERT_DOCK = 0.5
+# Weights are loaded from ref/filter.json so they're versioned and auditable.
+FILTER_FILE = Path(__file__).resolve().parent.parent / "ref" / "filter.json"
+_OMEGA_DEFAULTS = {
+    "surplus_warmth": 0.60,
+    "perk_only_pct": -0.20,
+    "negpos_ratio": 0.20,
+    "avg_floor": 3.8,
+    "terse_pctl": 10,
+    "terse_dock": 0.5,
+    "invert_ratio": 1.0,
+    "invert_dock": 0.5,
+}
+
+
+def _load_omega_config() -> dict:
+    """Load omega weights from filter.json, falling back to defaults."""
+    if not FILTER_FILE.exists():
+        return _OMEGA_DEFAULTS
+    cfg = json.loads(FILTER_FILE.read_text())
+    return cfg.get("omega", _OMEGA_DEFAULTS)
+
+
+_OMEGA_CFG = _load_omega_config()
+_OMEGA_W = {k: _OMEGA_CFG.get(k, _OMEGA_DEFAULTS[k]) for k in ("surplus_warmth", "perk_only_pct", "negpos_ratio")}
+_OMEGA_AVG_FLOOR = _OMEGA_CFG.get("avg_floor", _OMEGA_DEFAULTS["avg_floor"])
+_OMEGA_TERSE_PCTL = _OMEGA_CFG.get("terse_pctl", _OMEGA_DEFAULTS["terse_pctl"])
+_OMEGA_INVERT_RATIO = _OMEGA_CFG.get("invert_ratio", _OMEGA_DEFAULTS["invert_ratio"])
+_OMEGA_TERSE_DOCK = _OMEGA_CFG.get("terse_dock", _OMEGA_DEFAULTS["terse_dock"])
+_OMEGA_INVERT_DOCK = _OMEGA_CFG.get("invert_dock", _OMEGA_DEFAULTS["invert_dock"])
 
 
 def _npr(r):
@@ -1563,7 +1578,7 @@ async function renderDetail(name){
 
       <div class="card temporal">
         <div class="cardhead"><h3>Review history</h3></div>
-        <div id="temporalBox">${temporalWidget(r.temporal,r.eid,r.avg)}</div>
+        <div id="temporalBox"><div class="mut" style="padding:12px">Loading review history…</div></div>
       </div>
 
       <div class="card reviewcard">
@@ -1644,7 +1659,7 @@ async function renderDetail(name){
 </div>`;
   window._kws=(r.keywords||[]).slice().sort((a,b)=>(b.reviews||0)-(a.reviews||0));
   loadReviews(r);
-  scrollTempToEnd();
+  loadTemporal(r.eid);
 }
 function scrollTempToEnd(){
   const wrap=document.querySelector(".tempwrap");
@@ -1670,6 +1685,25 @@ async function loadReviews(r){
     renderReviews(r.eid);
   }catch(e){
     document.getElementById("reviewsBox").innerHTML='<div class="empty">Couldn\\'t load reviews (served over file://? run dashboard.sh instead).</div>';
+  }
+}
+async function loadTemporal(eid){
+  if(!eid) return;
+  const box=document.getElementById("temporalBox");
+  try{
+    const res=await fetch(`/temporal?eid=${eid}`);
+    if(!res.ok){
+      box.innerHTML='<div class="mut" style="padding:12px">No temporal data available.</div>';
+      return;
+    }
+    const t=await res.json();
+    // Get the company's current avg for the widget
+    const r=byName(currentDetailName);
+    const rawAvg=r ? r.avg : null;
+    box.innerHTML=temporalWidget(t,eid,rawAvg);
+    scrollTempToEnd();
+  }catch(e){
+    box.innerHTML='<div class="mut" style="padding:12px">Failed to load temporal data.</div>';
   }
 }
 function setReviewFilter(eid,star){ reviewFilter=(reviewFilter===star)?null:star; dateFilter=null; reviewShown=100; renderReviews(eid); }

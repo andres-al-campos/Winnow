@@ -100,6 +100,26 @@ def search(employer_id: str, query: str) -> list[str]:
         con.close()
 
 
+def temporal_data(employer_id: str) -> dict | None:
+    """Load temporal analysis data from the score cache on demand.
+    Returns None if cache missing or temporal data not present."""
+    import json
+    from pathlib import Path
+    cache_path = Path("var") / "caches" / "score_cache.json"
+    if not cache_path.exists():
+        return None
+    try:
+        with open(cache_path) as f:
+            cache = json.load(f)
+        entry = cache.get(str(employer_id))
+        if not entry or not entry.get("analysis"):
+            return None
+        analysis = entry["analysis"]
+        return analysis.get("temporal")
+    except Exception:
+        return None
+
+
 class Handler(SimpleHTTPRequestHandler):
     def _send_json(self, obj, status=200):
         body = json.dumps(obj).encode()
@@ -119,6 +139,15 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if parsed.path == "/triage":
             self._send_json(triage_all())
+            return
+        if parsed.path == "/temporal":
+            qs = parse_qs(parsed.query)
+            eid = (qs.get("eid") or [""])[0]
+            data = temporal_data(eid)
+            if data is None:
+                self._send_json({"error": "not found"}, status=404)
+            else:
+                self._send_json(data)
             return
         super().do_GET()
 
