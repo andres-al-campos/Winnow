@@ -36,7 +36,10 @@ from pathlib import Path
 from statistics import mean, pstdev
 
 DATA_DIR = Path("data") / "reviews"
-ANALYSIS_DIR = Path("data") / "analysis"
+# Analysis is DERIVED from reviews (pure computation, no network) → var/, not the corpus.
+# This is the manual `analyze.py --json` debug sink; the live pipeline caches analysis in
+# var/score_cache.json instead.
+ANALYSIS_DIR = Path("var") / "analysis"
 
 # Analysis thresholds come from the shared filter file (ref/filter.json), so discovery and analysis
 # agree on what counts. min_reviews: below it, the naturalness/jaggedness axis is low-confidence.
