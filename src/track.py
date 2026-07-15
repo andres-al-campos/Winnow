@@ -128,21 +128,37 @@ def fetch_with_retry(s, employer_id: int, name: str, verbose=True) -> list[dict]
 # interval store — load / fold / save
 # --------------------------------------------------------------------------- #
 
-def _interval_path(employer_id: int) -> Path:
-    return INTERVAL_DIR / f"{employer_id}.json"
+def _find_interval_file(employer_id: int) -> Path | None:
+    """Existing store for this company, if any. Accepts the canonical
+    `<id>-<slug>.json` and the legacy slugless `<id>.json` so old and new
+    naming both resolve (like batch.py's find_scraped)."""
+    hits = sorted(INTERVAL_DIR.glob(f"{employer_id}-*.json")) \
+        + sorted(INTERVAL_DIR.glob(f"{employer_id}.json"))
+    return hits[0] if hits else None
+
+
+def _interval_write_path(employer_id: int, name: str | None) -> Path:
+    """Canonical WRITE path: `<id>-<slug>.json` (id first for code lookup, slug
+    second for eyeballing the directory). Reuses an existing file if present."""
+    existing = _find_interval_file(employer_id)
+    if existing is not None:
+        return existing
+    slug = winnow.slugify(name) if name else ""
+    stem = f"{employer_id}-{slug}".rstrip("-")
+    return INTERVAL_DIR / f"{stem}.json"
 
 
 def load_intervals(employer_id: int) -> dict:
     """The per-company interval file, or a fresh empty shell."""
-    p = _interval_path(employer_id)
-    if p.exists():
+    p = _find_interval_file(employer_id)
+    if p is not None:
         return json.loads(p.read_text())
     return {"employerId": employer_id, "name": None, "lastRun": None, "buckets": {}}
 
 
 def save_intervals(store: dict) -> Path:
     INTERVAL_DIR.mkdir(exist_ok=True)
-    p = _interval_path(store["employerId"])
+    p = _interval_write_path(store["employerId"], store.get("name"))
     p.write_text(json.dumps(store, indent=2, ensure_ascii=False))
     return p
 
