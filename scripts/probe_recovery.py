@@ -5,8 +5,8 @@ the endpoint at a slow, escalating cadence and reports the elapsed time at the F
 success — the real recovery window. The batch's fixed 15m ladder can't measure this
 (it always waits 15m, so we never learn whether 5m would have worked). See QUESTIONS.md Q3.
 
-  uv run python probes/probe_recovery.py                 # poll until it clears, up to 30 min
-  uv run python probes/probe_recovery.py --every 60      # check once a minute instead of escalating
+  uv run python scripts/probe_recovery.py                 # poll until it clears, up to 30 min
+  uv run python scripts/probe_recovery.py --every 60      # check once a minute instead of escalating
 
 Each probe is a SINGLE request (we don't hammer — that would reset the window). A fresh
 session per attempt rules out per-session-token effects vs. pure IP/time recovery.
