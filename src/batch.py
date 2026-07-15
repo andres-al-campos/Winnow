@@ -79,6 +79,11 @@ def status(**fields) -> None:
 # hammer back-to-back. The rate-limit backoff (winnow --retry) handles the hard wall.
 GAP_MIN, GAP_MAX = 4.0, 9.0
 
+# Consecutive 403s that trip the IP-block circuit breaker. A stale session 403s once
+# then recovers (winnow re-bootstraps); a run of them means the IP itself is blocked, and
+# continuing only hardens a temporary ban. Mirrors discover.py's BACKFILL_MAX_CONSEC.
+MAX_CONSEC_403 = 8
+
 
 def load_candidates():
     if not CANDIDATES.exists():
@@ -168,6 +173,11 @@ def scrape_one(s, employer_id: int, name: str, retry: int, on_event=None,
         raise   # let the caller decide; retries are exhausted inside collect
     except winnow.TooFewReviews as e:
         raise SkippedThin(e.count)   # 1-request skip; caller logs + moves on
+    except PermissionError:
+        # 403 that survived winnow's re-bootstrap. In isolation a stale session; in a
+        # run-long streak it's an IP-level block (even a plain browser request 403s).
+        # Re-raise so the caller can count consecutive 403s and stop plowing into a ban.
+        raise
     except Exception as e:
         print(f"    ✗ scrape failed: {type(e).__name__}: {str(e)[:120]}")
         return None
@@ -1952,6 +1962,7 @@ def main(argv=None):
     scraped_this_run = 0
     skipped_thin = 0
     skipped_not_hiring = 0
+    consec_403 = 0   # run-long 403 streak → IP block; stop rather than hammer the ban
     for i, e in enumerate(cands, 1):
         eid = e["employerId"]
         name = e.get("name") or f"employer-{eid}"
@@ -2000,7 +2011,21 @@ def main(argv=None):
             status(state="STOPPED_RATE_LIMIT", i=i, total=total, company=name,
                    scraped_this_run=scraped_this_run)
             break
+        except PermissionError:
+            consec_403 += 1
+            log(f"    ✗ 403 ({consec_403}/{MAX_CONSEC_403} consecutive)")
+            if consec_403 >= MAX_CONSEC_403:
+                log(f"    ✗ {MAX_CONSEC_403} consecutive 403s — IP is blocked, not a stale "
+                    "session. Stopping so we don't harden the ban; a Glassdoor IP block "
+                    "usually lifts within 24-72h. Rerun to resume (scraped companies skip).")
+                status(state="STOPPED_IP_BLOCKED", i=i, total=total, company=name,
+                       scraped_this_run=scraped_this_run)
+                break
+            if i < total:
+                time.sleep(random.uniform(GAP_MIN, GAP_MAX))
+            continue
         except SkippedThin as e:
+            consec_403 = 0   # a response came back — not blocked
             skipped_thin += 1
             thin_ledger[str(eid)] = {"name": name, "count": e.count,
                                      "checkedOn": date.today().isoformat()}
@@ -2010,6 +2035,7 @@ def main(argv=None):
                 time.sleep(random.uniform(GAP_MIN, GAP_MAX))
             continue
         if path:
+            consec_403 = 0   # a full scrape landed — not blocked
             if not existed:
                 scraped_this_run += 1
             row = score_one(path, _name_map(), score_cache=score_cache, sizes=_size_map(), industries=_industry_map())
