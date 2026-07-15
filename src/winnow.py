@@ -61,8 +61,8 @@ RAW_DIR = Path("data") / "raw"           # raw API responses, persisted before p
 # "what's running right now, across ALL phases (discover / hiring-check / scrape)"
 # --------------------------------------------------------------------------- #
 
-STATUS_FILE = Path("var") / "batch_status.json"
-PHASE_LOG = Path("var") / "phase_history.json"   # last-completed snapshot per phase
+STATUS_FILE = Path("var") / "state" / "batch_status.json"
+PHASE_LOG = Path("var") / "state" / "phase_history.json"   # last-completed snapshot per phase
 
 # The pipeline runs in this order; progress.sh uses it to show finished phases as
 # a checklist ("discover done, hiring-check done, now scraping") rather than just

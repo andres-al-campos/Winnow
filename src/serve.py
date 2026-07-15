@@ -20,8 +20,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-DB_PATH = Path("var") / "reviews.db"
-TRIAGE_DB_PATH = Path("var") / "triage.db"
+DB_PATH = Path("var") / "caches" / "reviews.db"
+TRIAGE_DB_PATH = Path("var") / "caches" / "triage.db"
 TRIAGE_FIELDS = {"liked", "disliked", "visited_site", "visited_detail"}
 
 TRIAGE_SCHEMA = """

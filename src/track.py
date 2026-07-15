@@ -38,7 +38,7 @@ from pathlib import Path
 import winnow
 from discover import JOBS_URL, _role_from_listing
 
-WATCHLIST = Path("var") / "watchlist.json"
+WATCHLIST = Path("var") / "ledgers" / "watchlist.json"
 INTERVAL_DIR = Path("data") / "postings"
 RUNS_FILE = INTERVAL_DIR / "runs.json"
 

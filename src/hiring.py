@@ -28,7 +28,7 @@ import track
 import winnow
 
 FILTER_FILE = Path(__file__).resolve().parent.parent / "ref" / "filter.json"
-HIRING_CACHE = Path("var") / "hiring.json"   # employerId -> {core, adjacent, titles, total, checkedOn}
+HIRING_CACHE = Path("var") / "ledgers" / "hiring.json"   # employerId -> {core, adjacent, titles, total, checkedOn}
 HIRING_CACHE.parent.mkdir(exist_ok=True)
 
 _DEFAULT_ROLES = {
@@ -190,7 +190,7 @@ def describe_map() -> dict:
 if __name__ == "__main__":
     # Quick check: print the hiring summary for any names passed (resolved via candidates.json).
     import sys
-    cands = {c["name"]: c for c in json.loads((Path("var") / "candidates.json").read_text())}
+    cands = {c["name"]: c for c in json.loads((Path("var") / "ledgers" / "candidates.json").read_text())}
     targets = sys.argv[1:] or list(cands)[:5]
     s = winnow.new_session()
     for name in targets:

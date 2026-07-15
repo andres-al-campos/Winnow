@@ -39,7 +39,7 @@ DATA_DIR = Path("data") / "reviews"
 # Analysis is DERIVED from reviews (pure computation, no network) → var/, not the corpus.
 # This is the manual `analyze.py --json` debug sink; the live pipeline caches analysis in
 # var/score_cache.json instead.
-ANALYSIS_DIR = Path("var") / "analysis"
+ANALYSIS_DIR = Path("var") / "caches" / "analysis"
 
 # Analysis thresholds come from the shared filter file (ref/filter.json), so discovery and analysis
 # agree on what counts. min_reviews: below it, the naturalness/jaggedness axis is low-confidence.
@@ -809,7 +809,7 @@ _STOP = set((
 _WORD = re.compile(r"[a-zA-Z][a-zA-Z'\-]+")
 KEYWORD_MARGIN = 0.10  # within this of a 50/50 split -> neutral, not a confident color
 TOP_KEYWORDS = 10
-IDF_CACHE = Path("var") / "keyword_idf.json"   # corpus document-frequency, built once over all data/*.json
+IDF_CACHE = Path("var") / "caches" / "keyword_idf.json"   # corpus document-frequency, built once over all data/*.json
 IDF_CACHE.parent.mkdir(exist_ok=True)
 
 

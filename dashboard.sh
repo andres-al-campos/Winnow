@@ -10,7 +10,7 @@
 cd "$(dirname "$0")" || exit 1   # run from the repo root regardless of CWD
 
 PORT=8765
-PIDFILE=var/dashboard.pid
+PIDFILE=var/state/dashboard.pid
 URL="http://localhost:$PORT/winnow.html"
 
 mkdir -p var

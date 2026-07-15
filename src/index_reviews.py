@@ -15,7 +15,7 @@ import sqlite3
 from pathlib import Path
 
 DATA_DIR = Path("data") / "reviews"
-DB_PATH = Path("var") / "reviews.db"
+DB_PATH = Path("var") / "caches" / "reviews.db"
 
 SCHEMA = """
 CREATE TABLE reviews (

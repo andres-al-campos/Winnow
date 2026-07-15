@@ -34,20 +34,28 @@ import analyze
 import hiring
 
 VAR_DIR = Path("var")
-VAR_DIR.mkdir(exist_ok=True)
-(VAR_DIR / "logs").mkdir(exist_ok=True)
-CANDIDATES = VAR_DIR / "candidates.json"
+# var/ is everything DERIVED from data/ (the scraped corpus). Grouped by kind:
+#   caches/  — regenerable from data/ (scores, idf, dbs, descriptions)
+#   state/   — run/process state (status, phase history, csv, pid)
+#   ledgers/ — accumulated work-tracking (candidates, hiring, thin, watchlist)
+#   logs/    — append-only logs
+CACHES_DIR = VAR_DIR / "caches"
+STATE_DIR = VAR_DIR / "state"
+LEDGERS_DIR = VAR_DIR / "ledgers"
+for _d in (VAR_DIR, VAR_DIR / "logs", CACHES_DIR, STATE_DIR, LEDGERS_DIR):
+    _d.mkdir(exist_ok=True)
+CANDIDATES = LEDGERS_DIR / "candidates.json"
 DATA_DIR = Path("data") / "reviews"
-OUT_CSV = VAR_DIR / "batch.csv"
+OUT_CSV = STATE_DIR / "batch.csv"
 # Companies that fell below the review floor on page 1. A thin scrape leaves NO review file (it
 # bails before writing), so without this ledger every thin company is re-probed (1 request) every
 # run — hundreds of wasted requests against the rate limit. Keyed eid -> {count, checkedOn}; the
 # gate re-checks one only after THIN_RECHECK_DAYS, since reviews accrue slowly (a company at 40 this
 # month won't cross 120 next week).
-THIN_LEDGER = VAR_DIR / "thin.json"
+THIN_LEDGER = LEDGERS_DIR / "thin.json"
 THIN_RECHECK_DAYS = 30
 PROGRESS_LOG = VAR_DIR / "logs" / "batch_progress.log"  # append-only, timestamped — tail -f this
-SCORE_CACHE = VAR_DIR / "score_cache.json"     # eid -> {review_mtime, filter_mtime, analysis} —
+SCORE_CACHE = CACHES_DIR / "score_cache.json"  # eid -> {review_mtime, filter_mtime, analysis} —
 FILTER_FILE = Path("ref") / "filter.json"      # analyze.analyze() is real work (permutation tests,
                                                 # keyword salience); every run rescored EVERY company
                                                 # unconditionally, cached or not — this skips it when
@@ -222,7 +230,7 @@ def _industry_map():
             if e.get("industry")}
 
 
-DESC_CACHE = VAR_DIR / "descriptions.json"  # employerId -> {description, source}; keyless enrich, cached
+DESC_CACHE = CACHES_DIR / "descriptions.json"  # employerId -> {description, source}; keyless enrich, cached
 
 
 def _describe_map() -> dict:

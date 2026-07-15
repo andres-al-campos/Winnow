@@ -41,7 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from analyze import _review_text  # noqa: E402
 
 DATA_DIR = Path("data") / "reviews"
-CORPUS_CACHE = Path("var") / "length_ratio_corpus.json"
+CORPUS_CACHE = Path("var") / "caches" / "length_ratio_corpus.json"
 MIN_PER_GROUP = 8            # below this, a group's median is too noisy to trust
 N_PERMUTATIONS = 500
 SIG_P = 0.05                 # permutation-test significance threshold for the p-value display

@@ -10,10 +10,10 @@
 
 cd "$(dirname "$0")" || exit 1   # run from the repo root regardless of CWD
 
-STATUS=var/batch_status.json
-HISTORY=var/phase_history.json
+STATUS=var/state/batch_status.json
+HISTORY=var/state/phase_history.json
 LOG=var/logs/batch_progress.log
-PHASE_MARKER=var/.progress_live_phase   # summary() writes the current live phase here; watch loop reads it
+PHASE_MARKER=var/state/.progress_live_phase   # summary() writes the current live phase here; watch loop reads it
 
 summary() {
   if [ ! -f "$STATUS" ] && [ ! -f "$HISTORY" ]; then

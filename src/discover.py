@@ -97,7 +97,7 @@ KEEP_BANDS = set(FILTER["discovery"]["size_bands"])
 ALL_BANDS = ["1 to 50", "51 to 200", "201 to 500", "501 to 1000",
              "1001 to 5000", "5001 to 10000", "10000+"]
 
-CANDIDATES = Path("var") / "candidates.json"
+CANDIDATES = Path("var") / "ledgers" / "candidates.json"
 CANDIDATES.parent.mkdir(exist_ok=True)
 
 # Dated scan ledger: employerId -> {name, gatedOn, kept, sizeBand, hq, sector, reviewCount}.

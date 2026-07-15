@@ -80,7 +80,7 @@ uv run python src/discover.py --graph --limit 60     # 60 fresh candidates under
 uv run python src/discover.py --graph --min-rating 4.5
 ```
 
-Writes `var/candidates.json`. Glassdoor's server-side size and rating filters are *soft* (they leak
+Writes `var/ledgers/candidates.json`. Glassdoor's server-side size and rating filters are *soft* (they leak
 ~20% out of band), so discovery re-checks size, timezone, and rating in code before keeping a
 company.
 
@@ -98,7 +98,7 @@ uv run python src/batch.py --rescore-only --html     # no scraping; rebuild the 
 uv run python src/batch.py --sort leaver_gap         # rank by the trust signal, not the average
 ```
 
-- **`var/batch.csv`** — the ranked table.
+- **`var/state/batch.csv`** — the ranked table.
 - **`winnow.html`** — a self-contained dashboard (ranked list, per-company drill-down panel, and a
   full insights page per company with its review browser). Scores are baked in as JSON; it never
   calls Glassdoor. The review browser fetches `data/reviews/employer-*.json` on demand, so open it
@@ -116,7 +116,7 @@ reaches the artifact.
 
 #### Watching a run
 
-A backgrounded scrape writes a heartbeat (`var/logs/batch_progress.log`, `var/batch_status.json`). `progress.sh`
+A backgrounded scrape writes a heartbeat (`var/logs/batch_progress.log`, `var/state/batch_status.json`). `progress.sh`
 turns that into a live view — so you can tell *working* from *waiting on the rate limit* from *dead*
 at a glance:
 
@@ -174,7 +174,7 @@ changes over time (ramping up, freezing, ghost-churning). Three layers, each ign
 above, so a dashboard can be added without touching collection.
 
 ```bash
-uv run python src/track.py     # fold a var/watchlist.json into the interval store
+uv run python src/track.py     # fold a var/ledgers/watchlist.json into the interval store
 uv run python src/diff.py      # per-category + company-wide velocity (--json for structured output)
 ```
 
@@ -190,8 +190,8 @@ The tracker surfaces the evidence and lets you judge. Details in [`docs/VERIFY.m
 | `src/` | All source — every command below runs as `uv run python src/<name>.py` |
 | `src/winnow.py` | Reviews collector + shared session/decoding helpers |
 | `src/analyze.py` | The fakeness-detection engine (six axes, zero network) |
-| `src/discover.py` | Walk the directory, gate to the filter → `var/candidates.json` |
-| `src/batch.py` | Scrape + score the pool → `var/batch.csv` + `winnow.html` |
+| `src/discover.py` | Walk the directory, gate to the filter → `var/ledgers/candidates.json` |
+| `src/batch.py` | Scrape + score the pool → `var/state/batch.csv` + `winnow.html` |
 | `dashboard.sh` | Serve + open `winnow.html` (needed for the lazy-loaded review browser) |
 | `progress.sh` | Live view of a running batch (working / waiting / dead) |
 | `src/enrich.py` | Keyless company descriptions (website + Wikipedia chain) |
