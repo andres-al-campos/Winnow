@@ -1042,7 +1042,7 @@ function tdGap(v){if(v==null)return "—";const c=v>-1.0?"g":v<-1.5?"b":"";retur
 // surplus_warmth: leavers rate it warmer (+) or colder (−) than its perk-density predicts.
 // Positive is the outlier we want; ≥+0.5 is the top-decile "compass" hit, ≤−0.5 the anti-outlier.
 function tdSurplus(v){if(v==null)return "—";const c=v>=0.5?"g":v<=-0.5?"b":"";return `<span class="${c}">${v>0?"+":""}${fmtNum(v)}</span>`;}
-// Ω — the pinned composite: 0.55·z(SW) − 0.22·z(perk) + 0.23·z(neg/pos ratio), minus 0.5 for a terse
+// Ω — the pinned composite: 0.60·z(SW) − 0.20·z(perk) + 0.20·z(neg/pos ratio), minus 0.5 for a terse
 // profile and 0.5 for an inverted ratio; gated to avg≥3.8. Corpus-relative, so it's a within-pool
 // standing (change the pool, the numbers move). "—" for anything that misses the avg gate or lacks SW.
 function tdOmega(v){if(v==null)return '<span class="mut">—</span>';const c=v>=0.6?"g":v<=-0.6?"b":"";return `<span class="${c}" title="Ω composite (avg≥3.8 gate; SW − perk + neg/pos, docked for terse/inverted)">${v>0?"+":""}${fmtNum(v)}</span>`;}
