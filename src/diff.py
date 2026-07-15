@@ -2,7 +2,7 @@
 """
 Winnow differ — hiring-velocity analysis (layer 2 of 3).
 
-Reads the interval store (intervals/<id>.json + runs.json) written by track.py and DERIVES every
+Reads the interval store (postings/<id>.json + runs.json) written by track.py and DERIVES every
 metric — nothing is read from stored stats, because the store holds only facts (which posting was
 open, when). Answers, per company: is hiring ramping up, ghost-churning, or really churning?
 
@@ -37,7 +37,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-INTERVAL_DIR = Path("data") / "intervals"
+INTERVAL_DIR = Path("data") / "postings"
 MA_WINDOW = 7        # days; the moving-average window over the run-date series
 
 

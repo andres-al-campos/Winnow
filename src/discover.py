@@ -14,7 +14,7 @@ Stage B: one cheap overview GET per employer -> size band + review count + secto
          Gate to the three Glassdoor size bands overlapping 100-1000 employees; optional
          --us-only / --tz-max-offset / --hq-in. Keep all on review count, flag low-confidence
          (< Dunbar's 150). Every gated company (kept OR dropped) is recorded in a dated scan
-         ledger (intervals/scanned.json) so a deeper sweep skips it today.
+         ledger (postings/scanned.json) so a deeper sweep skips it today.
 
 Emits an accumulating candidates.json for the human checkpoint. Curate the keepers into
 watchlist.json, then track.py / winnow.py take over.
@@ -101,10 +101,10 @@ CANDIDATES = Path("var") / "candidates.json"
 CANDIDATES.parent.mkdir(exist_ok=True)
 
 # Dated scan ledger: employerId -> {name, gatedOn, kept, sizeBand, hq, sector, reviewCount}.
-# Lives next to track.py's interval store (intervals/ is already gitignored). It is discovery
+# Lives next to track.py's interval store (postings/ is already gitignored). It is discovery
 # bookkeeping — "who did the sweep already gate today" — NOT the curated watchlist.json. A company
 # gated today (kept OR dropped) is skipped by today's sweep so depth goes to NEW companies.
-SCAN_LEDGER = Path("data") / "intervals" / "scanned.json"
+SCAN_LEDGER = Path("data") / "postings" / "scanned.json"
 
 # Permanent ignore list: companies dropped for a reason that's structural GIVEN the current filter
 # (wrong size band, known-foreign HQ under us_only). Unlike the dated ledger (which only skips for
@@ -113,7 +113,7 @@ SCAN_LEDGER = Path("data") / "intervals" / "scanned.json"
 # either changes, entries dropped FOR THAT REASON are stale and must be re-checked, not skipped
 # forever. _GATES fingerprints the gate values the file was built under; load_ignore() compares that
 # fingerprint to the live filter and purges only the entries whose specific gate moved.
-IGNORE_LIST = Path("data") / "intervals" / "ignored.json"
+IGNORE_LIST = Path("data") / "postings" / "ignored.json"
 
 # reason -> the filter.json key(s) whose value must stay identical for that reason's entries to
 # still be valid. tz isn't here: its drops are already non-permanent (see stage_a_graph/gate_jobs).

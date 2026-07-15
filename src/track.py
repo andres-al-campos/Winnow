@@ -3,7 +3,7 @@
 Winnow tracker — hiring-velocity collection (layer 1 of 3).
 
 Fetches each watchlist company's CURRENT open roles and folds them into a date-range interval
-store (intervals/<employerId>.json). Run repeatedly, the store reconstructs how each company's
+store (postings/<employerId>.json). Run repeatedly, the store reconstructs how each company's
 hiring changed over time WITHOUT storing a snapshot per run — a posting open for 200 days is one
 object with an openedOn/endedOn, not 200 copies.
 
@@ -39,7 +39,7 @@ import winnow
 from discover import JOBS_URL, _role_from_listing
 
 WATCHLIST = Path("var") / "watchlist.json"
-INTERVAL_DIR = Path("data") / "intervals"
+INTERVAL_DIR = Path("data") / "postings"
 RUNS_FILE = INTERVAL_DIR / "runs.json"
 
 PACE = 1.5                 # polite delay between employer fetches
