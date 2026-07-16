@@ -33,42 +33,45 @@ an installed package.
    ┌─────────────────────────────────────────────────────────────────────┐
    │  ref/filter.json — the spine, what a candidate IS                   │
    │  size band · US tz · rating floor · roles · review floor · depth    │
-   └─────────────┬──────────────────────────────────┬────────────────────┘
-      "what to look for"                     "who to keep + how deep"
-                 │                                   │
-                 ▼                                   ▼
-   discover.py  ───▶  candidates.json  ───▶  batch.py  ───▶  batch.csv + winnow.html
-   harvest employer   the pool               ① hiring gate    ranked table
-   ids off postings,                            (1 req; no     + drill-down
-   gate size/tz/                                core role →    dashboard
-   rating in code                               skip scrape)
-   (server filters                           ② scrape  winnow.py  (~63s, newest
-   are soft)                                    first; <120 reviews → skip on pg 1)
-                                             ③ analyze  analyze.py  (0 network;
-                                                floors + fakeness signature;
-                                                stamps analyzed_at)
+   ## The pipeline
 
-   Rating floor is the mouth of the funnel (breadth). The two gates that actually
-   collapse the pool: the hiring gate (transient, ~9% of keepers on a given day)
-   and the 120-review floor.   ~260k in-band  →  ~200 scored.
-```
+   ```
+      ┌─────────────────────────────────────────────────────────────────────┐
+      │  ref/filter.json — the spine, what a candidate IS                   │
+      │  size band · US tz · rating floor · roles · review floor · depth    │
+      │  omega: {surplus_warmth: 0.60, perk_only_pct: -0.20,                │
+      │          negpos_ratio: 0.20, avg_floor: 3.8, terse_pctl: 10,       │
+      │          terse_dock: 0.5, invert_ratio: 1.0, invert_dock: 0.5}     │
+      └─────────────┬──────────────────────────────────┬────────────────────┘
+         "what to look for"                     "who to keep + how deep"
+                    │                                   │
+                    ▼                                   ▼
+      discover.py  ───▶  candidates.json  ───▶  batch.py  ───▶  batch.csv + winnow.html
+      harvest employer   the pool               ① hiring gate    ranked table
+      ids off postings,                            (1 req; no core role → skip scrape)
+      gate size/tz/                                ② scrape  winnow.py  (~63s, newest
+      rating in code                               first; <120 reviews → skip on pg 1)
+                                                ③ analyze  analyze.py  (0 network;
+                                                   floors + fakeness signature;
+                                                   stamps analyzed_at)
+   ```
 
-Generated/runtime files (candidate pool, caches, the dashboard, logs) live under `var/` —
-gitignored, rebuildable from `data/reviews/` + a re-scrape. Source stays at the repo root.
+   Generated/runtime files (candidate pool, caches, the dashboard, logs) live under `var/` —
+   gitignored, rebuildable from `data/reviews/` + a re-scrape. Source stays at the repo root.
 
-The filter that defines a candidate lives in one file, [`ref/filter.json`](ref/filter.json) —
-edit that, not the code. It's the single source of truth for both discovery (what to look for) and
-analysis (review floor, scrape depth).
+   The filter that defines a candidate lives in one file, [`ref/filter.json`](ref/filter.json) —
+   edit that, not the code. It's the single source of truth for both discovery (what to look for) and
+   analysis (review floor, scrape depth, Ω weights).
 
-**One command, whole pipeline.** `--then-analyze` chains discovery straight into the scrape+analyze
-pass, so a single run goes from the filter to the explorable dashboard — one input (the filter), one
-output (`winnow.html`):
+   **One command, whole pipeline.** `--then-analyze` chains discovery straight into the scrape+analyze
+   pass, so a single run goes from the filter to the explorable dashboard — one input (the filter), one
+   output (`winnow.html`):
 
-```bash
-uv run python src/discover.py --graph --limit 60 --then-analyze   # filter → candidates → analysis
-```
+   ```bash
+   uv run python src/discover.py --graph --limit 60 --then-analyze   # filter → candidates → analysis
+   ```
 
-The steps below are the same pipeline run piecewise (useful for re-scoring or a scrape-only pass).
+   The steps below are the same pipeline run piecewise (useful for re-scoring or a scrape-only pass).
 
 ### 1. Discover — `discover.py`
 
