@@ -1857,6 +1857,12 @@ function renderReviews(eid){
   const filterBtns=`<button class="${reviewFilter==null?'on':''}" onclick="setReviewFilter('${eid}',null)">all (${all.length})</button>`+
     stars.map(s=>`<button class="${reviewFilter===s?'on':''}" onclick="setReviewFilter('${eid}',${s})">${s}★ (${counts[s]||0})</button>`).join("")+
     `<input class="rsearch" type="search" placeholder="search reviews…" value="${esc(searchTerm)}" oninput="onReviewSearchInput('${eid}',this.value)">`;
+  // work_pros_share: mean Pros-box share of the NON-perk top keywords. High = reviewers
+  // agree the WORK topics are good (not just that nobody argues about free lunch). Blank
+  // if the keyword section was all perks (<3 work terms) — nothing to say about the work.
+  const _r=byName(currentDetailName);
+  const wps=_r&&_r.work_pros_share;
+  const wpsNote=(wps==null)?"":` · <b>work-pros ${Math.round(wps*100)}%</b> <span class="mut">(non-perk topics in Pros)</span>`;
   const kwChips=(window._kws||[]).map(k=>{
     const on=keywordFilter===k.term;
     const c=k.color==="green"?"gp":k.color==="red"?"bp":"np";
@@ -1902,7 +1908,7 @@ function renderReviews(eid){
   document.getElementById("reviewsBox").innerHTML=
     `<div class="reviewhead"><div class="rfilters">${filterBtns}</div>`+
     (kwChips?`<div class="kwrow"><div class="kwfilters">${kwChips}</div>`+
-      `<div class="kwlegend">% = appearances in <b>Pros</b> vs Cons · <span class="kwbh">†</span> mentioned mostly in 4-5★ reviews</div></div>`:"")+
+      `<div class="kwlegend">% = appearances in <b>Pros</b> vs Cons · <span class="kwbh">†</span> mentioned mostly in 4-5★ reviews${wpsNote}</div></div>`:"")+
     `${filterNote}</div>`+
     `<div class="reviewbody">${rows}${more}</div>`;
   if(restoreSearch){
