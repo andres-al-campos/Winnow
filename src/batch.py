@@ -165,13 +165,24 @@ class SkippedThin(Exception):
         self.count = count
 
 
-def scrape_one(s, employer_id: int, name: str, retry: int, on_event=None,
+def scrape_one(s, employer_id: int | None, name: str, retry: int, on_event=None,
                min_reviews: int = REVIEW_FLOOR) -> Path | None:
     """Scrape one company to data/employer-<id>.json (reusing winnow's pieces).
     Returns the path on a complete scrape, None on failure (logged, not raised —
     one bad company shouldn't sink the batch). Raises SkippedThin if below min_reviews
     (the SCRAPE floor; the CONFIDENCE floor stays at analyze.MIN_REVIEWS regardless, so a
-    below-120 company scraped via a lower --thin-floor is scored but carries lowConfidence)."""
+    below-120 company scraped via a lower --thin-floor is scored but carries lowConfidence).
+
+    If employer_id is None (e.g., Adzuna-sourced candidate), resolve it via Glassdoor typeahead.
+    """
+    # Lazy employer ID resolution for non-Glassdoor sources (Adzuna, etc.)
+    if employer_id is None:
+        try:
+            employer_id = winnow.resolve_employer_id(s, name)
+        except LookupError as e:
+            print(f"    ✗ couldn't resolve employerId for '{name}': {e}")
+            return None
+
     out = scraped_path(employer_id, name)
     if out.exists():
         return out
