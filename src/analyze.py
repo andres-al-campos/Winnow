@@ -380,6 +380,12 @@ _PERK_RX = re.compile(r"\b(" + "|".join([
     r"\bhours\b", r"schedule", r"commut", r"\bgym\b", r"discount", r"stock", r"equity", r"rsu",
     r"\beasy\b", r"chill", r"laid.?back", r"relaxed", r"low stress", r"\bpto\b", r"unlimited",
     r"parking", r"office", r"location", r"campus", r"amenit",
+    # wellness/amenity vocabulary — a Haiku keyword read found the lexicon missed 41% of
+    # perks it named, clustered here: the spa-day generation the original list predated.
+    r"wellness", r"wellbeing", r"well.being", r"yoga", r"\bspa\b", r"meditation",
+    r"massage", r"sauna", r"nap ?pod", r"foosball", r"ping.?pong", r"pong table",
+    r"game room", r"pet insurance", r"stipend", r"\besop\b", r"offsite",
+    r"breakfast", r"healthy food", r"free food", r"leave policy",
 ]) + r")", re.I)
 _SUBSTANCE_RX = re.compile(r"\b(" + "|".join([
     r"mission", r"meaning", r"impact", r"purpose", r"owner", r"autonom", r"growth", r"grow\b",
@@ -1136,6 +1142,12 @@ def keyword_axis(reviews, idf: dict | None = None, company_name: str | None = No
                     "color": color,
                     "backhanded": star_color == "green" and color == "red"})
 
+    # Perk-filtered pros-share: mean prosShare over the top terms that are NOT perks.
+    # Raw mean-prosShare rewards perk-stuffing — nobody files "dental"/"ping pong" under
+    # Cons, so a benefits-page keyword list scores a free consensus. Dropping perk terms
+    # measures agreement on the WORK only. None if <3 non-perk terms carry a box share.
+    work_ps = [t["prosShare"] for t in top
+               if t["prosShare"] is not None and not _PERK_RX.search(t["term"])]
     colored = green + red
     return {
         "top": top,
@@ -1143,6 +1155,7 @@ def keyword_axis(reviews, idf: dict | None = None, company_name: str | None = No
         "compositeGreen": f"{green}/{TOP_KEYWORDS}",
         # share among terms that took a side — robust to a noisy neutral block
         "greenRatioColored": round(green / colored, 3) if colored else None,
+        "workProsShare": round(sum(work_ps) / len(work_ps), 3) if len(work_ps) >= 3 else None,
     }
 
 

@@ -411,6 +411,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "outlook": c.get("outlookPositive"),
         "spread": c.get("spread"),
         "keywords_green": k.get("green"),
+        "work_pros_share": k.get("workProsShare"),   # mean pros-share of non-perk top keywords
         "keywords": [{"term": t["term"], "color": t["color"], "prosShare": t.get("prosShare"),
                       "starColor": t.get("starColor"), "reviews": t.get("reviews")} for t in (k.get("top") or [])],
         "leaver_avg": lg.get("exAvg"),
