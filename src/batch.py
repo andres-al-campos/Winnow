@@ -654,6 +654,52 @@ def _attach_omega(rows):
         r["omega"] = round(score, 2)
 
 
+# The CSV schema FOLLOWS the row — it is not a hand-maintained list. Add a field in
+# score_one and it exports itself. The old hand-list silently dropped 14 computed fields
+# (ceo, outlook, traj_p, length_percentile, ...) and, worse, a stale list reads as a
+# column of empty cells — indistinguishable from "the metric found nothing" for anyone
+# analysing the file. Schema drift shouldn't look like data.
+_CSV_LEAD = ("name", "reviews", "low_confidence", "published", "avg", "omega",
+             "surplus_warmth", "leaver_gap", "perk_only_pct")   # readable when opened; rest follows
+_CSV_SKIP = ("keywords", "hire_titles", "hire_all", "burst_flagged_detail", "temporal")
+# Dicts worth flattening into scalar columns rather than skipping. {row_key: {suffix: dict_key}}
+_CSV_EXPAND = {"negpos_ratio": {"": "ratio", "_pos_words": "pos_words",
+                                "_neg_words": "neg_words", "_pos_n": "pos_n", "_neg_n": "neg_n"}}
+
+
+def _csv_cols(rows) -> list:
+    """Every scalar key any row carries, lead columns first. Union, not first-row: a metric
+    that is None everywhere it was cheap to skip still deserves its column."""
+    seen = {}
+    for r in rows:
+        for k, v in r.items():
+            if k in _CSV_SKIP or k in seen:
+                continue
+            if k in _CSV_EXPAND:
+                seen[k] = True
+                continue
+            if v is None or isinstance(v, (str, int, float, bool)):
+                seen[k] = True
+    out = [c for c in _CSV_LEAD if c in seen or c == "name"]
+    rest = sorted(k for k in seen if k not in _CSV_LEAD)
+    cols = []
+    for k in out + rest:
+        cols.extend(k + sfx for sfx in _CSV_EXPAND[k]) if k in _CSV_EXPAND else cols.append(k)
+    return cols
+
+
+def _csv_row(r, cols) -> dict:
+    row = {}
+    for k, spec in _CSV_EXPAND.items():
+        d = r.get(k) or {}
+        for sfx, dk in spec.items():
+            row[k + sfx] = d.get(dk)
+    for c in cols:
+        if c not in row:
+            row[c] = r.get(c)
+    return row
+
+
 def write_table(rows, sort_key, out=OUT_CSV):
     _attach_surplus_warmth(rows)
     _attach_liveness(rows)
@@ -677,24 +723,12 @@ def write_table(rows, sort_key, out=OUT_CSV):
         rows = kept
     if sort_key in _NUMERIC:
         rows.sort(key=lambda r: (r.get(sort_key) is None, -(r.get(sort_key) or 0)))
-    # avg_words/words_percentile/negpos_ratio are Ω INPUTS (the liveness axis + the terse dock), so
-    # they belong in the export — without them you can't reconstruct a score from the CSV alone.
-    cols = ["name", "reviews", "low_confidence", "published", "avg", "recommend", "spread", "keywords_green",
-            "leaver_avg", "current_avg", "leaver_gap", "leaver_n", "perk_only_pct",
-            "surplus_warmth", "surplus_warmth_raw", "omega",
-            "avg_words", "words_percentile", "negpos_ratio",
-            "trajectory", "jaggedness", "two_star_pct",
-            "burst_flagged", "burst_count", "length_ratio", "length_band",
-            "clustering_cv", "current_employee_pct", "subrating_variance",
-            "subrating_gap_widest", "subrating_gap_value",
-            "hire_core", "hire_adjacent", "hire_total"]
+    cols = _csv_cols(rows)
     with out.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         for r in rows:
-            row = {c: r.get(c) for c in cols}
-            row["negpos_ratio"] = _npr(r)   # stored as a dict; the CSV wants the bare float
-            w.writerow(row)
+            w.writerow(_csv_row(r, cols))
     return rows, cols
 
 
