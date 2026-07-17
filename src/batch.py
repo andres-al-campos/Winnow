@@ -1324,6 +1324,7 @@ function pick(enc){
 
 // --- detail page ----------------------------------------------------------
 let reviewCache={}, reviewFilter=null, keywordFilter=null, reviewShown=100;   // reviewCache: eid -> reviews array (fetched once per session)
+let temporalCache={};   // eid -> temporal payload (lazy-fetched from /temporal; the half-life toggle re-renders off this)
 let searchTerm="", searchMatchIds=null, searchSeq=0;   // searchMatchIds: null=no search active, else Set of review_ids from /search
 // dateFilter: null, or {label, start?, end?, ids?} — set by clicking a temporal bar (a month range)
 // or a "show these reviews" button on a flagged burst (an explicit review-id set). Filters the
@@ -1476,7 +1477,10 @@ function setTempHalfLife(eid,hl){
   tempHalfLife=String(hl);
   const r=byName(currentDetailName);
   if(!r) return;
-  document.getElementById("temporalBox").innerHTML=temporalWidget(r.temporal,r.eid,r.avg);
+  // temporal is lazy-fetched (not in DATA), so re-render off the cache loadTemporal filled.
+  const t=temporalCache[r.eid];
+  if(!t) return;
+  document.getElementById("temporalBox").innerHTML=temporalWidget(t,r.eid,r.avg);
   scrollTempToEnd();
 }
 
@@ -1691,16 +1695,18 @@ async function loadTemporal(eid){
   if(!eid) return;
   const box=document.getElementById("temporalBox");
   try{
-    const res=await fetch(`/temporal?eid=${eid}`);
-    if(!res.ok){
-      box.innerHTML='<div class="mut" style="padding:12px">No temporal data available.</div>';
-      return;
+    if(!temporalCache[eid]){
+      const res=await fetch(`/temporal?eid=${eid}`);
+      if(!res.ok){
+        box.innerHTML='<div class="mut" style="padding:12px">No temporal data available.</div>';
+        return;
+      }
+      temporalCache[eid]=await res.json();
     }
-    const t=await res.json();
     // Get the company's current avg for the widget
     const r=byName(currentDetailName);
     const rawAvg=r ? r.avg : null;
-    box.innerHTML=temporalWidget(t,eid,rawAvg);
+    box.innerHTML=temporalWidget(temporalCache[eid],eid,rawAvg);
     scrollTempToEnd();
   }catch(e){
     box.innerHTML='<div class="mut" style="padding:12px">Failed to load temporal data.</div>';
