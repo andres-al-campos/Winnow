@@ -56,12 +56,27 @@ THIN_LEDGER = LEDGERS_DIR / "thin.json"
 THIN_RECHECK_DAYS = 30
 PROGRESS_LOG = VAR_DIR / "logs" / "batch_progress.log"  # append-only, timestamped — tail -f this
 SCORE_CACHE = CACHES_DIR / "score_cache.json"  # eid -> {review_mtime, filter_mtime, analysis} —
-FILTER_FILE = Path("ref") / "filter.json"      # analyze.analyze() is real work (permutation tests,
+FILTER_FILE = Path(__file__).resolve().parent.parent / "ref" / "filter.json"
+                                                # analyze.analyze() is real work (permutation tests,
                                                 # keyword salience); every run rescored EVERY company
                                                 # unconditionally, cached or not — this skips it when
                                                 # neither the review file nor filter.json has changed.
 # analyze.py's own mtime — part of the cache key so a scoring-code change invalidates cached scores.
 ANALYZE_MTIME = Path(analyze.__file__).stat().st_mtime
+
+
+def _filter_section(key: str) -> dict:
+    """One section of ref/filter.json ({} if absent/unreadable, so callers fall back to defaults).
+    Scoring tunables live in the filter, not the code — same rule as the candidate definition."""
+    if not FILTER_FILE.exists():
+        return {}
+    try:
+        return json.loads(FILTER_FILE.read_text()).get(key) or {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+_SW_CFG = _filter_section("surplus_warmth")
 
 
 def _now() -> str:
@@ -467,17 +482,22 @@ def _fit_line(pairs):
 # everyone-else (the confound test showed academia is its own universe — warm at exit despite high
 # perk-talk — while the other sectors are one cold cluster where sector adds nothing). Positive =
 # leavers rate the company WARMER than its perk-density predicts = the outlier we're hunting. Gated:
-# needs a real leaver pool (leaver_n) so a thin-ex-pool gap doesn't ride noise to the top.
-_SURPLUS_MIN_LEAVER_N = 25
+# needs a real leaver pool (leaver_n) so a thin-ex-pool gap doesn't ride noise to the top. The floor
+# is deliberately LOW: leaver share runs -0.54 against the star, so the better a company is the fewer
+# leavers it produces, and a high absolute-count gate filters out its own best cases. See the
+# surplus_warmth._note in ref/filter.json for the evidence; shrinkage below is the real defense.
+_SURPLUS_MIN_LEAVER_N = _SW_CFG.get("min_leaver_n", 15)
 # A residual sort surfaces small-n lottery winners: three cheerful ex-employees swing a 30-leaver
 # residual far more than a 200-leaver one. So the reported SW is the raw residual SHRUNK toward zero
 # by n/(n+k) (empirical Bayes). k is chosen, not guessed: the variance-components estimate (per-review
 # rating noise / between-company residual signal, using the leaver-cohort SD emitted as exSD) lands
-# k≈9–15, and the top-20 is rank-stable across k=15–30 (jaccard ≥0.9). We take k=15 — the conservative
+# k≈9–15, and the top-20 is rank-stable across k=15–30 (jaccard ≥0.9). We take k=25 — the conservative
 # edge of that stable band — deliberately, since the metric's whole job is to distrust thin pools; at
-# k=15 a company at the n=25 floor keeps ~62% of its residual and must be ~1.6x as warm-surplus to tie a
-# deep pool. Raw residual kept as surplus_warmth_raw for the drill-down. Deep-pool companies barely move.
-_SURPLUS_SHRINK_K = 15
+# k=25 a company at the n=15 floor keeps ~38% of its residual and must be ~2.7x as warm-surplus to tie a
+# deep pool. This matters MORE since the floor dropped to 15: shrinkage is now the main thin-pool
+# defense, not a backstop behind a tall gate. Measured cost of k=25 over k=15 is ~2 rank places.
+# Raw residual kept as surplus_warmth_raw for the drill-down. Deep-pool companies barely move.
+_SURPLUS_SHRINK_K = _SW_CFG.get("shrink_k", 25)
 
 # The gap alone is level-blind: a small gap over a LOW leaver base ("leavers rate it 2.9, current 3.1")
 # scores the same surplus as a small gap over a warm base ("leavers 4.1, current 4.3") — but only the
@@ -557,7 +577,6 @@ def _attach_liveness(rows):
 # trajectory is deliberately absent — it's biased by the incomplete most-recent time bucket.
 #
 # Weights are loaded from ref/filter.json so they're versioned and auditable.
-FILTER_FILE = Path(__file__).resolve().parent.parent / "ref" / "filter.json"
 _OMEGA_DEFAULTS = {
     "surplus_warmth": 0.60,
     "perk_only_pct": -0.20,
@@ -569,16 +588,7 @@ _OMEGA_DEFAULTS = {
     "invert_dock": 0.5,
 }
 
-
-def _load_omega_config() -> dict:
-    """Load omega weights from filter.json, falling back to defaults."""
-    if not FILTER_FILE.exists():
-        return _OMEGA_DEFAULTS
-    cfg = json.loads(FILTER_FILE.read_text())
-    return cfg.get("omega", _OMEGA_DEFAULTS)
-
-
-_OMEGA_CFG = _load_omega_config()
+_OMEGA_CFG = _filter_section("omega") or _OMEGA_DEFAULTS
 _OMEGA_W = {k: _OMEGA_CFG.get(k, _OMEGA_DEFAULTS[k]) for k in ("surplus_warmth", "perk_only_pct", "negpos_ratio")}
 _OMEGA_AVG_FLOOR = _OMEGA_CFG.get("avg_floor", _OMEGA_DEFAULTS["avg_floor"])
 _OMEGA_TERSE_PCTL = _OMEGA_CFG.get("terse_pctl", _OMEGA_DEFAULTS["terse_pctl"])

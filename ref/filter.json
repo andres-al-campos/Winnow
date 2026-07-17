@@ -144,5 +144,10 @@
     "invert_ratio": 1.0,
     "invert_dock": 0.5,
     "_note": "Weights for the Ω composite score. Applied as z-score weighted sum over eligible pool (surplus_warmth present, low_confidence=False, avg>=avg_floor). negpos_ratio gate: companies without ratio (need >=10 pos & >=10 neg reviews) get z=0 (neutral). Two hard docks: terse (words_percentile <= terse_pctl) subtracts terse_dock; inverted neg/pos ratio (< invert_ratio) subtracts invert_dock. Weights are role-structured (hand-tuned for ranking quality), not fitted. Forecast-optimal blend is warmth-only, but perk/neg-pos penalties exist to prevent warm-but-hollow companies ranking high — a ranking-quality goal the forecast can't see."
+  },
+  "surplus_warmth": {
+    "min_leaver_n": 15,
+    "shrink_k": 25,
+    "_note": "Thin-leaver-pool defense for surplus_warmth, in two layers. min_leaver_n is a HARD floor: below it the leaver average is meaningless and SW is None. shrink_k is the soft layer: the raw residual is shrunk by n/(n+k) (empirical Bayes), so thin pools get quieter, not deleted. Floor was 25 until 2026-07-16, which silently excluded good companies — leaver share correlates -0.54 with the star rating, so the better a company is the FEWER leavers it produces, and an absolute-count gate therefore filters out its own best cases (Karbon: 150 reviews, avg 4.58, only 22 leavers because people don't leave; gap -1.0, better than the ~1.2 baseline). Floor 15 admits those (+12 companies) while still excluding the genuinely thin (n=8/6/4). k stays 25 — the conservative edge of the k=15-30 rank-stable band — and matters MORE now that the floor is lower and shrinkage is the main defense; measured cost of k=25 vs k=15 is ~2 rank places. Leaver SHARE is deliberately NOT a scoring axis: it correlates -0.54 with avg (it IS the star in disguise) and +0.29 with leaver_avg (few leavers writing => only the angry ones write), so it measures gap RELIABILITY, not quality — which is exactly what shrink_k is for."
   }
 }
