@@ -677,9 +677,12 @@ def write_table(rows, sort_key, out=OUT_CSV):
         rows = kept
     if sort_key in _NUMERIC:
         rows.sort(key=lambda r: (r.get(sort_key) is None, -(r.get(sort_key) or 0)))
+    # avg_words/words_percentile/negpos_ratio are Ω INPUTS (the liveness axis + the terse dock), so
+    # they belong in the export — without them you can't reconstruct a score from the CSV alone.
     cols = ["name", "reviews", "low_confidence", "published", "avg", "recommend", "spread", "keywords_green",
             "leaver_avg", "current_avg", "leaver_gap", "leaver_n", "perk_only_pct",
             "surplus_warmth", "surplus_warmth_raw", "omega",
+            "avg_words", "words_percentile", "negpos_ratio",
             "trajectory", "jaggedness", "two_star_pct",
             "burst_flagged", "burst_count", "length_ratio", "length_band",
             "clustering_cv", "current_employee_pct", "subrating_variance",
@@ -689,7 +692,9 @@ def write_table(rows, sort_key, out=OUT_CSV):
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         for r in rows:
-            w.writerow({c: r.get(c) for c in cols})
+            row = {c: r.get(c) for c in cols}
+            row["negpos_ratio"] = _npr(r)   # stored as a dict; the CSV wants the bare float
+            w.writerow(row)
     return rows, cols
 
 
