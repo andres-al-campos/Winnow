@@ -110,7 +110,7 @@ def report_status(phase: str, **fields) -> None:
 
 def new_session() -> curl.Session:
     """Fresh impersonated session with the cookies the BFF needs."""
-    s = curl.Session(impersonate="chrome")
+    s = curl.Session(impersonate="chrome120")
     s.headers.update({
         "accept": "*/*",
         "origin": BASE,
@@ -118,6 +118,8 @@ def new_session() -> curl.Session:
         "sec-fetch-dest": "empty",
         "sec-fetch-mode": "cors",
         "sec-fetch-site": "same-origin",
+        "content-type": "application/json",
+        "x-requested-with": "XMLHttpRequest",
     })
     s.get(BASE, timeout=20)   # populates gdsid, gdId, asst, __cf_bm
     return s
