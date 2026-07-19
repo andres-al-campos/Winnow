@@ -608,6 +608,8 @@ def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False
 # Coarse on purpose: state granularity, standard offsets, ignores the AZ/DST nuance. Enough to
 # rank "earlier than me" vs "later than me" for someone on Central time.
 _TZ_OFFSET_FROM_CENTRAL = {
+    # Alaska (-3) / Hawaii (-4)
+    "AK": -3, "HI": -4,
     # Pacific (-2)
     "CA": -2, "WA": -2, "OR": -2, "NV": -2,
     # Mountain (-1)
