@@ -1,0 +1,16 @@
+{
+  "_note": "Companies to drop at GATHER time, before spending a typeahead or a scrape on them. Matched case-insensitively against Adzuna's company.display_name, after the same normalization gather uses for its resolution cache (lowercased, trimmed, trailing Inc./LLC/Corp. stripped) — so 'Insight Global' also catches 'Insight Global, Inc.'. This is a NAME list; the industry-level filter (exclude_industries in filter.json, which includes 'Human Resources & Staffing') still runs later and catches what this misses. The point of the name list is that it runs FIRST, for free, before the API calls.",
+  "_why_staffing": "Staffing agencies and job-board reposters dominate aggregated posting data — they were ~30% of a 50-posting Austin sample. They resolve to real Glassdoor pages with real reviews, so nothing downstream rejects them automatically; they'd consume gate and scrape budget to tell you about a company you'd never actually work for. The posting is for a client they won't name.",
+  "_maintenance": "Append as sweeps surface new ones. A future version can derive this: a company posting many roles across many cities is computably an agency. The list is the hook for that; it's hand-maintained until a real sweep shows what the pattern looks like.",
+  "exclude": [
+    "Actalent",
+    "Artech Information Systems",
+    "CyberCoders",
+    "Daman Consulting",
+    "Insight Global",
+    "IPT Associates",
+    "PRIMUS Global Services",
+    "Revature",
+    "Technology Navigators"
+  ]
+}

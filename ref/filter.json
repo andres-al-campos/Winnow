@@ -134,6 +134,25 @@
     "Real Estate Agencies"
   ],
   "_exclude_note": "Discovery exclude list for Winnow. Industries to SKIP when paging /graph. Built 2026-06-29 from the user's rules: no services/extrovert-heavy, no legal, no marketing, no defense, no gov-spending-embedded, no healthcare, no gambling. KEPT (against first instinct): all finance, energy/mining/utilities, education. Match is by industry id against ref/industries.json.",
+  "gather": {
+    "_note": "The ADZUNA front end — 'gather first, then winnow'. Where discovery asks 'who is good?' (size + rating, no role attached), gather asks 'who is hiring me?' (role + place + pay, no quality signal). Both produce companies keyed by Glassdoor employerId and feed the SAME engine; gather never builds its own table, because Omega is a corpus-relative z-score (batch.py:607) and a gather-only pool would z-score against itself and silently mean something different. Only the keys BELOW are gather-specific: roles, exclude_industries, discovery.size_bands and discovery.min_rating are SHARED from the sections above, applied after employerId resolution rather than at fetch time (Adzuna has no employee-count or rating field to filter on).",
+    "sources": [
+      { "what": "software engineer", "where": "austin, tx" }
+    ],
+    "_sources_note": "Each {what, where} is one Adzuna query, run for up to max_pages_per_query pages. what/where map to Adzuna's own params; 'where' accepts a city, region or postal code. Austin-only to start — geography is the one dimension Glassdoor discovery does NOT filter on (it gates HQ timezone, not job location), so this is genuinely new reach rather than a re-cut of the same pool.",
+    "country": "us",
+    "max_days_old": 90,
+    "_max_days_old_note": "Server-side freshness param, re-checked locally against each posting's 'created' because cached pages age on disk. 90 = deliberately permissive to start; the ledger's first_seen/last_seen is what turns a wide window into signal (a posting that keeps reappearing for months is a different thing from a fresh one).",
+    "salary_min": null,
+    "require_real_salary": false,
+    "_salary_note": "Both OFF to start, to see what the distribution actually looks like before filtering on it. Important caveat: 45 of 50 postings in a real Austin sample carried salary_is_predicted='1' — Adzuna's MODEL output, not employer-published pay, and given as a point estimate (min == max). require_real_salary=true keeps only employer-stated ranges, which is a meaningful filter but discards ~90% of the corpus today.",
+    "max_pages_per_query": 4,
+    "_budget_note": "1 call = 1 page = up to 50 postings. The free tier is 1000 calls/month, so the real cost is max_pages_per_query x len(sources) PER RUN — 4 x 6 sources daily would be 720/month, most of the quota. gather keeps a persisted MONTHLY counter (var/state/adzuna_budget.json) and refuses to exceed monthly_call_budget rather than silently burning it. Every response is cached to disk before parsing, so re-analysis never costs a call.",
+    "monthly_call_budget": 800,
+    "exclude_companies_file": "ref/exclude_companies.json",
+    "postings_ledger": "var/ledgers/postings.json",
+    "_ledger_note": "Postings live in their OWN store, not candidates.json — a posting is not a candidate. candidates.json stays company-keyed (that's what batch.py consumes); postings.json keeps the opening, and the two rejoin on employerId at report time."
+  },
   "omega": {
     "surplus_warmth": 0.60,
     "perk_only_pct": -0.20,
