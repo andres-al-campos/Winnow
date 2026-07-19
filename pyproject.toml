@@ -8,4 +8,5 @@ dependencies = [
     "zstandard",
     "brotli",
     "scipy>=1.17.1",
+    "keyring",          # gather.py reads the Adzuna key from the macOS Keychain
 ]
