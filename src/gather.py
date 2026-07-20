@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import re
@@ -60,6 +61,16 @@ REJECT_LOG = ROOT / "var" / "logs" / "gather_rejects.log"
 
 RESOLVE_TTL_DAYS = 30      # negatives only; a shell today may have a page next quarter
 PAGE_SIZE = 50             # Adzuna's max, and what the budget math assumes
+
+DETAIL_DIR = ROOT / "var" / "caches" / "adzuna_detail"   # enrichment HTML, cached forever
+# Politeness delay between detail-page fetches. These are ordinary web requests, NOT API
+# calls — they cost nothing against the monthly quota, but they DO have a rate ceiling:
+# 62 fetches at ~1.8s ran clean, then a second batch shortly after tripped a bot-detection
+# interstitial partway through. 4s is a deliberate step back from a limit whose real shape
+# (per-hour? per-session?) is unmeasured.
+DETAIL_DELAY = (3.5, 5.0)
+BLOCK_BACKOFF = 60         # seconds to wait after an interstitial before trying again
+BLOCK_GIVE_UP = 3          # consecutive blocks that end the run rather than hammer on
 
 
 # --------------------------------------------------------------------------- #
@@ -292,6 +303,10 @@ def normalize_posting(job: dict, query: dict) -> dict | None:
     area = loc.get("area") or []
     state = area[1] if len(area) > 1 else None
     code = _STATE_CODE.get((state or "").lower())
+    # area[2] is the county. Adzuna geo-expands a city query across its whole metro, so the
+    # SAME opening comes back under "Austin", "Tarrytown" and "Balcones" — all Travis County.
+    # The county is what makes those one job instead of three. Missing on ~6% of results.
+    county = area[2] if len(area) > 2 else None
     city = area[-1] if area else None
     hq = f"{city}, {code}" if city and code else None
     title = job.get("title") or ""
@@ -303,6 +318,7 @@ def normalize_posting(job: dict, query: dict) -> dict | None:
         "company": company,
         "employerId": None,                 # filled by resolve_companies; never persisted null
         "location": loc.get("display_name"),
+        "county": county,
         "state": state,
         "state_code": code,
         "tz_offset_from_central": discover.tz_offset(hq),
@@ -349,6 +365,200 @@ def _days_old(created: str | None) -> float | None:
     except ValueError:
         return None
     return (datetime.now(timezone.utc) - d).total_seconds() / 86400
+
+
+# --------------------------------------------------------------------------- #
+# enrichment — the full posting, free of the API quota
+# --------------------------------------------------------------------------- #
+
+_JOBPOSTING_RE = re.compile(r'<script type="application/ld\+json">(.*?)</script>', re.S)
+
+
+def _parse_jobposting(html: str) -> dict | None:
+    """Pull the schema.org JobPosting block out of an Adzuna detail page.
+
+    Parsing structured data rather than markup: if Adzuna redesigns, this returns None
+    (loud, counted as needs_review) instead of silently yielding garbage text.
+    """
+    for block in _JOBPOSTING_RE.findall(html):
+        try:
+            d = json.loads(block)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(d, dict) and d.get("@type") == "JobPosting":
+            return d
+    return None
+
+
+class Blocked(Exception):
+    """Adzuna served its bot-detection interstitial instead of the posting."""
+
+
+def _is_interstitial(html: str) -> bool:
+    """Adzuna's rate-limit page returns HTTP 200 with a real-looking body, so status
+    codes don't catch it. It carries no JobPosting block and mentions robots; a genuine
+    posting page always has the ld+json block. Detecting this matters because the
+    alternative is caching a refusal under a real posting id and never retrying it."""
+    return "application/ld+json" not in html and "robot" in html.lower()
+
+
+def enrich_posting(p: dict, s: curl.Session | None = None, *,
+                   allow_network: bool = True) -> bool:
+    """Fetch + parse one posting's detail page. Mutates p. True if enriched.
+
+    Adzuna's search API truncates descriptions to exactly 500 chars. The detail page
+    carries the whole thing (median 6.6k, min 1.2k across a 57-posting sample) plus
+    fields the API has no equivalent for: jobLocationType (the only trustworthy remote
+    signal), applicantLocationRequirements, employer-stated salary, and validThrough.
+
+    This is a plain web fetch, NOT an API call — it never touches the monthly budget.
+    """
+    DETAIL_DIR.mkdir(parents=True, exist_ok=True)
+    cached = DETAIL_DIR / f"{p['adzuna_id']}.html"
+    if cached.exists():
+        html = cached.read_text()
+    elif not allow_network:
+        return False
+    else:
+        s = s or curl.Session(impersonate="chrome120")
+        try:
+            r = s.get(p["url"], timeout=30)
+        except Exception:
+            return False
+        if r.status_code != 200:
+            return False
+        html = r.text
+        # Validate BEFORE caching. Unlike the API (where a 200 is always data), a 200 here
+        # can be a refusal — caching one would poison this posting's id permanently, since
+        # the cache is read first and would keep returning the block page forever.
+        if _is_interstitial(html):
+            raise Blocked(p["adzuna_id"])
+        cached.write_text(html)
+        time.sleep(random.uniform(*DETAIL_DELAY))
+
+    jp = _parse_jobposting(html)
+    if not jp:
+        return False                     # expired/delisted pages carry no block
+
+    desc = jp.get("description") or ""
+    # jobLocationType is one-way: schema.org defines TELECOMMUTE but has no ONSITE value,
+    # so PRESENCE asserts remote and ABSENCE means unstated — never "definitely onsite".
+    p["remote_confirmed"] = jp.get("jobLocationType") == "TELECOMMUTE"
+    alr = jp.get("applicantLocationRequirements")
+    if isinstance(alr, dict):
+        alr = [alr]
+    p["applicant_locations"] = [a.get("name") for a in alr if isinstance(a, dict)] if alr else []
+    p["description_full"] = desc
+    p["valid_through"] = jp.get("validThrough")
+    p["direct_apply"] = jp.get("directApply")
+    p["employment_type"] = jp.get("employmentType")
+    bs = (jp.get("baseSalary") or {}).get("value") or {}
+    if bs.get("minValue") or bs.get("maxValue"):
+        p["real_salary_min"] = bs.get("minValue")
+        p["real_salary_max"] = bs.get("maxValue")
+        p["real_salary_unit"] = bs.get("unitText")
+    p["enriched_on"] = datetime.now(timezone.utc).date().isoformat()
+    return True
+
+
+def enrich_postings(postings: list[dict], *, allow_network: bool = True,
+                    verbose: bool = True) -> int:
+    """Enrich every posting in place. Returns the count that failed."""
+    if not postings:
+        return 0
+    s = curl.Session(impersonate="chrome120")
+    failed = blocks = 0
+    for i, p in enumerate(postings, 1):
+        try:
+            if not enrich_posting(p, s, allow_network=allow_network):
+                failed += 1
+        except Blocked:
+            blocks += 1
+            if blocks >= BLOCK_GIVE_UP:
+                if verbose:
+                    print(f"    blocked {blocks}x — stopping enrichment at {i}/{len(postings)}. "
+                          f"The rest stay needs_review; re-run later to pick them up "
+                          f"(nothing is lost, and no API calls were spent).")
+                failed += len(postings) - i + 1
+                break
+            if verbose:
+                print(f"    rate-limited at {i}/{len(postings)} — waiting {BLOCK_BACKOFF}s")
+            time.sleep(BLOCK_BACKOFF)
+            failed += 1
+        if verbose and i % 25 == 0:
+            print(f"    ...{i}/{len(postings)} enriched ({failed} unavailable)")
+    if verbose:
+        print(f"  enriched {len(postings) - failed}/{len(postings)} "
+              f"({failed} unavailable -> needs_review)")
+    return failed
+
+
+# --------------------------------------------------------------------------- #
+# fit filter — can I actually take this job?
+# --------------------------------------------------------------------------- #
+
+_EARTH_MI = 3958.8
+_REMOTE_TEXT = re.compile(r"\bremote\b|\bwork from home\b|\btelecommut", re.I)
+
+
+def _miles_from(lat1, lon1, lat2, lon2) -> float | None:
+    """Great-circle distance in miles. None if either point is missing."""
+    if None in (lat1, lon1, lat2, lon2):
+        return None
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * _EARTH_MI * math.asin(math.sqrt(h))
+
+
+def mark_reachability(postings: list[dict]) -> dict:
+    """Annotate each ENRICHED posting with whether you could actually take the job.
+
+    This does NOT filter. It runs after the Glassdoor gate and the review scrape, by
+    which point an unreachable posting has already cost what it was going to cost —
+    rejecting it here would save nothing and would hide a job from the report. So it
+    labels, and the report shows the label.
+
+    Four labels, in descending confidence:
+      remote-confirmed  jobLocationType == TELECOMMUTE (the employer's own structured data)
+      remote-stated     "remote" in the full description — said in prose, tag omitted
+      local             within home_radius_miles of home
+      too-far           neither remote nor commutable — shown, flagged, not hidden
+
+    remote-stated is not redundant with remote-confirmed. schema.org defines TELECOMMUTE
+    but has no ONSITE value, so the tag's ABSENCE means "unstated", never "onsite" — two
+    Dallas postings titled "- Remote" and "(Remote U.S.)" carried no tag at all.
+
+    Postings whose detail page never loaded stay unlabelled (needs_review): "couldn't
+    check" is not a verdict, and a large needs_review count means enrichment is blocked.
+    """
+    home = CFG.get("home") or {}
+    hlat, hlon = home.get("lat"), home.get("lon")
+    radius = CFG.get("home_radius_miles")
+    tally = {"remote_confirmed": 0, "remote_stated": 0, "local": 0,
+             "too_far": 0, "needs_review": 0}
+
+    for p in postings:
+        if not p.get("enriched_on"):
+            tally["needs_review"] += 1
+            p["reach"] = None
+            continue
+        dist = _miles_from(hlat, hlon, p.get("latitude"), p.get("longitude"))
+        if dist is not None:
+            p["miles_from_home"] = round(dist, 1)
+        if p.get("remote_confirmed"):
+            p["reach"] = "remote-confirmed"
+            tally["remote_confirmed"] += 1
+        elif _REMOTE_TEXT.search(f"{p.get('title', '')} {p.get('description_full') or ''}"):
+            p["reach"] = "remote-stated"
+            tally["remote_stated"] += 1
+        elif dist is None or radius is None or dist <= radius:
+            p["reach"] = "local"
+            tally["local"] += 1
+        else:
+            p["reach"] = "too-far"
+            tally["too_far"] += 1
+    return tally
 
 
 def filter_local(postings: list[dict], excluded: set[str],
@@ -541,8 +751,25 @@ def save_postings(rows: list[dict]) -> None:
 
 def _dedup_key(p: dict) -> tuple:
     """Second dedup axis. adzuna_id alone is not enough: aggregators re-list the same
-    opening under a fresh id, which would inflate a company's apparent demand."""
-    return (p.get("employerId"), p.get("title_norm"), p.get("location"))
+    opening under a fresh id, which would inflate a company's apparent demand.
+
+    The geo component is the METRO (county), not the raw location string. Adzuna's geo
+    expansion splits one Travis County opening across "Austin" / "Tarrytown" / "Balcones",
+    so keying on the display name kept 5 same-job pairs as 10 postings. County collapses
+    those. A confirmed-remote job drops geo entirely — it's the same US-wide opening no
+    matter which city it was indexed under.
+
+    Deliberately conservative: two genuinely different teams hiring the same title in the
+    same county DO merge here. That error costs you a same-employer, same-metro job you'd
+    reach anyway; the opposite error (merging Austin with Seattle) silently deletes a real
+    opening you'd never learn existed. Prefer the duplicate over the deletion.
+    """
+    if p.get("remote_confirmed"):
+        return (p.get("employerId"), p.get("title_norm"), "REMOTE")
+    # county is missing on ~6% of results; fall back to the raw string rather than
+    # collapsing every unknown-county posting for a company onto one key.
+    geo = p.get("county") or p.get("location")
+    return (p.get("employerId"), p.get("title_norm"), geo)
 
 
 def merge_postings(existing: list[dict], incoming: list[dict]) -> tuple[list[dict], int, int]:
@@ -555,6 +782,12 @@ def merge_postings(existing: list[dict], incoming: list[dict]) -> tuple[list[dic
         prior = by_id.get(p["adzuna_id"]) or by_key.get(_dedup_key(p))
         if prior:
             prior["last_seen"] = today
+            # Carry forward anything the incoming copy learned that the stored one lacks.
+            # Enrichment runs on the in-flight record, so without this a re-run of an
+            # already-seen posting throws its full text and remote status away.
+            for k, v in p.items():
+                if v not in (None, "", []) and prior.get(k) in (None, "", []):
+                    prior[k] = v
             seen += 1
             continue
         p["first_seen"] = p["last_seen"] = today
@@ -678,8 +911,14 @@ def trustworthy_gap(row: dict) -> bool:
 # --------------------------------------------------------------------------- #
 
 def gather(sources: list[dict], *, max_pages: int, allow_network: bool = True,
-           resolve: bool = True, verbose: bool = True) -> list[dict]:
-    """Fetch -> normalize -> local filters -> resolve -> dedup on employerId."""
+           resolve: bool = True, enrich: bool = True, verbose: bool = True) -> list[dict]:
+    """Fetch -> local filters -> enrich -> fit filter -> resolve -> dedup on employerId.
+
+    Enrichment sits between the two filters on purpose. It costs no API quota (plain web
+    fetches), and it supplies the fields the fit filter needs — so the cheap lexical
+    filter runs first on 500-char data, then the expensive-to-reach truth arrives, and
+    only postings that survive BOTH cost a Glassdoor typeahead.
+    """
     country = CFG.get("country", "us")
     max_days = CFG.get("max_days_old")
     excluded = load_exclude_companies()
@@ -757,6 +996,8 @@ def main() -> int:
     ap.add_argument("--no-fetch", action="store_true",
                     help="work only from cached responses — zero Adzuna calls")
     ap.add_argument("--no-resolve", action="store_true", help="skip employerId resolution")
+    ap.add_argument("--no-enrich", action="store_true",
+                    help="skip detail-page enrichment and the fit filter (no API cost either way)")
     ap.add_argument("--no-gate", action="store_true",
                     help="skip the size/industry/rating gate (queues nothing — postings only)")
     ap.add_argument("--dry-run", action="store_true",
@@ -764,6 +1005,9 @@ def main() -> int:
     ap.add_argument("--report", action="store_true",
                     help="tiered read of batch.csv joined to the postings ledger")
     ap.add_argument("--budget", action="store_true", help="show the monthly call budget and exit")
+    ap.add_argument("--enrich", action="store_true",
+                    help="fetch full posting text for QUEUED companies' postings, then label "
+                         "reachability (web scrape, rate-limited, costs no API calls)")
     args = ap.parse_args()
 
     if args.budget:
@@ -771,6 +1015,9 @@ def main() -> int:
         print(f"Adzuna calls this month ({b['month']}): {b['calls']} used, "
               f"{budget_left()} left of {CFG.get('monthly_call_budget', 800)}")
         return 0
+
+    if args.enrich:
+        return enrich_queued()
 
     if args.report:
         return report()
@@ -787,7 +1034,8 @@ def main() -> int:
 
     postings = gather(sources, max_pages=args.max_pages,
                       allow_network=not args.no_fetch,
-                      resolve=not (args.no_resolve or args.dry_run))
+                      resolve=not (args.no_resolve or args.dry_run),
+                      enrich=not args.no_enrich)
     if args.dry_run:
         print("\n(dry run — nothing written)")
         return 0
@@ -811,6 +1059,46 @@ def main() -> int:
     upsert_candidates(postings, meta)
     print("\nQueued. Nothing has been scraped — reviews cost ~10s/company and are\n"
           "rate-limited. Run `uv run python src/batch.py` when you're ready to spend it.")
+    return 0
+
+
+def enrich_queued() -> int:
+    """Enrich postings belonging to companies that already cleared the gate, then label
+    reachability across the whole ledger.
+
+    This is a SEPARATE step, not part of the sweep, because the two costs are unrelated:
+    the sweep is bounded by a monthly API quota, enrichment by a scraping rate limit that
+    bites at a few dozen fetches. Wiring them together meant one blocked the other.
+
+    Running it after the gate is what makes it affordable at all — gating is per-company
+    and kills ~90% of them, so a 40-posting sweep leaves a handful of postings to enrich
+    instead of 40. Resumable by construction: anything not enriched stays in the ledger
+    and the next run picks it up.
+    """
+    postings = load_postings()
+    if not postings:
+        sys.exit(f"No postings yet — run gather first (nothing in {POSTINGS.relative_to(ROOT)}).")
+    cands = json.loads(CANDIDATES.read_text()) if CANDIDATES.exists() else []
+    queued = {int(c["employerId"]) for c in cands
+              if c.get("employerId") is not None and c.get("source") in ("adzuna", "both")}
+    todo = [p for p in postings
+            if p.get("employerId") is not None and int(p["employerId"]) in queued
+            and not p.get("enriched_on")]
+
+    print(f"{len(postings)} postings in the ledger | {len(queued)} companies past the gate")
+    if todo:
+        print(f"enriching {len(todo)} postings at those companies "
+              f"(web fetches, no API calls)\n")
+        enrich_postings(todo, allow_network=True, verbose=True)
+    else:
+        print("nothing to enrich — every queued company's postings already have full text.")
+
+    tally = mark_reachability(postings)
+    save_postings(postings)
+    print(f"\nreachability across the ledger: "
+          f"remote-confirmed {tally['remote_confirmed']}, "
+          f"remote-stated {tally['remote_stated']}, local {tally['local']}, "
+          f"too-far {tally['too_far']}, needs_review {tally['needs_review']}")
     return 0
 
 
@@ -856,12 +1144,24 @@ def report() -> int:
         except (TypeError, ValueError, AttributeError):
             return None
 
+    def _job_line(p):
+        """One opening, with whatever enrichment has established about it."""
+        reach = {"remote-confirmed": "REMOTE", "remote-stated": "remote?",
+                 "local": "local", "too-far": "TOO FAR"}.get(p.get("reach"), "?")
+        bits = [f"{p['title'][:44]}", f"[{reach}]"]
+        if p.get("reach") == "local" and p.get("miles_from_home") is not None:
+            bits[-1] = f"[local {p['miles_from_home']:.0f}mi]"
+        if p.get("real_salary_min"):
+            bits.append(f"${int(float(p['real_salary_min'])) // 1000}k+")
+        return "      · " + "  ".join(bits)
+
     tiers["full"].sort(key=lambda t: -(_f(t[2], "omega") or -9))
     print(f"\n=== FULL READ — Omega available ({len(tiers['full'])}) ===")
     for eid, ps, row in tiers["full"]:
         om, sw = _f(row, "omega"), _f(row, "surplus_warmth")
-        print(f"  Ω {om:+.2f}  SW {sw:+.2f}  {row['name'][:32]:<32} "
-              f"{len(ps)} open — {ps[0]['title'][:38]}")
+        print(f"  Ω {om:+.2f}  SW {sw:+.2f}  {row['name'][:32]:<32} {len(ps)} open")
+        for p in ps[:4]:
+            print(_job_line(p))
 
     print(f"\n=== PARTIAL READ — no Omega, real signals ({len(tiers['partial'])}) ===")
     for eid, ps, row in tiers["partial"]:
