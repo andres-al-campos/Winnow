@@ -47,12 +47,17 @@ TIMEOUT = 15
 STATUS = {
     "ats":            "board found on a known ATS, jobs read",
     "careers_ldjson": "no ATS, but the careers page embeds JobPosting blocks",
-    "careers_bare":   "careers page fetched, nothing structured on it",
+    "careers_bare":   "careers page reached, nothing structured on it (often JS-rendered)",
+    "no_careers":     "no careers path answered — every candidate URL 404'd",
+    "blocked":        "the site refused us (403/429) — retry from elsewhere or later",
     "no_domain":      "no website recorded — nothing to resolve from",
-    "fetch_failed":   "network error / timeout / blocked — TRANSIENT, retry later",
+    "fetch_failed":   "timeout / DNS / connection error — TRANSIENT, retry later",
     "name_mismatch":  "a board answered but named a different company — refused",
 }
-RETRYABLE = {"fetch_failed"}
+# Only these get revisited by --retry. A 404 is a settled fact: the path does not exist and
+# will not start existing, so re-fetching it forever is just noise. A 403 or a timeout is
+# the site declining to answer *this time*, which is a different thing and worth another go.
+RETRYABLE = {"fetch_failed", "blocked"}
 
 # Public JSON endpoints, in the order worth trying. Each entry maps a slug to a URL and a
 # parser that returns (job_count, company_name_or_None). company_name is what makes a
@@ -85,6 +90,15 @@ BOARD_HOSTS = {
 }
 
 _LDJSON_RE = re.compile(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>', re.S | re.I)
+
+# Where companies actually put their careers page. Paths first (cheapest, most common),
+# then the careers.* / jobs.* subdomains, which a path-only probe misses entirely.
+CAREER_PATHS = (
+    "/careers", "/jobs", "/careers/jobs", "/careers/open-positions", "/join-us",
+    "/work-with-us", "/company/careers", "/company/jobs", "/about/careers",
+    "/about/jobs", "/en/careers", "/opportunities",
+)
+CAREER_SUBDOMAINS = ("careers", "jobs", "apply")
 
 
 def _now() -> str:
@@ -166,32 +180,55 @@ def fetch_platform(platform: str, slug: str, s: curl.Session) -> tuple[int, str 
         return None
 
 
-def discover_via_careers(domain: str, s: curl.Session) -> tuple[str, str] | None:
-    """Follow {domain}/careers and read the platform+slug off wherever it lands.
+def discover_via_careers(domain: str, s: curl.Session) -> tuple[tuple[str, str] | None, str]:
+    """Follow the company's own careers page and read the platform+slug off where it lands.
 
     This is the step that beats slug guessing: the company tells you where its board is
-    instead of you inferring how it spells itself."""
-    for path in ("/careers", "/jobs", "/company/careers", "/about/careers"):
+    instead of you inferring how it spells itself — which is how ashby/frontcareers and
+    greenhouse/signifyd95 turn up, neither of them guessable from the name.
+
+    Returns ((platform, slug) or None, reason) where reason explains a miss well enough to
+    classify it: 'reached' (page answered, nothing on it) vs '404' (no such path anywhere)
+    vs 'blocked' vs 'error' are four different outcomes, and only two are worth retrying.
+    """
+    urls = [f"https://{domain}{p}" for p in CAREER_PATHS]
+    urls += [f"https://{sub}.{domain}" for sub in CAREER_SUBDOMAINS]
+    reached = blocked = errored = False
+
+    for url in urls:
         try:
-            r = s.get(f"https://{domain}{path}", timeout=TIMEOUT, allow_redirects=True)
+            r = s.get(url, timeout=TIMEOUT, allow_redirects=True)
         except Exception:
+            errored = True
+            continue
+        if r.status_code in (403, 429):
+            blocked = True
             continue
         if r.status_code != 200:
-            continue
+            continue                      # 404 and friends: this path just isn't the one
+        reached = True
+
         host = urlparse(str(r.url)).netloc.lower()
         if host in BOARD_HOSTS:
             parts = [p for p in urlparse(str(r.url)).path.split("/") if p]
             if parts:
-                return BOARD_HOSTS[host], parts[0]
-        # Not a redirect, but the page may still link to the board.
+                return (BOARD_HOSTS[host], parts[0]), "redirect"
+        # Landed on the company's own page — it may still link out to the board.
         for h, plat in BOARD_HOSTS.items():
             m = re.search(rf"https?://{re.escape(h)}/([A-Za-z0-9_-]+)", r.text)
             if m:
-                return plat, m.group(1)
-        # Or carry JobPosting blocks inline.
+                return (plat, m.group(1)), "link"
+        # Or carry the postings inline as schema.org blocks.
         if _jobposting_count(r.text):
-            return "ldjson", f"https://{domain}{path}"
-    return None
+            return ("ldjson", url), "ldjson"
+
+    if reached:
+        return None, "reached"
+    if blocked:
+        return None, "blocked"
+    if errored:
+        return None, "error"
+    return None, "404"
 
 
 def _jobposting_count(html: str) -> int:
@@ -239,7 +276,7 @@ def resolve_one(name: str, website: str | None, s: curl.Session) -> dict:
         rec.update(status="no_domain", note="no website recorded and no slug guess hit")
         return rec
 
-    found = discover_via_careers(domain, s)
+    found, reason = discover_via_careers(domain, s)
     if found and found[0] == "ldjson":
         url = found[1]
         try:
@@ -256,29 +293,39 @@ def resolve_one(name: str, website: str | None, s: curl.Session) -> dict:
                 rec.update(status="name_mismatch", platform=plat, slug=slug,
                            note=f"board named {got[1]!r}")
                 return rec
-            rec.update(status="ats", platform=plat, slug=slug, jobs=got[0])
+            rec.update(status="ats", platform=plat, slug=slug, jobs=got[0],
+                       note=f"via {reason}")
             return rec
 
-    # Redirect didn't resolve — fall back to spelling guesses.
+    # The careers page didn't name a board — fall back to spelling guesses.
     for slug in slug_candidates(name, domain):
         for plat, _, _ in PLATFORMS:
             got = fetch_platform(plat, slug, s)
             if got and got[0]:
                 if not _names_agree(name, got[1]):
                     continue                 # wrong company; keep looking
-                rec.update(status="ats", platform=plat, slug=slug, jobs=got[0])
+                rec.update(status="ats", platform=plat, slug=slug, jobs=got[0],
+                           note="via slug guess")
                 return rec
 
-    # Nothing structured. Distinguish "the site answered and had no jobs" from "we never
-    # reached it" — only the second is worth retrying.
-    try:
-        r = s.get(f"https://{domain}/careers", timeout=TIMEOUT, allow_redirects=True)
-        if r.status_code == 200:
-            rec.update(status="careers_bare", note="page fetched, no ATS and no ld+json")
-        else:
-            rec.update(status="fetch_failed", note=f"careers page HTTP {r.status_code}")
-    except Exception as e:
-        rec.update(status="fetch_failed", note=f"{type(e).__name__}")
+    # No board anywhere. Which KIND of no matters: a page that answered and simply had
+    # nothing structured on it is settled, while a refusal or a timeout is the site
+    # declining to answer this time and deserves another attempt later.
+    # `reason` describes how the careers page went. When it names a board (redirect/link)
+    # but we reach here, the board was found and then its API gave us nothing — a real
+    # outcome of its own, not a careers-page failure.
+    outcomes = {
+        "reached":  ("careers_bare", "page fetched, no ATS and no ld+json (often JS-rendered)"),
+        "blocked":  ("blocked", "403/429 from the careers page"),
+        "error":    ("fetch_failed", "timeout or connection error"),
+        "404":      ("no_careers", f"none of {len(CAREER_PATHS)} paths / "
+                                   f"{len(CAREER_SUBDOMAINS)} subdomains answered"),
+        "redirect": ("careers_bare", "careers page pointed at a board that returned no jobs"),
+        "link":     ("careers_bare", "careers page linked a board that returned no jobs"),
+        "ldjson":   ("careers_bare", "ld+json block present but held no JobPosting"),
+    }
+    status, note = outcomes.get(reason, ("careers_bare", f"unhandled reason {reason!r}"))
+    rec.update(status=status, note=note)
     return rec
 
 
@@ -293,15 +340,15 @@ def resolve(companies: list[dict], *, retry_only: bool = False,
     s = curl.Session(impersonate="chrome120")
     todo = []
     for c in companies:
-        eid = str(c["eid"])
-        prev = led.get(eid)
-        if prev:
-            if retry_only and prev.get("status") in RETRYABLE:
-                todo.append(c)
-            elif not retry_only and prev.get("status") in RETRYABLE:
-                todo.append(c)
-            continue
-        todo.append(c)
+        prev = led.get(str(c["eid"]))
+        if prev is None:
+            todo.append(c)                       # never checked
+        elif prev.get("status") in RETRYABLE:
+            todo.append(c)                       # checked, but not settled
+        elif retry_only:
+            continue                             # --retry touches nothing else
+        # a settled status is left alone; re-resolving it would cost a fetch to learn
+        # what the ledger already says
 
     if verbose:
         print(f"{len(companies)} companies | {len(todo)} to check "
