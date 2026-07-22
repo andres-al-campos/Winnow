@@ -748,6 +748,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 --mut:#a3a299;--good:#5dcaa5;--goodbg:#0f3a2e;--bad:#f09595;--badbg:#3a1717;--warn:#ef9f27;--warnbg:#3a2a0c;--visited:#b09aeb;}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;}
+.triagewarn{position:sticky;top:0;z-index:10;background:var(--warnbg);color:var(--warn);font-size:13px;padding:8px 16px;text-align:center;}
+.triagewarn code{background:rgba(0,0,0,.2);padding:1px 5px;border-radius:4px;}
 .wrap{max-width:1520px;margin:0 auto;padding:24px;}
 h1{font-size:20px;font-weight:500;margin:0 0 2px;}
 .sub{color:var(--mut);font-size:13px;margin-bottom:18px;}
@@ -838,7 +840,11 @@ tr.row.disliked:hover{opacity:.7;}
 .empty{color:var(--mut);font-size:13px;padding:40px 0;text-align:center;}
 .back{display:inline-block;color:var(--mut);text-decoration:none;font-size:13px;margin-bottom:14px;}
 .back:hover{color:var(--ink);}
-.detail h1{font-size:24px;margin:0 0 2px;}
+.detail h1{font-size:24px;margin:0 0 2px;display:flex;align-items:center;gap:10px;}
+.dtriage{display:inline-flex;align-items:center;gap:2px;}
+.dtriage .starcell,.dtriage .dislikecell{width:auto;cursor:pointer;line-height:1;}
+.dtriage .star{font-size:18px;}
+.dtriage .thumb{font-size:16px;}
 
 .dcols{display:grid;grid-template-columns:1fr 340px;gap:18px;align-items:start;margin-top:16px;}
 .dmain{display:block;min-width:0;max-height:calc(100vh - 32px);overflow-y:auto;}
@@ -964,37 +970,66 @@ tr.row.disliked:hover{opacity:.7;}
 <script>
 const DATA = __DATA__;
 // Per-company triage state (liked / disliked / visited-site / visited-detail), loaded once from
-// var/triage.db via the backend. Keyed by eid so it survives company-name changes.
+// var/caches/triage.db via the backend (src/serve.py). Keyed by eid so it survives company-name changes.
 let TRIAGE={};
 let favoritesOnly=false;
 let tableSearch="";
+// True once we've confirmed writes aren't reaching the backend (wrong server, or opened via
+// file://) — surfaced as a banner so a toggle that LOOKS like it saved doesn't silently vanish
+// on reload. Sticky for the session: once broken, stays flagged even if a later call succeeds.
+let triageBroken=false;
+function showTriageWarning(){
+  if(document.getElementById("triageWarn")) return;
+  const d=document.createElement("div");
+  d.id="triageWarn"; d.className="triagewarn";
+  d.innerHTML="⚠ likes/dislikes aren't being saved — this page isn't talking to the backend. "+
+    "Open it via <code>./dashboard.sh</code> (not a plain file or <code>python -m http.server</code>) and reload.";
+  document.body.prepend(d);
+}
 async function loadTriage(){
-  try{ TRIAGE=await (await fetch("/triage")).json(); }
-  catch(e){ TRIAGE={}; }  // plain http.server (no backend) — triage just no-ops
+  try{
+    const res=await fetch("/triage");
+    if(!res.ok) throw new Error("bad status "+res.status);
+    TRIAGE=await res.json();
+  }catch(e){ TRIAGE={}; triageBroken=true; showTriageWarning(); }
   route();  // re-render whichever view is active now that triage state is in
 }
 function triageOf(eid){ return TRIAGE[eid]||{liked:false,disliked:false,visited_site:false,visited_detail:false}; }
 async function persistTriage(eid,field,value){
   TRIAGE[eid]={...triageOf(eid),[field]:value};
   try{
-    await fetch("/triage",{method:"POST",headers:{"Content-Type":"application/json"},
+    const res=await fetch("/triage",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({eid,field,value})});
-  }catch(e){ /* no backend — state still reflected client-side for this session */ }
+    if(!res.ok) throw new Error("bad status "+res.status);
+  }catch(e){ triageBroken=true; showTriageWarning(); }
 }
 // liked/disliked are mutually exclusive (thumbs up XOR thumbs down) — setting one clears the other.
+// Re-render whichever view is showing this toggle. The table can just re-render wholesale; the
+// detail page can't — renderDetail() re-fetches temporal/review data and would blow away any
+// active review filter/scroll position, so patch its two triage icons in place instead.
+function refreshTriageUI(eid){
+  if(currentDetailName && byName(currentDetailName)&&byName(currentDetailName).eid===eid){
+    const {liked,disliked}=triageOf(eid);
+    const starEl=document.querySelector(".dtriage .starcell"), thumbEl=document.querySelector(".dtriage .dislikecell");
+    if(starEl){ starEl.querySelector(".star").classList.toggle("on",liked); starEl.title=liked?"liked":"mark as liked"; }
+    if(thumbEl){ thumbEl.querySelector(".thumb").classList.toggle("on",disliked); thumbEl.title=disliked?"disliked":"mark as disliked"; }
+  }else{
+    render();
+  }
+}
 function toggleLike(eid,evt){
   evt.stopPropagation();  // don't also trigger the row's pick()
   const next=!triageOf(eid).liked;
   persistTriage(eid,"liked",next);
   if(next) persistTriage(eid,"disliked",false);
-  render();  // table-only toggle — safe to re-render the table immediately
+  refreshTriageUI(eid);
 }
 function toggleDislike(eid,evt){
   evt.stopPropagation();
   const next=!triageOf(eid).disliked;
   persistTriage(eid,"disliked",next);
   if(next) persistTriage(eid,"liked",false);
-  render();
+  refreshTriageUI(eid);
 }
 function markVisited(eid,field){
   // Fired from links that navigate away (new tab or #company= hash) — don't force a
@@ -1623,10 +1658,16 @@ async function renderDetail(name){
 
   markVisited(r.eid,"visited_detail");  // arriving here is itself the "full breakdown" visit
   const siteVisitedD=triageOf(r.eid).visited_site;
+  const {liked:likedD,disliked:dislikedD}=triageOf(r.eid);
   document.getElementById("app").innerHTML=`
 <a href="#" class="back">← back to table</a>
 <div class="detail">
-  <h1><a href="${siteUrl(r)}" target="_blank" rel="noopener" class="site${siteVisitedD?' visited':''}" title="${siteLabel(r)}" onclick="markVisited('${r.eid}','visited_site')">${r.name} ↗</a></h1>
+  <h1><a href="${siteUrl(r)}" target="_blank" rel="noopener" class="site${siteVisitedD?' visited':''}" title="${siteLabel(r)}" onclick="markVisited('${r.eid}','visited_site')">${r.name} ↗</a>
+    <span class="dtriage">
+      <span class="starcell" onclick="toggleLike('${r.eid}',event)" title="${likedD?'liked':'mark as liked'}"><span class="star${likedD?' on':''}">★</span></span>
+      <span class="dislikecell" onclick="toggleDislike('${r.eid}',event)" title="${dislikedD?'disliked':'mark as disliked'}"><span class="thumb${dislikedD?' on':''}">👎</span></span>
+    </span>
+  </h1>
   <div class="ind">${r.reviews} reviews${r.industry?" · "+r.industry:""}${r.size?" · "+esc(r.size):""}</div>
 
   <div class="dcols">
