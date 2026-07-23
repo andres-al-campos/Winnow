@@ -42,6 +42,7 @@ from curl_cffi import requests as curl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import boards    # noqa: E402  — ATS board reader (Greenhouse/Lever/Ashby/Workday/...)
 import discover  # noqa: E402  — tz_offset, load_filter, excluded industries
 import hiring    # noqa: E402  — role classification (ROLES, classify)
 import winnow    # noqa: E402  — resolve_employer_id, new_session
@@ -71,6 +72,7 @@ DETAIL_DIR = ROOT / "var" / "caches" / "adzuna_detail"   # enrichment HTML, cach
 DETAIL_DELAY = (3.5, 5.0)
 BLOCK_BACKOFF = 60         # seconds to wait after an interstitial before trying again
 BLOCK_GIVE_UP = 3          # consecutive blocks that end the run rather than hammer on
+BOARD_TIMEOUT = 20         # per-request ceiling when walking an ATS board
 
 
 # --------------------------------------------------------------------------- #
@@ -1008,6 +1010,9 @@ def main() -> int:
     ap.add_argument("--enrich", action="store_true",
                     help="fetch full posting text for QUEUED companies' postings, then label "
                          "reachability (web scrape, rate-limited, costs no API calls)")
+    ap.add_argument("--boards", action="store_true",
+                    help="read live openings from every resolved ATS board into the postings "
+                         "ledger — born enriched, no API calls (run src/boards.py --resolve first)")
     args = ap.parse_args()
 
     if args.budget:
@@ -1015,6 +1020,9 @@ def main() -> int:
         print(f"Adzuna calls this month ({b['month']}): {b['calls']} used, "
               f"{budget_left()} left of {CFG.get('monthly_call_budget', 800)}")
         return 0
+
+    if args.boards:
+        return read_boards()
 
     if args.enrich:
         return enrich_queued()
@@ -1059,6 +1067,170 @@ def main() -> int:
     upsert_candidates(postings, meta)
     print("\nQueued. Nothing has been scraped — reviews cost ~10s/company and are\n"
           "rate-limited. Run `uv run python src/batch.py` when you're ready to spend it.")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# boards as a source — read live openings straight off a company's ATS
+# --------------------------------------------------------------------------- #
+
+def _board_posting(eid: int, company: str, *, title: str, location: str | None,
+                   url: str, desc: str, remote_hint: bool | None,
+                   platform: str) -> dict:
+    """One ATS job -> a posting record in the same shape gather uses everywhere else.
+
+    The id is 'board:{url}', not an Adzuna id: these openings never went through Adzuna,
+    but merge_postings keys on `adzuna_id`, and the board URL is unique and stable per
+    opening — so it dedups a re-run against itself and never collides with a real id.
+    """
+    rs = remote_status(title, desc)
+    if remote_hint and rs == "unknown":
+        rs = "remote"                        # the ATS flagged it remote; trust that over silence
+    return {
+        "adzuna_id": f"board:{url}",
+        "title": title,
+        "title_norm": norm_title(title),
+        "company": company,
+        "employerId": eid,                   # known up front — this came FROM a scored company
+        "location": location,
+        "county": None, "state": None, "state_code": None,
+        "tz_offset_from_central": None,
+        "latitude": None, "longitude": None,
+        "salary_is_predicted": False,
+        "salary_min": None, "salary_max": None,
+        "contract_time": None, "contract_type": None,
+        "category": None,
+        "is_remote": rs,
+        "created": None,
+        "url": url,
+        "description_snippet": desc[:500],
+        # Born enriched: the board handed us the full text, so the Adzuna detail fetch that
+        # enrich_queued runs is unnecessary for this posting. enriched_on set = "skip me".
+        "description_full": desc or None,
+        "enriched_on": (datetime.now(timezone.utc).date().isoformat() if desc else None),
+        "source_board": platform,
+        "matched_what": None, "matched_where": None,
+        "gathered_on": datetime.now(timezone.utc).date().isoformat(),
+    }
+
+
+def _fetch_board_jobs(rec: dict, s: curl.Session) -> list[dict]:
+    """Every live opening at one resolved company, as posting records. [] on a *transient*
+    failure — a board that stopped answering or sent junk JSON is not a reason to crash the
+    merge. A bug in our own parsing (NameError, wrong key) is NOT transient and must not be
+    hidden as an empty board, so only network/decode errors are caught."""
+    plat, slug, eid, co = rec["platform"], rec["slug"], int(rec["eid"]), rec["name"]
+    out: list[dict] = []
+    try:
+        if plat == "greenhouse":
+            d = s.get(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true",
+                      timeout=BOARD_TIMEOUT).json()
+            for j in d.get("jobs", []):
+                content = _html_to_text(j.get("content") or "")
+                out.append(_board_posting(eid, co, title=j.get("title", ""),
+                    location=(j.get("location") or {}).get("name"),
+                    url=j.get("absolute_url", ""), desc=content, remote_hint=None, platform=plat))
+        elif plat == "lever":
+            d = s.get(f"https://api.lever.co/v0/postings/{slug}?mode=json", timeout=BOARD_TIMEOUT).json()
+            for j in d:
+                out.append(_board_posting(eid, co, title=j.get("text", ""),
+                    location=(j.get("categories") or {}).get("location"),
+                    url=j.get("hostedUrl", ""), desc=j.get("descriptionPlain") or "",
+                    remote_hint=(j.get("workplaceType") == "remote"), platform=plat))
+        elif plat == "ashby":
+            d = s.get(f"https://api.ashbyhq.com/posting-api/job-board/{slug}", timeout=BOARD_TIMEOUT).json()
+            for j in d.get("jobs", []):
+                out.append(_board_posting(eid, co, title=j.get("title", ""),
+                    location=j.get("location"), url=j.get("jobUrl", ""),
+                    desc=j.get("descriptionPlain") or "",
+                    remote_hint=j.get("isRemote"), platform=plat))
+        elif plat == "workday":
+            url = boards._workday_url(slug)
+            host = url.split("/wday/")[0]
+            # Workday rejects limit>20 with a 400, so page through in 20s. total tells us
+            # when to stop; cap the walk so a huge board (a university has hundreds) doesn't
+            # run forever.
+            offset, total = 0, None
+            while offset < (total if total is not None else 1) and offset < 600:
+                d = s.post(url, json={"appliedFacets": {}, "limit": 20, "offset": offset,
+                                      "searchText": ""}, timeout=BOARD_TIMEOUT).json()
+                total = d.get("total") or 0
+                batch = d.get("jobPostings") or []
+                if not batch:
+                    break
+                for j in batch:
+                    path = j.get("externalPath", "")
+                    out.append(_board_posting(eid, co, title=j.get("title", ""),
+                        location=j.get("locationsText"), url=f"{host}{path}",
+                        desc="", remote_hint=None, platform=plat))
+                offset += len(batch)
+        elif plat == "recruitee":
+            d = s.get(f"https://{slug}.recruitee.com/api/offers/", timeout=BOARD_TIMEOUT).json()
+            for j in d.get("offers", []):
+                out.append(_board_posting(eid, co, title=j.get("title", ""),
+                    location=j.get("location"),
+                    url=j.get("careers_url", ""), desc=_html_to_text(j.get("description") or ""),
+                    remote_hint=bool(j.get("remote")), platform=plat))
+        elif plat == "smartrecruiters":
+            d = s.get(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings",
+                      timeout=BOARD_TIMEOUT).json()
+            for j in d.get("content", []):
+                loc = j.get("location") or {}
+                out.append(_board_posting(eid, co, title=j.get("name", ""),
+                    location=f"{loc.get('city','')}, {loc.get('region','')}".strip(", "),
+                    url="", desc="", remote_hint=loc.get("remote"), platform=plat))
+    except (curl.RequestsError, json.JSONDecodeError, ValueError):
+        return []                            # transient: no board answer, or unparseable body
+    return out
+
+
+_TAG_RX = re.compile(r"<[^>]+>")
+_WS_RX = re.compile(r"\n{3,}")
+
+
+def _html_to_text(html: str) -> str:
+    """Greenhouse content is HTML-escaped HTML. Cheap de-tag — good enough for the fit
+    filter and the snippet; we're not rendering it."""
+    import html as _h
+    t = _h.unescape(html or "")
+    t = _TAG_RX.sub(" ", t)
+    t = re.sub(r"[ \t]+", " ", t)
+    return _WS_RX.sub("\n\n", t).strip()
+
+
+def read_boards(verbose: bool = True) -> int:
+    """Pull live openings from every resolved board and merge them into the postings ledger.
+
+    This is the company-first arm of the pipeline. Adzuna finds companies you don't know;
+    boards read the openings at companies you already scored. A board posting arrives with
+    full text and a known employerId, so it needs no API quota and no detail fetch — it's
+    the cheap complement to Adzuna, covering ~37% of the resolved corpus for free.
+    """
+    led = boards.load_ledger()
+    resolved = [r for r in led.values()
+                if r.get("status") in ("ats", "careers_ldjson") and r.get("platform")
+                and r.get("slug") and r.get("eid") is not None
+                and r["platform"] != "ldjson"]        # ldjson has no list API to walk
+    if verbose:
+        print(f"{len(resolved)} resolved boards in the ledger")
+    if not resolved:
+        return 0
+
+    s = curl.Session(impersonate="chrome120")
+    incoming: list[dict] = []
+    for i, rec in enumerate(resolved, 1):
+        jobs = _fetch_board_jobs(rec, s)
+        incoming.extend(jobs)
+        if verbose and i % 25 == 0:
+            print(f"  ...{i}/{len(resolved)} boards read ({len(incoming)} jobs)")
+        time.sleep(0.3)
+
+    existing = load_postings()
+    merged, new, seen = merge_postings(existing, incoming)
+    save_postings(merged)
+    if verbose:
+        print(f"\n{len(incoming)} openings read from {len(resolved)} boards "
+              f"-> {new} new, {seen} already known (no API calls, no detail fetches)")
     return 0
 
 
