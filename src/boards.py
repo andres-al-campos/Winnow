@@ -68,6 +68,7 @@ def _ashby(d): return len(d.get("jobs") or []), (d.get("organizationName") or No
 def _workable(d): return len(d.get("results") or []), None
 def _smart(d): return len(d.get("content") or []), None
 def _recruitee(d): return len(d.get("offers") or []), None
+def _workday(d): return int(d.get("total") or 0), None
 
 PLATFORMS = [
     ("greenhouse",      "https://boards-api.greenhouse.io/v1/boards/{s}/jobs", _gh),
@@ -77,6 +78,36 @@ PLATFORMS = [
     ("smartrecruiters", "https://api.smartrecruiters.com/v1/companies/{s}/postings", _smart),
     ("recruitee",       "https://{s}.recruitee.com/api/offers/",               _recruitee),
 ]
+
+# Workday doesn't fit the single-slug shape: its board lives at
+# {tenant}.wd{N}.myworkdayjobs.com/{site} — three parts, none guessable, and its listing
+# comes from a POST to a CXS endpoint, not a GET. So it's never slug-guessed; it's only
+# reachable when a careers page redirects to a myworkdayjobs URL, which hands over all
+# three parts at once. The slug we store is the compound "tenant/wdN/site".
+_WORKDAY_HOST = re.compile(r"([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com", re.I)
+
+
+def _workday_url(compound: str) -> str | None:
+    """'tenant/wdN/site' -> the CXS jobs endpoint. None if the slug isn't the 3-part shape."""
+    parts = compound.split("/")
+    if len(parts) != 3:
+        return None
+    tenant, wd, site = parts
+    return f"https://{tenant}.{wd}.myworkdayjobs.com/wday/cxs/{tenant}/{site}/jobs"
+
+
+def _parse_workday_url(url: str) -> str | None:
+    """Read 'tenant/wdN/site' out of a landed myworkdayjobs URL, or None if it isn't one."""
+    m = _WORKDAY_HOST.search(url)
+    if not m:
+        return None
+    tenant, wd = m.group(1).lower(), m.group(2).lower()
+    parts = [p for p in urlparse(url).path.split("/") if p]
+    # The site is the last non-empty path segment before any /job/... detail suffix.
+    site = next((p for p in parts if p.lower() != "en-us"), None)
+    if parts and parts[0].lower() == "wday":     # already a cxs URL: .../cxs/{tenant}/{site}/...
+        site = parts[3] if len(parts) > 3 else None
+    return f"{tenant}/{wd}/{site}" if site else None
 
 # Board hosts as they appear in a redirect target, mapped to the platform whose API serves
 # them. The slug is the first meaningful path segment.
@@ -164,6 +195,22 @@ def _names_agree(asked: str, got: str | None) -> bool:
 
 def fetch_platform(platform: str, slug: str, s: curl.Session) -> tuple[int, str | None] | None:
     """(job_count, company_name) from one platform's API, or None if it isn't there."""
+    if platform == "workday":
+        url = _workday_url(slug)
+        if not url:
+            return None
+        try:
+            r = s.post(url, json={"appliedFacets": {}, "limit": 20, "offset": 0,
+                                  "searchText": ""}, timeout=TIMEOUT)
+        except Exception:
+            return None
+        if r.status_code != 200:
+            return None
+        try:
+            return _workday(r.json())
+        except Exception:
+            return None
+
     spec = next((p for p in PLATFORMS if p[0] == platform), None)
     if not spec:
         return None
@@ -208,16 +255,34 @@ def discover_via_careers(domain: str, s: curl.Session) -> tuple[tuple[str, str] 
             continue                      # 404 and friends: this path just isn't the one
         reached = True
 
-        host = urlparse(str(r.url)).netloc.lower()
+        landed = str(r.url)
+        host = urlparse(landed).netloc.lower()
         if host in BOARD_HOSTS:
-            parts = [p for p in urlparse(str(r.url)).path.split("/") if p]
+            parts = [p for p in urlparse(landed).path.split("/") if p]
             if parts:
                 return (BOARD_HOSTS[host], parts[0]), "redirect"
+        # Workday's host is per-tenant, so it can't live in BOARD_HOSTS — match it by shape.
+        if _WORKDAY_HOST.search(host):
+            wd = _parse_workday_url(landed)
+            if wd:
+                return ("workday", wd), "redirect"
         # Landed on the company's own page — it may still link out to the board.
         for h, plat in BOARD_HOSTS.items():
             m = re.search(rf"https?://{re.escape(h)}/([A-Za-z0-9_-]+)", r.text)
             if m:
                 return (plat, m.group(1)), "link"
+        # ...or link out to a Workday board inline.
+        m = _WORKDAY_HOST.search(r.text)
+        if m:
+            wd = _parse_workday_url(m.group(0) if "myworkdayjobs" in m.group(0) else
+                                    f"https://{m.group(0)}/")
+            # Recover the site path from the surrounding text if the bare host match lost it.
+            full = re.search(r"https?://[a-z0-9-]+\.wd\d+\.myworkdayjobs\.com/[A-Za-z0-9/_-]+",
+                             r.text, re.I)
+            if full:
+                wd = _parse_workday_url(full.group(0)) or wd
+            if wd:
+                return ("workday", wd), "link"
         # Or carry the postings inline as schema.org blocks.
         if _jobposting_count(r.text):
             return ("ldjson", url), "ldjson"
