@@ -186,11 +186,46 @@ no network. What no public data can answer: how many *seats* sit behind one post
 "number of openings" field anywhere, so a real second seat and a reposted duplicate look identical.
 The tracker surfaces the evidence and lets you judge. Details in [`docs/VERIFY.md`](docs/VERIFY.md).
 
+## Drive it from an MCP client — `mcp_server.py`
+
+The whole pipeline is exposed as an MCP server, so a client (e.g. Claude Desktop) can drive
+it end to end. The ten tools are grouped by **cost**, which is what a driver has to reason
+about:
+
+| Group | Tools | Cost |
+| --- | --- | --- |
+| free | `pipeline_status`, `budget_status`, `board_coverage`, `rank`, `list_openings` | read state files, no network |
+| cheap | `resolve_boards`, `read_boards` | web fetches, rate-limited, no API quota |
+| spendy | `gather_adzuna` (Adzuna budget), `scrape_reviews` (Glassdoor rate limit) | a metered resource — cost is reported, hard caps honoured |
+| compute | `score` | local recompute of Ω / surplus_warmth, free |
+
+`pipeline_status` is the right first call — it shows postings on hand, scored companies,
+board coverage, and Adzuna budget in one glance. Every tool returns a compact summary
+(counts, top-N, file pointers), never a dump.
+
+The spendy tools don't re-implement a confirmation gate: the driver is a human approving
+each call in the client, and the tools already report what they'll cost and refuse to
+overrun `budget_left()` / `BLOCK_GIVE_UP`.
+
+Add to Claude Desktop's `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "winnow": {
+      "command": "uv",
+      "args": ["run", "--directory", "/absolute/path/to/Winnow", "python", "src/mcp_server.py"]
+    }
+  }
+}
+```
+
 ## Layout
 
 | Path | Role |
 | --- | --- |
 | `src/` | All source — every command below runs as `uv run python src/<name>.py` |
+| `src/mcp_server.py` | MCP server exposing the pipeline as 10 cost-grouped tools |
 | `src/winnow.py` | Reviews collector + shared session/decoding helpers |
 | `src/analyze.py` | The fakeness-detection engine (six axes, zero network) |
 | `src/discover.py` | Walk the directory, gate to the filter → `var/ledgers/candidates.json` |
