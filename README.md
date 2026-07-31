@@ -194,24 +194,32 @@ about:
 
 | Group | Tools | Cost |
 | --- | --- | --- |
-| free | `pipeline_status`, `budget_status`, `board_coverage`, `rank`, `list_openings` | read state files, no network |
+| free | `pipeline_status`, `budget_status`, `board_coverage`, `rank`, `list_openings`, `analyze_companies`, `scrape_batch_status` | read state files, no network |
 | cheap | `resolve_boards`, `read_boards` | web fetches, rate-limited, no API quota |
-| spendy | `gather_adzuna` (Adzuna budget), `scrape_reviews` (Glassdoor rate limit), `analyze_companies` (may scrape) | a metered resource — cost is reported, hard caps honoured |
+| spendy | `gather_adzuna` (Adzuna budget), `scrape_reviews` (Glassdoor rate limit), `start_scrape` (background Glassdoor scrape) | a metered resource — cost is reported, hard caps honoured |
 | compute | `score` | local recompute of Ω / surplus_warmth, free |
 
 `pipeline_status` is the right first call — it shows postings on hand, scored companies,
 board coverage, and Adzuna budget in one glance. Every tool returns a compact summary
 (counts, top-N, file pointers), never a dump.
 
-`analyze_companies(names=[...])` is the "here's a list, show me their scores" entry point.
-It resolves each name to an employerId (local corpus first — rename-proof and free — then
-Glassdoor typeahead), buckets them into already-scored / cached / needs-scraping, and returns
-the scored ones immediately. It only spends the Glassdoor scrape when called again with
-`confirm_scrape=True`, and reports the cost first — so a scrape is never a surprise.
+**"Here's a list, show me their scores."** Two tools, split by cost:
+
+- `analyze_companies(names=[...])` — free, read-only. Resolves each name to an employerId
+  (local corpus first — rename-proof and free — then the Glassdoor typeahead) and reports each
+  as `already_scored` (with Ω / surplus_warmth), `scraped_but_unscorable` (on disk but below the
+  floor), `needs_scrape` (no reviews yet), or `unresolved`. It never scrapes.
+- `start_scrape(names=[...])` — spendy, **fire-and-forget**. A fresh company's scrape is slow
+  (~1–2 min each, paced to dodge the rate limit) and can stall on a throttle — too long to block
+  an MCP call on. So this launches a *detached* worker and returns immediately. The worker writes
+  each company to disk as it lands and rescores the corpus when done. You don't wait and don't
+  babysit it: come back later and call `analyze_companies` to read the scores, or
+  `scrape_batch_status` for a progress snapshot. Resumable and crash-safe — a ban, network drop,
+  or killed call loses only the company in flight; re-run the same names to finish the rest.
 
 The spendy tools don't re-implement a confirmation gate: the driver is a human approving
 each call in the client, and the tools already report what they'll cost and refuse to
-overrun `budget_left()` / `BLOCK_GIVE_UP`.
+overrun `budget_left()` / a live scrape batch.
 
 Add to Claude Desktop's `claude_desktop_config.json`:
 
@@ -231,7 +239,8 @@ Add to Claude Desktop's `claude_desktop_config.json`:
 | Path | Role |
 | --- | --- |
 | `src/` | All source — every command below runs as `uv run python src/<name>.py` |
-| `src/mcp_server.py` | MCP server exposing the pipeline as 10 cost-grouped tools |
+| `src/mcp_server.py` | MCP server exposing the pipeline as cost-grouped tools |
+| `src/scrape_batch.py` | Detached background worker for `start_scrape` — scrapes an explicit name list, then rescores |
 | `src/winnow.py` | Reviews collector + shared session/decoding helpers |
 | `src/analyze.py` | The fakeness-detection engine (six axes, zero network) |
 | `src/discover.py` | Walk the directory, gate to the filter → `var/ledgers/candidates.json` |

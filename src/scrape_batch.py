@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Fire-and-forget scraper for an explicit (eid, name) list.
+
+`batch.py` scrapes the DISCOVERED pool (candidates.json) behind a hiring gate. This runner
+scrapes exactly the companies handed to it — the list an MCP driver asked for by name — with
+no gate and no candidate-pool dependency, then rescores the whole corpus once at the end.
+
+It is meant to be launched DETACHED (start_new_session) and outlive the process that spawned
+it, so an agent can kick off a large scrape and walk away. Progress lands in two places the
+rest of the pipeline already understands:
+
+  var/state/scrape_batch.json   — this batch's manifest + per-company outcome (the thing to read)
+  var/logs/batch_progress.log   — winnow's shared heartbeat (tail -f to watch)
+
+Every company writes to data/reviews/ the moment it completes, so a crash, ban, or kill loses
+only the company in flight — re-running the same list resumes for free (scrape_one skips files
+already on disk).
+
+Usage (normally invoked by mcp_server.start_scrape, not by hand):
+    uv run python src/scrape_batch.py --manifest var/state/scrape_batch.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import batch
+import winnow
+
+STATE = Path("var") / "state" / "scrape_batch.json"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _write(manifest: Path, data: dict) -> None:
+    data["updated"] = _now()
+    manifest.write_text(json.dumps(data, indent=2))
+
+
+def run(manifest: Path) -> None:
+    data = json.loads(manifest.read_text())
+    companies = data["companies"]           # [{"name","eid","status"}]
+    s = winnow.new_session()
+    consec_403 = 0
+
+    data["state"] = "running"
+    data["started"] = _now()
+    _write(manifest, data)
+
+    for c in companies:
+        if c["status"] not in ("pending", "network_error"):
+            continue                        # already done/thin on a prior run — skip, resume-safe
+        eid, name = c["eid"], c["name"]
+        try:
+            if batch.find_scraped(eid) is not None:
+                c["status"] = "scraped"
+                consec_403 = 0
+            else:
+                batch.scrape_one(s, eid, name, retry=3)
+                c["status"] = "scraped" if batch.find_scraped(eid) is not None else "failed"
+                consec_403 = 0
+        except batch.SkippedThin as e:
+            c["status"] = "too_thin"
+            c["reviews"] = getattr(e, "count", None)
+            consec_403 = 0
+        except PermissionError:             # 403 that survived a re-bootstrap
+            c["status"] = "blocked"
+            consec_403 += 1
+            if consec_403 >= 3:
+                # IP-level block. Stop rather than harden a ban; the untouched companies
+                # stay "pending" so a later re-run picks them up.
+                data["state"] = "blocked_stopped"
+                _write(manifest, data)
+                break
+        except winnow.RateLimited:
+            c["status"] = "blocked"
+            data["state"] = "rate_limited_stopped"
+            _write(manifest, data)
+            break
+        except Exception as e:              # network drop, decode error — retryable, tag it as such
+            c["status"] = "network_error"
+            c["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+        _write(manifest, data)
+        time.sleep(1)                       # winnow already paces per page; this is just a courtesy gap
+    else:
+        data["state"] = "done"
+
+    # Rescore the whole corpus so the freshly scraped companies get comparable, corpus-relative
+    # scores. Runs even after a mid-batch break — whatever reached disk gets scored.
+    try:
+        batch.main(["--rescore-only"])
+        data["rescored"] = True
+    except Exception as e:
+        data["rescored"] = False
+        data["rescore_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+    if data.get("state") == "running":
+        data["state"] = "done"
+    data["finished"] = _now()
+    _write(manifest, data)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Scrape an explicit (eid,name) list, then rescore.")
+    ap.add_argument("--manifest", default=str(STATE),
+                    help="Path to the batch manifest JSON (written by start_scrape).")
+    args = ap.parse_args(argv)
+    run(Path(args.manifest))
+
+
+if __name__ == "__main__":
+    main()

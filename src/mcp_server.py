@@ -65,6 +65,61 @@ def _num(v):
         return None
 
 
+def _pid_alive(pid) -> bool:
+    """True if a process with this pid is running. A stale 'running' manifest whose worker
+    died must not block new scrapes, so start_scrape checks this before refusing."""
+    if not pid:
+        return False
+    try:
+        import os
+        os.kill(int(pid), 0)   # signal 0 = existence check, doesn't touch the process
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _resolve_names(names: list[str]) -> tuple[list[tuple[str, int, str]], list[str]]:
+    """Map each requested name to a Glassdoor employerId, local corpus first.
+
+    Returns (resolved, unresolved) where resolved is [(requested, eid, via)] and via is
+    'local' (matched our scored table / candidate pool — free, and immune to Glassdoor
+    renames like SonarSource→Sonar or a .org suffix) or 'glassdoor' (fell back to the
+    typeahead for a name we've never pulled). unresolved is names with no match at all.
+    """
+    import re
+    import winnow
+    import batch
+
+    def norm(x: str) -> str:
+        x = re.sub(r"\b(inc|llc|ltd|corp|corporation|co|company|group|holdings|"
+                   r"technologies|labs)\b", "", x.lower())
+        x = re.sub(r"\.(org|com|io|ai|net)\b", "", x)
+        return re.sub(r"[^a-z0-9]", "", x)
+
+    local = {}
+    for r in _load_batch():                       # scored table (authoritative)
+        if r.get("name") and r.get("eid"):
+            local.setdefault(norm(r["name"]), r["eid"])
+    for eid, nm in batch._name_map().items():     # then the candidate pool
+        if nm:
+            local.setdefault(norm(nm), eid)
+
+    s = None
+    resolved, unresolved = [], []
+    for nm in names:
+        eid = local.get(norm(nm))
+        if eid is not None:
+            resolved.append((nm, int(eid), "local"))
+            continue
+        if s is None:
+            s = winnow.new_session()
+        try:
+            resolved.append((nm, int(winnow.resolve_employer_id(s, nm)), "glassdoor"))
+        except LookupError:
+            unresolved.append(nm)
+    return resolved, unresolved
+
+
 def _capture(fn, *a, **k) -> tuple[object, str]:
     """Run a print-heavy pipeline function, returning (its return value, its stdout).
     The functions were written for a CLI; this lets a tool surface their summary line
@@ -290,72 +345,25 @@ def gather_adzuna(what: str, where: str = "austin, tx", max_pages: int = 2) -> d
 
 
 @mcp.tool()
-def analyze_companies(names: list[str], confirm_scrape: bool = False) -> dict:
-    """Run the Winnow analysis on a named list of companies — "here are the companies, show
-    their scores."
+def analyze_companies(names: list[str]) -> dict:
+    """Look up the Winnow analysis for a named list of companies — "here are the companies,
+    show their scores." Read-only and free: it never scrapes.
 
-    Two phases, so a scrape is never a surprise:
-
-    1. PLAN (confirm_scrape=False, the default). Resolve each name to a Glassdoor employerId
-       (one cheap typeahead call each) and bucket it:
-         already_scored   — in the scored table, returned WITH its omega / surplus_warmth now.
-         cached_needs_score— reviews on disk but not yet scored; a free `score` will surface it.
-         needs_scrape      — not on disk; requires the SPENDY Glassdoor scrape.
-         unresolved        — no Glassdoor match (bad spelling, or not a company).
-       Nothing is spent. The report says what scraping the `needs_scrape` set would cost.
-       CHECK the resolved (name → eid) pairs here — the typeahead can mis-hit a short name.
-
-    2. SPEND (confirm_scrape=True). Scrape every `needs_scrape` company (~10s each, the step
-       that risks the Glassdoor IP ban — it stops after repeated 403s rather than hammer),
-       then rescore the whole corpus and return each requested company's fresh score.
-
-    Note omega is corpus-relative: adding companies re-z-scores everyone, so a freshly scraped
-    company's score is meaningful only against the ~300 already in the corpus, and existing
-    ranks shift slightly. That's why the scrape always ends with a full rescore.
+    Resolves each name to a Glassdoor employerId (local corpus first — free and immune to
+    Glassdoor renames like SonarSource→Sonar or a .org suffix — then the typeahead) and
+    buckets it:
+      already_scored        — in the scored table, returned WITH omega / surplus_warmth now.
+      scraped_but_unscorable— reviews on disk but no score (below the review/rating floor).
+      needs_scrape          — not on disk. To get a score, hand these to start_scrape, which
+                              runs the (slow, ban-risky) scrape in the background and rescores
+                              the corpus when done. This tool does not do that — it only reads.
+      unresolved            — no Glassdoor match (bad spelling, or not a company).
+    CHECK the resolved (name → eid, via) pairs — the typeahead can mis-hit a short name.
     """
-    import winnow
     import batch
 
-    batch_rows = _load_batch()
-    rows = {r.get("eid"): r for r in batch_rows}
-
-    # Resolve names against the LOCAL corpus first — free, and immune to Glassdoor renames
-    # (e.g. "SonarSource" is now "Sonar" on Glassdoor, so the typeahead misses it, but our
-    # scored table still has it under the old name/eid). Typeahead is the fallback for names
-    # we've never pulled.
-    import re as _re
-
-    def _norm(x: str) -> str:
-        # fold to a comparable key: lowercase, drop a trailing corp suffix (Inc/LLC/.org/…),
-        # strip non-alphanumerics. Lets "FamilySearch" match the table's "FamilySearch.org".
-        x = _re.sub(r"\b(inc|llc|ltd|corp|corporation|co|company|group|holdings|"
-                    r"technologies|labs)\b", "", x.lower())
-        x = _re.sub(r"\.(org|com|io|ai|net)\b", "", x)
-        return _re.sub(r"[^a-z0-9]", "", x)
-
-    local_by_name = {}
-    for r in batch_rows:                                    # scored table (authoritative)
-        if r.get("name") and r.get("eid"):
-            local_by_name.setdefault(_norm(r["name"]), r["eid"])
-    for eid, nm in batch._name_map().items():               # then the candidate pool
-        if nm:
-            local_by_name.setdefault(_norm(nm), eid)
-
-    s = None
-    resolved, unresolved = [], []
-    for nm in names:
-        eid = local_by_name.get(_norm(nm))
-        how = "local"
-        if eid is None:
-            if s is None:
-                s = winnow.new_session()
-            try:
-                eid = winnow.resolve_employer_id(s, nm)
-                how = "glassdoor"
-            except LookupError:
-                unresolved.append(nm)
-                continue
-        resolved.append((nm, int(eid), how))
+    rows = {r.get("eid"): r for r in _load_batch()}
+    resolved, unresolved = _resolve_names(names)
 
     def _score_of(eid):
         r = rows.get(str(eid)) or {}
@@ -365,77 +373,146 @@ def analyze_companies(names: list[str], confirm_scrape: bool = False) -> dict:
             "surplus_warmth": _num(r.get("surplus_warmth")),
             "reviews": _num(r.get("reviews")), "industry": r.get("industry")}
 
-    already, cached, to_scrape = [], [], []
+    already, unscorable, need = [], [], []
     for nm, eid, how in resolved:
         hit = _score_of(eid)
         if hit is not None:
             already.append({"requested": nm, **hit})
         elif batch.find_scraped(eid) is not None:
-            cached.append({"requested": nm, "eid": eid})
+            unscorable.append(nm)          # scraped but sub-floor — no score to give
         else:
-            to_scrape.append({"requested": nm, "eid": eid})
+            need.append({"requested": nm, "eid": eid})
 
-    plan = {
+    out = {
         "resolved": [{"requested": nm, "eid": eid, "via": how} for nm, eid, how in resolved],
         "unresolved": unresolved,
         "already_scored": already,
-        "cached_needs_score": [c["requested"] for c in cached],
-        "needs_scrape": [c["requested"] for c in to_scrape],
+        "scraped_but_unscorable": unscorable,
+        "needs_scrape": [c["requested"] for c in need],
+    }
+    if need:
+        out["hint"] = (f"{len(need)} company(ies) have no reviews yet. Pass them to "
+                       f"start_scrape to scrape in the background, then call analyze_companies "
+                       f"again once it reports done.")
+    return out
+
+
+SCRAPE_MANIFEST = ROOT / "var" / "state" / "scrape_batch.json"
+
+
+@mcp.tool()
+def start_scrape(names: list[str]) -> dict:
+    """Scrape a named list of companies in the BACKGROUND, fire-and-forget.
+
+    A fresh company's scrape is slow (~1-2 min each: reviews page at ~10s, paced to dodge the
+    rate limit) and can stall much longer on a Glassdoor throttle — too long to block an MCP
+    call on. So this launches a DETACHED worker and returns immediately. The worker writes each
+    company to disk as it finishes and rescores the whole corpus at the end. You don't wait and
+    you don't babysit it: come back later and call analyze_companies (or rank) to read the
+    scores, or scrape_batch_status for a progress snapshot.
+
+    Resumable and crash-safe: a ban, network drop, or killed call loses only the company in
+    flight — call start_scrape again with the same names to pick up the rest (already-scraped
+    companies are skipped for free). Only one background batch runs at a time; starting a new
+    one while another is live is refused (check scrape_batch_status first).
+
+    Returns what it queued: the resolved (name→eid) pairs, any unresolved names, and any that
+    are already scraped (skipped). CHECK the resolved pairs — a typeahead mis-hit would scrape
+    the wrong company.
+    """
+    import subprocess
+    import batch
+
+    # Refuse to stack batches — one detached worker at a time keeps the rate-limit budget sane.
+    # But a crashed/killed worker leaves a stale "running" manifest; check the PID is actually
+    # alive before blocking, or a dead batch would lock out every future scrape.
+    if SCRAPE_MANIFEST.exists():
+        try:
+            prev = json.loads(SCRAPE_MANIFEST.read_text())
+            if prev.get("state") == "running" and _pid_alive(prev.get("pid")):
+                return {"error": "A background scrape is already running.",
+                        "fix": "Wait for it to finish (check scrape_batch_status), or if it's "
+                               "stuck, remove var/state/scrape_batch.json and retry.",
+                        "running_since": prev.get("started")}
+        except (json.JSONDecodeError, OSError):
+            pass   # unreadable manifest — treat as no live batch, overwrite below
+
+    resolved, unresolved = _resolve_names(names)
+    queued, skipped = [], []
+    for nm, eid, how in resolved:
+        if batch.find_scraped(eid) is not None:
+            skipped.append({"requested": nm, "eid": eid})     # already on disk
+        else:
+            queued.append({"name": nm, "eid": eid, "via": how, "status": "pending"})
+
+    if not queued:
+        return {"launched": False, "reason": "nothing to scrape — all resolved names already "
+                "on disk or unresolved", "skipped_already_scraped": skipped,
+                "unresolved": unresolved}
+
+    manifest = {
+        "state": "starting",
+        "created": None,
+        "companies": queued,
+        "unresolved": unresolved,
+        "skipped_already_scraped": [s["requested"] for s in skipped],
+    }
+    SCRAPE_MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+    SCRAPE_MANIFEST.write_text(json.dumps(manifest, indent=2))
+
+    # Detached: its own session so it survives this MCP call returning / Desktop closing the
+    # call. stdout/stderr to a log; the manifest is the real progress channel.
+    logf = open(ROOT / "var" / "logs" / "scrape_batch.out", "a")
+    proc = subprocess.Popen(
+        ["uv", "run", "python", str(ROOT / "src" / "scrape_batch.py"),
+         "--manifest", str(SCRAPE_MANIFEST)],
+        cwd=str(ROOT), stdout=logf, stderr=logf,
+        start_new_session=True,          # detach from this process group
+    )
+    # Record the launcher pid so a later start_scrape can tell a live batch from a stale
+    # "running" manifest left by a crash. (This is the `uv run` wrapper pid; the worker is
+    # its child. os.kill(pid,0) staying true while either is alive is exactly what we want.)
+    manifest["pid"] = proc.pid
+    SCRAPE_MANIFEST.write_text(json.dumps(manifest, indent=2))
+    return {
+        "launched": True,
+        "queued": [{"name": c["name"], "eid": c["eid"], "via": c["via"]} for c in queued],
+        "skipped_already_scraped": [s["requested"] for s in skipped],
+        "unresolved": unresolved,
+        "note": f"Scraping {len(queued)} company(ies) in the background (~1-2 min each). "
+                f"Read results later with analyze_companies; check progress with "
+                f"scrape_batch_status.",
     }
 
-    # A free rescore surfaces the cached-but-unscored ones without spending anything.
-    if cached and not to_scrape and not confirm_scrape:
-        _capture(batch.main, ["--rescore-only"])
-        rows = {r.get("eid"): r for r in _load_batch()}
-        scored_now, unscorable = [], []
-        for c in cached:
-            h = _score_of(c["eid"])
-            (scored_now if h is not None else unscorable).append(h or c["requested"])
-        plan["cached_now_scored"] = scored_now
-        if unscorable:   # scraped + analyzed, but no score (below the review/confidence floor)
-            plan["scraped_but_unscorable"] = unscorable
-        return {"phase": "done", **plan}
 
-    if not confirm_scrape:
-        n = len(to_scrape)
-        plan["phase"] = "plan"
-        plan["scrape_cost"] = {
-            "companies_to_scrape": n,
-            "est_seconds": n * 10,
-            "risk": "Glassdoor rate limit / IP ban on large batches",
-            "to_proceed": "call analyze_companies again with confirm_scrape=True",
-        } if n else {"companies_to_scrape": 0, "note": "nothing to scrape"}
-        return plan
-
-    # SPEND — scrape the needs_scrape set, then rescore the whole corpus.
-    scraped, failed, blocked = [], [], []
-    consec_403 = 0
-    for c in to_scrape:
-        try:
-            _, _log = _capture(batch.scrape_one, s, c["eid"], c["requested"], 3)
-            path = batch.find_scraped(c["eid"])
-            (scraped if path is not None else failed).append(c["requested"])
-            consec_403 = 0
-        except PermissionError:
-            consec_403 += 1
-            blocked.append(c["requested"])
-            if consec_403 >= 3:
-                break   # IP-level block; stop rather than plow into a ban
-        except batch.SkippedThin:
-            failed.append(c["requested"] + " (too few reviews)")
-            consec_403 = 0
-        except winnow.RateLimited:
-            blocked.append(c["requested"])
-            break
-
-    _capture(batch.main, ["--rescore-only"])
-    rows = {r.get("eid"): r for r in _load_batch()}
+@mcp.tool()
+def scrape_batch_status() -> dict:
+    """Progress of the background scrape started by start_scrape. Free, instant — reads the
+    batch manifest. Reports overall state (starting/running/done/blocked_stopped/…), and each
+    company's outcome (pending/scraped/too_thin/blocked/network_error). When state is done,
+    call analyze_companies to read the fresh scores. No live batch → says so."""
+    if not SCRAPE_MANIFEST.exists():
+        return {"state": "none", "note": "No background scrape has been started."}
+    try:
+        d = json.loads(SCRAPE_MANIFEST.read_text())
+    except (json.JSONDecodeError, OSError) as e:
+        return {"state": "unreadable", "error": str(e)}
+    from collections import Counter
+    by = Counter(c.get("status") for c in d.get("companies", []))
+    state = d.get("state")
+    if state == "running" and not _pid_alive(d.get("pid")):
+        # manifest says running but the worker is gone — it crashed or was killed mid-batch.
+        state = "died"   # whatever reached disk is scored on the next start_scrape / score
     return {
-        "phase": "done",
-        "scraped": scraped, "failed": failed,
-        "blocked_stopped_early": blocked,
-        "unresolved": unresolved,
-        "scores": [h for nm, eid, how in resolved if (h := _score_of(eid)) is not None],
+        "state": state,
+        "started": d.get("started"),
+        "updated": d.get("updated"),
+        "finished": d.get("finished"),
+        "counts": dict(by),
+        "companies": [{"name": c["name"], "status": c["status"],
+                       **({"error": c["error"]} if c.get("error") else {})}
+                      for c in d.get("companies", [])],
+        "rescored": d.get("rescored"),
     }
 
 
