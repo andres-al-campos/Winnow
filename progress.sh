@@ -97,12 +97,20 @@ except OSError:
 if live_phase == "discover":
     history = {}
 
+# A standalone scrape (scrape_batch.py, launched by the MCP start_scrape) has no discover or
+# hiring-check upstream — it scrapes an explicit name list. Any history for those phases is from
+# a PRIOR foreground run, so show them as n/a rather than stale ticks: only the scrape line is real.
+scrape_only = live.get("scope") == "scrape_only"
+
 # Checklist across all three phases: done (from history, unless live is currently past it),
 # active (live phase), or not-yet-run.
 for ph in PHASES:
     label = LABELS[ph]
     if ph == live_phase:
         continue   # rendered in detail below, not as a checklist line
+    if scrape_only and ph in ("discover", "hiring-check"):
+        print(f"  ·  {label} (n/a — scrape-only batch)")
+        continue
     done = history.get(ph)
     if done and done.get("state") in ("done", "STOPPED_RATE_LIMIT"):
         mark = "✓" if done.get("state") == "done" else "⚠ stopped (rate limit)"
