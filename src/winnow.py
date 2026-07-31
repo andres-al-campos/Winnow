@@ -93,7 +93,11 @@ def report_status(phase: str, **fields) -> None:
     fields["started"] = started or now
     STATUS_FILE.parent.mkdir(exist_ok=True)
     STATUS_FILE.write_text(json.dumps(fields, indent=2))
-    if fields.get("state") in ("done", "STOPPED_RATE_LIMIT"):
+    # phase_history.json records the phases of a real foreground pipeline run, so progress.sh can
+    # tick off the ones already finished. A scope="scrape_only" batch (MCP start_scrape) has no
+    # such pipeline — writing its 'done' here would leave a stale "scraped this run" count that the
+    # NEXT foreground run shows until its own scrape phase overwrites it. Skip the history write.
+    if fields.get("state") in ("done", "STOPPED_RATE_LIMIT") and fields.get("scope") != "scrape_only":
         history = {}
         if PHASE_LOG.exists():
             try:

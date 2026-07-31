@@ -6,10 +6,11 @@ scrapes exactly the companies handed to it — the list an MCP driver asked for 
 no gate and no candidate-pool dependency, then rescores the whole corpus once at the end.
 
 It is meant to be launched DETACHED (start_new_session) and outlive the process that spawned
-it, so an agent can kick off a large scrape and walk away. Progress lands in two places the
+it, so an agent can kick off a large scrape and walk away. Progress lands in three places the
 rest of the pipeline already understands:
 
   var/state/scrape_batch.json   — this batch's manifest + per-company outcome (the thing to read)
+  var/state/batch_status.json   — the live phase status ./progress.sh renders (scope="scrape_only")
   var/logs/batch_progress.log   — winnow's shared heartbeat (tail -f to watch)
 
 Every company writes to data/reviews/ the moment it completes, so a crash, ban, or kill loses
