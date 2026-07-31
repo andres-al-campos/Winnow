@@ -22,8 +22,8 @@ Axes:
                     distorts the histogram and would false-flag a real company).
 
 Usage:
-    uv run python analyze.py data/sonarsource.json
-    uv run python analyze.py data/sonarsource.json --json analysis/sonarsource.json
+    uv run python analyze.py data/reviews/employer-239352-familysearch-org.json
+    uv run python analyze.py data/reviews/employer-239352-familysearch-org.json --json analysis/familysearch.json
 """
 
 import argparse

@@ -132,8 +132,8 @@ at a glance:
 ### 3. Score one company — `winnow.py` → `analyze.py`
 
 ```bash
-uv run python src/winnow.py "SonarSource"                     # → data/reviews/<slug>.json (full reviews)
-uv run python src/analyze.py data/reviews/sonarsource.json    # → the six-axis report
+uv run python src/winnow.py "FamilySearch"                          # → data/reviews/<slug>.json (full reviews)
+uv run python src/analyze.py data/reviews/employer-239352-familysearch-org.json   # → the six-axis report
 ```
 
 `winnow.py` paginates the reviews endpoint with dedup, completeness self-reporting, and
