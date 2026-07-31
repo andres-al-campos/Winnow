@@ -290,6 +290,156 @@ def gather_adzuna(what: str, where: str = "austin, tx", max_pages: int = 2) -> d
 
 
 @mcp.tool()
+def analyze_companies(names: list[str], confirm_scrape: bool = False) -> dict:
+    """Run the Winnow analysis on a named list of companies — "here are the companies, show
+    their scores."
+
+    Two phases, so a scrape is never a surprise:
+
+    1. PLAN (confirm_scrape=False, the default). Resolve each name to a Glassdoor employerId
+       (one cheap typeahead call each) and bucket it:
+         already_scored   — in the scored table, returned WITH its omega / surplus_warmth now.
+         cached_needs_score— reviews on disk but not yet scored; a free `score` will surface it.
+         needs_scrape      — not on disk; requires the SPENDY Glassdoor scrape.
+         unresolved        — no Glassdoor match (bad spelling, or not a company).
+       Nothing is spent. The report says what scraping the `needs_scrape` set would cost.
+       CHECK the resolved (name → eid) pairs here — the typeahead can mis-hit a short name.
+
+    2. SPEND (confirm_scrape=True). Scrape every `needs_scrape` company (~10s each, the step
+       that risks the Glassdoor IP ban — it stops after repeated 403s rather than hammer),
+       then rescore the whole corpus and return each requested company's fresh score.
+
+    Note omega is corpus-relative: adding companies re-z-scores everyone, so a freshly scraped
+    company's score is meaningful only against the ~300 already in the corpus, and existing
+    ranks shift slightly. That's why the scrape always ends with a full rescore.
+    """
+    import winnow
+    import batch
+
+    batch_rows = _load_batch()
+    rows = {r.get("eid"): r for r in batch_rows}
+
+    # Resolve names against the LOCAL corpus first — free, and immune to Glassdoor renames
+    # (e.g. "SonarSource" is now "Sonar" on Glassdoor, so the typeahead misses it, but our
+    # scored table still has it under the old name/eid). Typeahead is the fallback for names
+    # we've never pulled.
+    import re as _re
+
+    def _norm(x: str) -> str:
+        # fold to a comparable key: lowercase, drop a trailing corp suffix (Inc/LLC/.org/…),
+        # strip non-alphanumerics. Lets "FamilySearch" match the table's "FamilySearch.org".
+        x = _re.sub(r"\b(inc|llc|ltd|corp|corporation|co|company|group|holdings|"
+                    r"technologies|labs)\b", "", x.lower())
+        x = _re.sub(r"\.(org|com|io|ai|net)\b", "", x)
+        return _re.sub(r"[^a-z0-9]", "", x)
+
+    local_by_name = {}
+    for r in batch_rows:                                    # scored table (authoritative)
+        if r.get("name") and r.get("eid"):
+            local_by_name.setdefault(_norm(r["name"]), r["eid"])
+    for eid, nm in batch._name_map().items():               # then the candidate pool
+        if nm:
+            local_by_name.setdefault(_norm(nm), eid)
+
+    s = None
+    resolved, unresolved = [], []
+    for nm in names:
+        eid = local_by_name.get(_norm(nm))
+        how = "local"
+        if eid is None:
+            if s is None:
+                s = winnow.new_session()
+            try:
+                eid = winnow.resolve_employer_id(s, nm)
+                how = "glassdoor"
+            except LookupError:
+                unresolved.append(nm)
+                continue
+        resolved.append((nm, int(eid), how))
+
+    def _score_of(eid):
+        r = rows.get(str(eid)) or {}
+        om = _num(r.get("omega"))
+        return None if om is None else {
+            "name": r.get("name"), "eid": eid, "omega": om,
+            "surplus_warmth": _num(r.get("surplus_warmth")),
+            "reviews": _num(r.get("reviews")), "industry": r.get("industry")}
+
+    already, cached, to_scrape = [], [], []
+    for nm, eid, how in resolved:
+        hit = _score_of(eid)
+        if hit is not None:
+            already.append({"requested": nm, **hit})
+        elif batch.find_scraped(eid) is not None:
+            cached.append({"requested": nm, "eid": eid})
+        else:
+            to_scrape.append({"requested": nm, "eid": eid})
+
+    plan = {
+        "resolved": [{"requested": nm, "eid": eid, "via": how} for nm, eid, how in resolved],
+        "unresolved": unresolved,
+        "already_scored": already,
+        "cached_needs_score": [c["requested"] for c in cached],
+        "needs_scrape": [c["requested"] for c in to_scrape],
+    }
+
+    # A free rescore surfaces the cached-but-unscored ones without spending anything.
+    if cached and not to_scrape and not confirm_scrape:
+        _capture(batch.main, ["--rescore-only"])
+        rows = {r.get("eid"): r for r in _load_batch()}
+        scored_now, unscorable = [], []
+        for c in cached:
+            h = _score_of(c["eid"])
+            (scored_now if h is not None else unscorable).append(h or c["requested"])
+        plan["cached_now_scored"] = scored_now
+        if unscorable:   # scraped + analyzed, but no score (below the review/confidence floor)
+            plan["scraped_but_unscorable"] = unscorable
+        return {"phase": "done", **plan}
+
+    if not confirm_scrape:
+        n = len(to_scrape)
+        plan["phase"] = "plan"
+        plan["scrape_cost"] = {
+            "companies_to_scrape": n,
+            "est_seconds": n * 10,
+            "risk": "Glassdoor rate limit / IP ban on large batches",
+            "to_proceed": "call analyze_companies again with confirm_scrape=True",
+        } if n else {"companies_to_scrape": 0, "note": "nothing to scrape"}
+        return plan
+
+    # SPEND — scrape the needs_scrape set, then rescore the whole corpus.
+    scraped, failed, blocked = [], [], []
+    consec_403 = 0
+    for c in to_scrape:
+        try:
+            _, _log = _capture(batch.scrape_one, s, c["eid"], c["requested"], 3)
+            path = batch.find_scraped(c["eid"])
+            (scraped if path is not None else failed).append(c["requested"])
+            consec_403 = 0
+        except PermissionError:
+            consec_403 += 1
+            blocked.append(c["requested"])
+            if consec_403 >= 3:
+                break   # IP-level block; stop rather than plow into a ban
+        except batch.SkippedThin:
+            failed.append(c["requested"] + " (too few reviews)")
+            consec_403 = 0
+        except winnow.RateLimited:
+            blocked.append(c["requested"])
+            break
+
+    _capture(batch.main, ["--rescore-only"])
+    rows = {r.get("eid"): r for r in _load_batch()}
+    return {
+        "phase": "done",
+        "scraped": scraped, "failed": failed,
+        "blocked_stopped_early": blocked,
+        "unresolved": unresolved,
+        "scores": [h for nm, eid, how in resolved if (h := _score_of(eid)) is not None],
+    }
+
+
+@mcp.tool()
 def scrape_reviews(limit: int | None = None) -> dict:
     """Scrape Glassdoor reviews for queued companies, then score the corpus (Omega, SW).
 

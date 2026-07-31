@@ -189,19 +189,25 @@ The tracker surfaces the evidence and lets you judge. Details in [`docs/VERIFY.m
 ## Drive it from an MCP client — `mcp_server.py`
 
 The whole pipeline is exposed as an MCP server, so a client (e.g. Claude Desktop) can drive
-it end to end. The ten tools are grouped by **cost**, which is what a driver has to reason
+it end to end. The tools are grouped by **cost**, which is what a driver has to reason
 about:
 
 | Group | Tools | Cost |
 | --- | --- | --- |
 | free | `pipeline_status`, `budget_status`, `board_coverage`, `rank`, `list_openings` | read state files, no network |
 | cheap | `resolve_boards`, `read_boards` | web fetches, rate-limited, no API quota |
-| spendy | `gather_adzuna` (Adzuna budget), `scrape_reviews` (Glassdoor rate limit) | a metered resource — cost is reported, hard caps honoured |
+| spendy | `gather_adzuna` (Adzuna budget), `scrape_reviews` (Glassdoor rate limit), `analyze_companies` (may scrape) | a metered resource — cost is reported, hard caps honoured |
 | compute | `score` | local recompute of Ω / surplus_warmth, free |
 
 `pipeline_status` is the right first call — it shows postings on hand, scored companies,
 board coverage, and Adzuna budget in one glance. Every tool returns a compact summary
 (counts, top-N, file pointers), never a dump.
+
+`analyze_companies(names=[...])` is the "here's a list, show me their scores" entry point.
+It resolves each name to an employerId (local corpus first — rename-proof and free — then
+Glassdoor typeahead), buckets them into already-scored / cached / needs-scraping, and returns
+the scored ones immediately. It only spends the Glassdoor scrape when called again with
+`confirm_scrape=True`, and reports the cost first — so a scrape is never a surprise.
 
 The spendy tools don't re-implement a confirmation gate: the driver is a human approving
 each call in the client, and the tools already report what they'll cost and refuse to
