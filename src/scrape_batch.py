@@ -52,10 +52,20 @@ def run(manifest: Path) -> None:
     data["started"] = _now()
     _write(manifest, data)
 
-    for c in companies:
+    # Mirror progress into batch_status.json (the file progress.sh watches), so `./progress.sh
+    # watch` renders a background MCP scrape exactly like a foreground batch.py run. batch.status
+    # writes the "scraping" phase; winnow.collect fills page/collected/expected under it per page.
+    total = len(companies)
+    todo = [c for c in companies if c["status"] in ("pending", "network_error")]
+    batch.status(state="starting", total=total, done=total - len(todo), scraped_this_run=0)
+    scraped_this_run = 0
+
+    for idx, c in enumerate(companies, 1):
         if c["status"] not in ("pending", "network_error"):
             continue                        # already done/thin on a prior run — skip, resume-safe
         eid, name = c["eid"], c["name"]
+        batch.status(state="scraping", company=name, i=idx, total=total,
+                     scraped_this_run=scraped_this_run)
         try:
             if batch.find_scraped(eid) is not None:
                 c["status"] = "scraped"
@@ -63,6 +73,8 @@ def run(manifest: Path) -> None:
             else:
                 batch.scrape_one(s, eid, name, retry=3)
                 c["status"] = "scraped" if batch.find_scraped(eid) is not None else "failed"
+                if c["status"] == "scraped":
+                    scraped_this_run += 1
                 consec_403 = 0
         except batch.SkippedThin as e:
             c["status"] = "too_thin"
@@ -76,11 +88,15 @@ def run(manifest: Path) -> None:
                 # stay "pending" so a later re-run picks them up.
                 data["state"] = "blocked_stopped"
                 _write(manifest, data)
+                batch.status(state="STOPPED_RATE_LIMIT", total=total,
+                             scraped_this_run=scraped_this_run)
                 break
         except winnow.RateLimited:
             c["status"] = "blocked"
             data["state"] = "rate_limited_stopped"
             _write(manifest, data)
+            batch.status(state="STOPPED_RATE_LIMIT", total=total,
+                         scraped_this_run=scraped_this_run)
             break
         except Exception as e:              # network drop, decode error — retryable, tag it as such
             c["status"] = "network_error"
@@ -89,6 +105,7 @@ def run(manifest: Path) -> None:
         time.sleep(1)                       # winnow already paces per page; this is just a courtesy gap
     else:
         data["state"] = "done"
+        batch.status(state="done", total=total, scraped_this_run=scraped_this_run)
 
     # Rescore the whole corpus so the freshly scraped companies get comparable, corpus-relative
     # scores. Runs even after a mid-batch break — whatever reached disk gets scored.
