@@ -9,13 +9,18 @@ the genuine outlier fall out: high average *and* a trustworthy statistical signa
 
 The name is the thesis. You don't pre-curate; you sift the whole pile.
 
-The fakeness math is ported from [Momus](../Momus) (a Google-Maps review analyzer) and extended
-with signals only Glassdoor exposes — ex-employee vs. current-employee sentiment, sub-rating
-coherence, and a rating trajectory over time.
+The fakeness math is ported from [Momus](https://github.com/andres-al-campos/Momus) (a Google-Maps
+review analyzer) and extended with signals only Glassdoor exposes — ex-employee vs.
+current-employee sentiment, sub-rating coherence, and a rating trajectory over time.
 
 Every endpoint is verified against live responses before it's trusted — Glassdoor's BFF is
 undocumented and adversarially maintained. See [`docs/VERIFY.md`](docs/VERIFY.md) for what each
 probe proved.
+
+> **Legal.** Winnow reads Glassdoor's undocumented internal API, which is against Glassdoor's Terms
+> of Service. It's published as a technical write-up of a data-collection and scoring approach, not
+> as a service to run. This repository carries no license, so all rights are reserved — it's here to
+> read, not to reuse or deploy. No affiliation with or endorsement by Glassdoor.
 
 ## Setup
 
