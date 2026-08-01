@@ -11,3 +11,14 @@ dependencies = [
     "keyring",          # gather.py reads the Adzuna key from the macOS Keychain
     "mcp>=1.28.1",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[tool.pytest.ini_options]
+# The scripts import each other as plain sibling modules in src/ (not an installed package),
+# so put src/ on the path for the tests too. testpaths keeps `uv run pytest` pointed at tests/.
+pythonpath = ["src"]
+testpaths = ["tests"]

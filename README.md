@@ -170,6 +170,19 @@ The dashboard leads with Glassdoor's **published** rating (what the filter gates
 Winnow's recomputed window average alongside only when they diverge — that divergence is itself a
 signal.
 
+### Tests
+
+The scoring core is pure computation — no network — so it's tested directly against distributions
+whose authenticity is known *by construction*: a smooth monotone taper (organic) vs. a
+padded-and-bombed U-curve (manipulated). The tests assert the engine ranks them the right way —
+lower jaggedness and higher authenticity for the natural curve — and pin the edges: the
+completeness gate refusing a partial scrape, the leaver-gap sign, the analyzed-window cap, and the
+degenerate perfectly-geometric curve that reads as undefined rather than infinitely authentic.
+
+```bash
+uv run pytest
+```
+
 ## Secondary: hiring-velocity tracking
 
 A separate, older capability lives alongside the analysis engine: tracking how a company's *hiring*
@@ -243,6 +256,7 @@ Add to Claude Desktop's `claude_desktop_config.json`:
 | `src/scrape_batch.py` | Detached background worker for `start_scrape` — scrapes an explicit name list, then rescores |
 | `src/winnow.py` | Reviews collector + shared session/decoding helpers |
 | `src/analyze.py` | The fakeness-detection engine (six axes, zero network) |
+| `tests/` | Scoring-core tests — `uv run pytest` (natural vs. faked distributions, no network) |
 | `src/discover.py` | Walk the directory, gate to the filter → `var/ledgers/candidates.json` |
 | `src/batch.py` | Scrape + score the pool → `var/state/batch.csv` + `winnow.html` |
 | `dashboard.sh` | Serve + open `winnow.html` (needed for the lazy-loaded review browser) |
