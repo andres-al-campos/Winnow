@@ -526,7 +526,7 @@ def scrape_reviews(limit: int | None = None) -> dict:
     to repeat afterwards with `score`.
     """
     import batch
-    argv = ["--html"]
+    argv = ["--html", "--profile"]   # new MCP batches get LLM profiles (fails soft w/o key)
     if limit:
         argv += ["--limit", str(limit)]
     _, out = _capture(batch.main, argv)
