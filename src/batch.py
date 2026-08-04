@@ -269,35 +269,53 @@ def _describe_map() -> dict:
         return {}
 
 
-def enrich_descriptions(eid_names: dict, force: bool = False) -> dict:
-    """Fill the description cache for the given {employerId: name} via the keyless enrich chain.
+def enrich_descriptions(eid_names: dict, force: bool = False, want_profile: bool = False) -> dict:
+    """Fill the description cache for the given {employerId: name} via the enrich chain.
 
-    One Clearbit+Wikipedia lookup per company that isn't cached yet (or all, with force).
-    Coverage is partial — the genuinely obscure mid-size companies often stay blank, which is
-    honest (a wrong description never beats a blank one). The result is cached to DESC_CACHE so
-    the dashboard reads it with zero network calls; only NEW companies cost a fetch next time.
+    One lookup per company that isn't cached yet (or all, with force). Coverage is partial — the
+    genuinely obscure mid-size companies often stay blank, which is honest (a wrong description
+    never beats a blank one). The result is cached to DESC_CACHE so the dashboard reads it with
+    zero network calls; only NEW companies cost a fetch next time.
+
+    want_profile turns on the LLM profile tier (what/mission/culture). It re-visits companies that
+    are cached WITHOUT a profile (to upgrade them), on top of the not-cached-yet ones — so a plain
+    keyless entry from a prior run gets a profile on the first --profile pass. A company that
+    already carries a profile is skipped unless force. The tier fails soft: no key / call error
+    degrades to the keyless result rather than crashing the batch.
     """
     import enrich
     cache = _describe_map()
-    todo = [(eid, nm) for eid, nm in eid_names.items()
-            if nm and (force or eid not in cache)]
+
+    def needs_visit(eid, nm):
+        if not nm:
+            return False
+        if force or eid not in cache:
+            return True
+        # cached: re-visit only to add a profile we don't have yet
+        return want_profile and not (cache.get(eid) or {}).get("profile")
+
+    todo = [(eid, nm) for eid, nm in eid_names.items() if needs_visit(eid, nm)]
     if not todo:
         return cache
-    log(f"enriching {len(todo)} description{'s' if len(todo) != 1 else ''} (keyless; cached after)")
-    hits = 0
+    how = "LLM profile + keyless fallback" if want_profile else "keyless"
+    log(f"enriching {len(todo)} description{'s' if len(todo) != 1 else ''} ({how}; cached after)")
+    hits = profs = 0
     for i, (eid, nm) in enumerate(todo, 1):
         try:
-            d = enrich.describe(nm)
+            d = enrich.describe(nm, want_profile=want_profile)
         except Exception as e:                       # a single lookup failing must not sink the batch
             d = {"description": None, "descriptionSource": f"error: {e}"}
         cache[eid] = {"description": d.get("description"), "source": d.get("descriptionSource"),
-                      "domain": d.get("domain")}
+                      "domain": d.get("domain"), "profile": d.get("profile")}
         if cache[eid]["description"]:
             hits += 1
+        if cache[eid]["profile"]:
+            profs += 1
         if i % 25 == 0:
             DESC_CACHE.write_text(json.dumps(cache, indent=1))   # checkpoint so a crash keeps progress
     DESC_CACHE.write_text(json.dumps(cache, indent=1))
-    log(f"  descriptions found for {hits}/{len(todo)} (rest blank — obscure or no clean match)")
+    tail = f", {profs} with full profiles" if want_profile else ""
+    log(f"  descriptions found for {hits}/{len(todo)} (rest blank — obscure or no clean match){tail}")
     return cache
 
 
@@ -384,6 +402,7 @@ def score_one(path: Path, names: dict | None = None, descs: dict | None = None,
         "industry": (industries or {}).get(eid) or co_dict.get("industry") or co_dict.get("industryName"),
         "size": (sizes or {}).get(eid),   # e.g. "201 to 500 Employees" — only known from discover.py's pool
         "description": desc.get("description"),    # keyless enrich, cached (blank when no clean match)
+        "profile": desc.get("profile"),            # LLM what/mission/culture (when --profile ran); always shown if cached
         # Glassdoor's own record (schema.org url, scoped to this exact employerId — no name-matching
         # ambiguity) wins; Clearbit's name-matched guess is the fallback for the few Glassdoor misses.
         "website": desc.get("glassdoor_domain") or desc.get("domain"),
@@ -2018,6 +2037,10 @@ def main(argv=None):
                     help="Also write winnow.html — a self-contained dashboard (table + drill-down)")
     ap.add_argument("--no-enrich", action="store_true",
                     help="Skip the keyless description lookup (use only what's already cached)")
+    ap.add_argument("--profile", action="store_true",
+                    help="Generate LLM company profiles (what/mission/culture) for companies "
+                         "missing one — needs OPENROUTER_API_KEY; fails soft to keyless without it. "
+                         "Cached profiles always show regardless of this flag.")
     ap.add_argument("--no-hiring", action="store_true",
                     help="Skip the open-roles check (use only what's already cached)")
     ap.add_argument("--no-hiring-gate", action="store_true",
@@ -2060,7 +2083,7 @@ def main(argv=None):
         print(f"re-scoring {len(paths)} scraped companies in data/ …")
         names = _name_map()
         eid_names = {eid_of(p): names.get(eid_of(p)) for p in paths}
-        descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
+        descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names, want_profile=args.profile)
         hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
         sizes = _size_map()
         industries = _industry_map()
@@ -2225,7 +2248,7 @@ def main(argv=None):
     _nm = _name_map()
     paths = sorted(DATA_DIR.glob("employer-*.json"))
     eid_names = {eid_of(p): _nm.get(eid_of(p)) for p in paths}
-    descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names)
+    descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names, want_profile=args.profile)
     hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
     sizes = _size_map()
     industries = _industry_map()
