@@ -131,6 +131,13 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/":
+            # Root is the dashboard, not the repo directory listing SimpleHTTPRequestHandler
+            # would otherwise render (repo root has winnow.html, not index.html).
+            self.send_response(302)
+            self.send_header("Location", "/winnow.html")
+            self.end_headers()
+            return
         if parsed.path == "/search":
             qs = parse_qs(parsed.query)
             eid = (qs.get("eid") or [""])[0]
