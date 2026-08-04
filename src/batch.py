@@ -843,6 +843,12 @@ tr.row.disliked:hover{opacity:.7;}
 .tsearch:focus{outline:none;border-color:var(--good);}
 .panel .ind{font-size:12px;color:var(--mut);margin-bottom:8px;}
 .panel .desc{font-size:13px;line-height:1.5;margin-bottom:14px;color:var(--ink);}
+.profile{font-size:13px;line-height:1.5;color:var(--ink);margin-bottom:14px;max-height:340px;overflow-y:auto;}
+.profile .psec{margin-bottom:10px;}
+.profile .psec:last-child{margin-bottom:0;}
+.profile .plab{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);margin-bottom:2px;}
+.profile .pconf{font-size:11px;color:var(--mut);margin-top:8px;}
+.profile .pconf.low{color:var(--warn);}
 .verdictcard{font-size:14px;font-weight:600;padding:10px 12px;border-radius:8px;margin-bottom:14px;background:var(--bg);}
 .row2{margin-bottom:10px;}
 .row2 .l{font-size:12px;color:var(--mut);margin-bottom:2px;}
@@ -1068,6 +1074,20 @@ function gdDelta(r){
   return `<span class="${c}" title="avg ${r.avg} − Glassdoor ${r.published}">${s}</span>`;
 }
 const esc = s => (""+s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+// The About-card body: the LLM profile (what/mission/culture, expanded, scrolls within the card)
+// when present, else the one-line description, else nothing. Cached profiles always render here —
+// generation is gated by --profile, display never is.
+function profileHtml(r){
+  const p=r.profile;
+  if(p&&p.what){
+    const sec=(lab,txt)=>txt?`<div class="psec"><span class="plab">${lab}</span>${esc(txt)}</div>`:"";
+    const conf=p.confidence==="low"
+      ? `<div class="pconf low">low confidence — thin sources; verify${(p.sources&&p.sources.length)?" ("+p.sources.map(esc).join(", ")+")":""}</div>`
+      : (p.sources&&p.sources.length)?`<div class="pconf">sources: ${p.sources.map(esc).join(", ")}</div>`:"";
+    return `<div class="profile">${sec("What they do",p.what)}${sec("Mission",p.mission)}${sec("Culture (stated)",p.culture)}${conf}</div>`;
+  }
+  return r.description?`<div class="desc">${esc(r.description)}</div>`:"";
+}
 // Best link for a company name to point at: its real site (Glassdoor's own record) first,
 // else its Wikipedia page, else a plain Google search — always SOMEWHERE useful to click.
 function siteUrl(r){
@@ -1410,7 +1430,7 @@ function pick(enc){
   const recentTxt=trendTxt(r.trajectory,r.traj_sig,r.traj_p);
   const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
   const kws=(r.keywords||[]).slice().sort((a,b)=>(b.reviews||0)-(a.reviews||0)).slice(0,8).map(k=>{const c=k.color==="green"?"gp":k.color==="red"?"bp":"";return `<span class="kw ${c}">${k.term}</span>`;}).join("");
-  const descTxt=r.description?`<div class="desc">${esc(r.description)}</div>`:"";
+  const descTxt=profileHtml(r);
   const tv=trustVerdict(r);
   // open roles — show EVERY open title always (no collapse), greening the ones I'd take
   // (core/adjacent), the rest grey. Relevant titles sort first (built that way in hiring.summarize),
@@ -1631,7 +1651,7 @@ async function renderDetail(name){
   const trendTxt=(s,sig,p)=>s==null?"—":(sig?`<b>${(s>0?"+":"")+s.toFixed(2)}★/yr</b> ${s>0?'<span class="g">rising</span>':'<span class="b">sliding</span>'}`:`<span class="mut">${(s>0?"+":"")+s.toFixed(2)}★/yr · trend not established${p!=null?` (p=${p})`:""}</span>`);
   const recentTxt=trendTxt(r.trajectory,r.traj_sig,r.traj_p);
   const lifeTxt=trendTxt(r.traj_life,r.traj_life_sig,null);
-  const descTxt=r.description?`<div class="desc">${esc(r.description)}</div>`:"";
+  const descTxt=profileHtml(r);
   let hireTxt;
   if(r.hire_total==null) hireTxt='<span class="mut">not checked</span>';
   else if(!r.hire_total) hireTxt='<span class="mut">0 open roles</span>';
