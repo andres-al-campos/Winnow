@@ -526,7 +526,7 @@ def scrape_reviews(limit: int | None = None) -> dict:
     to repeat afterwards with `score`.
     """
     import batch
-    argv = []
+    argv = ["--html"]
     if limit:
         argv += ["--limit", str(limit)]
     _, out = _capture(batch.main, argv)
@@ -539,12 +539,14 @@ def scrape_reviews(limit: int | None = None) -> dict:
 # --------------------------------------------------------------------------- #
 
 @mcp.tool()
-def score(build_html: bool = False) -> dict:
+def score(build_html: bool = True) -> dict:
     """Recompute the scored table (Omega, surplus_warmth) from reviews already on disk.
 
     Free — no scraping, no API. Omega is corpus-relative, so this reshuffles all scores
     whenever the set of scraped companies changes. Run after scrape_reviews, or after
-    adding companies, to refresh the ranking. build_html also writes the dashboard.
+    adding companies, to refresh the ranking. Rebuilds the dashboard (winnow.html) by
+    default so new companies show up; pass build_html=False to skip that for a faster
+    score-only run.
     """
     import batch
     argv = ["--rescore-only"] + (["--html"] if build_html else [])

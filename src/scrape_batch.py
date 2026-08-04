@@ -115,7 +115,7 @@ def run(manifest: Path) -> None:
     # Rescore the whole corpus so the freshly scraped companies get comparable, corpus-relative
     # scores. Runs even after a mid-batch break — whatever reached disk gets scored.
     try:
-        batch.main(["--rescore-only"])
+        batch.main(["--rescore-only", "--html"])
         data["rescored"] = True
     except Exception as e:
         data["rescored"] = False
