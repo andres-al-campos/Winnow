@@ -22,6 +22,7 @@ used as the primary, with the keyless chain as fallback. Not required.
 from __future__ import annotations
 
 import html
+import json
 import os
 import re
 from difflib import SequenceMatcher
@@ -33,6 +34,17 @@ CLEARBIT_SUGGEST = "https://autocomplete.clearbit.com/v1/companies/suggest"
 WIKIPEDIA_SUMMARY = "https://en.wikipedia.org/api/rest_v1/page/summary/"
 PDL_URL = "https://api.peopledatalabs.com/v5/company/enrich"
 NAME_MATCH_THRESHOLD = 0.6   # below this, treat the match as wrong -> blank
+
+# LLM profile tier (opt-in, keyed). Summarizes fetched page text into what/mission/culture.
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+DDG_HTML = "https://html.duckduckgo.com/html/"        # keyless web-search fallback for domain
+DEFAULT_PROFILE_MODEL = "deepseek/deepseek-v4-flash"  # ~$0.001/company, no rate cap
+PROFILE_PAGES = ("", "about", "about-us", "company", "careers", "culture", "values")
+_MAX_PAGE_CHARS = 24_000   # ~6k tokens of concatenated page text handed to the model
+_TAG_STRIP = re.compile(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", re.I | re.S)
+_TAGS = re.compile(r"<[^>]+>")
+_WS = re.compile(r"[ \t\r\f\v]+")
+_BLANKS = re.compile(r"\n{3,}")
 
 _META_DESC = re.compile(
     r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)', re.I)
@@ -87,7 +99,10 @@ def _meta_description(domain_or_url: str) -> str | None:
 
 def resolve_domain(name: str) -> str | None:
     """name -> domain via Clearbit's public autocomplete, guarded by a name-match check.
-    Returns None rather than a domain we're not confident belongs to this company."""
+    Returns None rather than a domain we're not confident belongs to this company.
+
+    Walks the top few hits (not just #1): Clearbit sometimes ranks a bigger namesake first,
+    so the real company can sit at #2. First hit clearing the name-match threshold wins."""
     try:
         r = curl.get(CLEARBIT_SUGGEST, params={"query": name}, timeout=10, impersonate="chrome")
         if r.status_code != 200:
@@ -95,12 +110,10 @@ def resolve_domain(name: str) -> str | None:
         hits = r.json()
     except Exception:
         return None
-    if not hits:
-        return None
-    top = hits[0]
-    if _similar(name, top.get("name", "")) < NAME_MATCH_THRESHOLD:
-        return None   # wrong company — honest blank beats confident-wrong
-    return top.get("domain")
+    for hit in (hits or [])[:3]:
+        if _similar(name, hit.get("name", "")) >= NAME_MATCH_THRESHOLD and hit.get("domain"):
+            return hit["domain"]
+    return None   # no confident match — honest blank beats confident-wrong
 
 
 def from_website(name: str, website: str | None) -> dict | None:
@@ -184,14 +197,183 @@ def from_pdl(name: str, website: str | None, key: str) -> dict | None:
 
 
 # --------------------------------------------------------------------------- #
+# LLM profile tier: find domain (Clearbit -> web search) -> fetch pages -> summarize
+# --------------------------------------------------------------------------- #
+
+def _openrouter_key() -> str | None:
+    """OPENROUTER_API_KEY from env or .env — same read pattern as _pdl_key."""
+    key = os.environ.get("OPENROUTER_API_KEY")
+    if key:
+        return key.strip()
+    env = Path(".env")
+    if env.exists():
+        for line in env.read_text().splitlines():
+            if line.startswith("OPENROUTER_API_KEY"):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return None
+
+
+def resolve_domain_websearch(name: str) -> str | None:
+    """Fallback for when Clearbit blanks: web-search the name, take the first result whose
+    domain passes the same name-match guard. Keyless (DuckDuckGo HTML). Correct-or-blank:
+    a result we can't confidently tie to this company yields None, not a wrong domain."""
+    try:
+        r = curl.post(DDG_HTML, data={"q": f"{name} official website"},
+                      timeout=12, impersonate="chrome")
+        if r.status_code != 200:
+            return None
+    except Exception:
+        return None
+    # result links look like uddg=<url-encoded target>; pull the first few hosts.
+    from urllib.parse import unquote, urlparse
+    _SKIP = ("wikipedia.org", "linkedin.com", "facebook.com", "twitter.com", "x.com",
+             "youtube.com", "crunchbase.com", "glassdoor.com", "indeed.com", "bloomberg.com")
+    for m in list(re.finditer(r"uddg=([^&\"']+)", r.text))[:8]:
+        target = unquote(m.group(1))
+        host = (urlparse(target).hostname or "").lower().removeprefix("www.")
+        if not host or any(s in host for s in _SKIP):
+            continue
+        # host's second-level label should resemble the company name (guards against ad/junk hosts)
+        label = host.split(".")[0]
+        if _similar(name, label) >= NAME_MATCH_THRESHOLD:
+            return host
+    return None
+
+
+def _visible_text(html_text: str) -> str:
+    """Strip scripts/styles/tags to visible text, collapse whitespace."""
+    t = _TAG_STRIP.sub(" ", html_text)
+    t = _TAGS.sub("\n", t)
+    t = html.unescape(t)
+    t = _WS.sub(" ", t)
+    t = _BLANKS.sub("\n\n", t)
+    return t.strip()
+
+
+def _fetch_pages(domain: str) -> tuple[str, list[str]]:
+    """Fetch the homepage plus a few common about/careers/values paths; return the concatenated
+    visible text (capped) and the list of paths that actually resolved. Best-effort — a path
+    that 404s or errors is simply skipped."""
+    base = domain if domain.startswith("http") else "https://" + domain
+    base = base.rstrip("/")
+    chunks: list[str] = []
+    got: list[str] = []
+    for path in PROFILE_PAGES:
+        url = base if path == "" else f"{base}/{path}"
+        try:
+            r = curl.get(url, timeout=12, impersonate="chrome", allow_redirects=True)
+            if r.status_code != 200 or not r.text:
+                continue
+        except Exception:
+            continue
+        text = _visible_text(r.text)
+        if len(text) < 80:          # empty/JS-only shell — nothing to summarize
+            continue
+        label = urlparse_host_path(url)
+        chunks.append(f"### PAGE: {label}\n{text}")
+        got.append(label)
+        if sum(len(c) for c in chunks) >= _MAX_PAGE_CHARS:
+            break
+    joined = "\n\n".join(chunks)[:_MAX_PAGE_CHARS]
+    return joined, got
+
+
+def urlparse_host_path(url: str) -> str:
+    from urllib.parse import urlparse
+    p = urlparse(url)
+    host = (p.hostname or "").removeprefix("www.")
+    return host + (p.path if p.path not in ("", "/") else "")
+
+
+_PROFILE_SYS = (
+    "You summarize a company from the text of its own web pages. Use ONLY the provided text — "
+    "never outside knowledge, never guesses. Reply with ONLY a JSON object, no prose, with keys:\n"
+    '  "what": one-to-three sentences on what the company actually does (product, who it serves).\n'
+    '  "mission": its stated mission/purpose, phrased as a claim ("States its mission is ..."). '
+    "Empty string if the pages do not state one.\n"
+    '  "culture": its STATED culture/values, phrased as self-report ("Careers page emphasizes ..."). '
+    "Empty string if not stated.\n"
+    '  "confidence": "high" if drawn from multiple substantive pages, "low" if from one thin page '
+    "or the text is sparse/ambiguous.\n"
+    "If the text is not clearly about this company, return every field empty and confidence \"low\"."
+)
+
+
+def _llm_profile(name: str, pages_text: str, key: str, model: str) -> dict | None:
+    """One OpenRouter chat call: summarize pages_text into {what, mission, culture, confidence}.
+    Returns the parsed dict, or None on any failure (caller logs + falls through to keyless)."""
+    if not pages_text.strip():
+        return None
+    body = {
+        "model": model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": _PROFILE_SYS},
+            {"role": "user", "content": f"Company: {name}\n\n{pages_text}"},
+        ],
+    }
+    try:
+        r = curl.post(OPENROUTER_URL, json=body, timeout=60, impersonate="chrome",
+                      headers={"Authorization": f"Bearer {key}"})
+        if r.status_code != 200:
+            return None
+        content = r.json()["choices"][0]["message"]["content"]
+        data = json.loads(content)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    what = (data.get("what") or "").strip()
+    if not what:                    # no grounded "what they do" -> nothing worth keeping
+        return None
+    return {
+        "what": what,
+        "mission": (data.get("mission") or "").strip(),
+        "culture": (data.get("culture") or "").strip(),
+        "confidence": "low" if str(data.get("confidence")).lower() == "low" else "high",
+    }
+
+
+def profile(name: str, website: str | None = None) -> dict | None:
+    """Full profile tier: resolve a domain, fetch its pages, summarize with the LLM.
+    Returns an enrich-shaped dict carrying a nested `profile`, or None if any stage blanks
+    (no key, no domain, no page text, or the model call fails) — caller falls through to keyless."""
+    key = _openrouter_key()
+    if not key:
+        return None
+    model = os.environ.get("WINNOW_PROFILE_MODEL", DEFAULT_PROFILE_MODEL)
+    domain = website or resolve_domain(name) or resolve_domain_websearch(name)
+    if not domain:
+        return None
+    pages_text, sources = _fetch_pages(domain)
+    prof = _llm_profile(name, pages_text, key, model)
+    if not prof:
+        return None
+    prof["sources"] = sources
+    return {
+        "description": prof["what"],                 # 1-line summary keeps the flat contract
+        "descriptionSource": f"llm:{model}",
+        "domain": domain,
+        "profile": prof,
+    }
+
+
+# --------------------------------------------------------------------------- #
 # public seam
 # --------------------------------------------------------------------------- #
 
-def describe(name: str, website: str | None = None) -> dict:
-    """Best-effort one-line description. PDL if a key is set, else the keyless chain.
-    Legal suffixes are stripped first so the lookup matches the company's common name."""
+def describe(name: str, website: str | None = None, want_profile: bool = False) -> dict:
+    """Best-effort description. When want_profile, tries the LLM profile tier first (find domain
+    -> fetch pages -> summarize into what/mission/culture); on any failure falls through to PDL
+    (if keyed) and then the keyless website/Wikipedia chain. want_profile=False is exactly the
+    prior behavior: no LLM call. Legal suffixes are stripped so lookups match the common name."""
     blank = {"description": None, "descriptionSource": None}
     clean = clean_name(name)
+    if want_profile:
+        hit = profile(clean, website)
+        if hit:
+            return hit
     key = _pdl_key()
     if key:
         hit = from_pdl(clean, website, key)
@@ -201,7 +383,10 @@ def describe(name: str, website: str | None = None) -> dict:
 
 
 if __name__ == "__main__":
-    import sys, json
-    n = sys.argv[1] if len(sys.argv) > 1 else "Indeed"
-    site = sys.argv[2] if len(sys.argv) > 2 else None
-    print(json.dumps(describe(n, website=site), indent=2))
+    import sys
+    argv = sys.argv[1:]
+    want_profile = "--profile" in argv
+    argv = [a for a in argv if a != "--profile"]
+    n = argv[0] if argv else "Indeed"
+    site = argv[1] if len(argv) > 1 else None
+    print(json.dumps(describe(n, website=site, want_profile=want_profile), indent=2))
