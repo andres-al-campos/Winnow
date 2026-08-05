@@ -850,6 +850,8 @@ tr.row.disliked:hover{opacity:.7;}
 .profile .plab{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);margin-bottom:2px;}
 .profile .pconf{font-size:11px;color:var(--mut);margin-top:8px;}
 .profile .pconf.low{color:var(--warn);}
+.profile .pdead{font-size:13px;color:var(--mut);font-style:italic;}
+.profile .pind{font-style:normal;color:var(--ink);white-space:nowrap;}
 .verdictcard{font-size:14px;font-weight:600;padding:10px 12px;border-radius:8px;margin-bottom:14px;background:var(--bg);}
 .row2{margin-bottom:10px;}
 .row2 .l{font-size:12px;color:var(--mut);margin-bottom:2px;}
@@ -1080,6 +1082,12 @@ const esc = s => (""+s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"
 // generation is gated by --profile, display never is.
 function profileHtml(r){
   const p=r.profile;
+  if(p&&p.siteDead){
+    // Domain confirmed via Glassdoor, but the company's own site wouldn't load (dead DNS/expired
+    // cert/parked). That's a finding, not a missing description — show it as a status.
+    const ind=p.industry?` <span class="pind">${esc(p.industry)}</span>`:"";
+    return `<div class="profile"><div class="pdead">⚠ Company website (${esc(r.website||p.domain||"")}) was unreachable — no profile could be read from it.${ind}</div></div>`;
+  }
   if(p&&p.what){
     const sec=(lab,txt)=>txt?`<div class="psec"><span class="plab">${lab}</span>${esc(txt)}</div>`:"";
     const conf=p.confidence==="low"

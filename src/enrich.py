@@ -426,13 +426,31 @@ def profile(name: str, website: str | None = None, employer_id: int | None = Non
         return None
     model = os.environ.get("WINNOW_PROFILE_MODEL", DEFAULT_PROFILE_MODEL)
     industry = None
+    from_glassdoor = False
     if not website and employer_id is not None:
         firmo = _glassdoor_firmographics(employer_id, name)
         website, industry = firmo.get("website"), firmo.get("industry")
+        from_glassdoor = bool(website)
     domain = website or resolve_domain(name) or resolve_domain_websearch(name)
     if not domain:
         return None
     pages_text, sources = _fetch_pages(domain)
+
+    if not pages_text.strip():
+        # Site unreachable (dead DNS, expired cert with no www, parked). If Glassdoor CONFIRMED
+        # this domain by employerId, that dead site is itself a finding worth surfacing — emit a
+        # thin profile saying so rather than blanking. A guessed (Clearbit/web-search) domain that
+        # won't load is just a bad guess, so blank and fall through to the keyless chain.
+        if not from_glassdoor:
+            return None
+        note = f"Company website ({domain}) was unreachable, so no description could be read from it."
+        prof = {"what": note, "mission": "", "culture": "", "confidence": "low",
+                "sources": [], "siteDead": True}
+        if industry:
+            prof["industry"] = industry
+        return {"description": note, "descriptionSource": "glassdoor:site-dead",
+                "domain": domain, "profile": prof}
+
     prof = _llm_profile(name, pages_text, key, model, industry=industry)
     if not prof:
         return None
