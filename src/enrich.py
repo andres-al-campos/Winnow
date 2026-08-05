@@ -83,6 +83,29 @@ def _similar(a: str, b: str) -> float:
     return SequenceMatcher(None, _norm(a), _norm(b)).ratio()
 
 
+def _tokens(s: str | None) -> list[str]:
+    return [t for t in re.split(r"[^a-z0-9]+", (s or "").lower()) if t]
+
+
+def _name_matches(query: str, candidate: str) -> bool:
+    """Guard a name→domain hit: does `candidate` plausibly name the same company as `query`?
+
+    `_similar` alone leaks on prefix false-friends — 'Persona' vs 'Personal Capital' scores 0.64
+    because 'persona' is nearly contained in 'personalcapital'. So a single-word query must match
+    a candidate whose FIRST token is that same word (or a near-exact variant), not just any longer
+    word that swallows it: 'persona' ⊄ 'personal'. Multi-word queries keep the plain ratio, where
+    the substring trap doesn't bite. Returns False on empty input rather than matching everything."""
+    q, c = _tokens(query), _tokens(candidate)
+    if not q or not c:
+        return False
+    if len(q) == 1:
+        # A single-word query must match a candidate whose FIRST token is exactly that word.
+        # No fuzzy drift here: 'persona'->'personal' and 'stripe'->'stripes' both score ~0.9 on
+        # ratio, so any tolerance re-opens the prefix trap. Exact-token is the whole point.
+        return c[0] == q[0]
+    return _similar(query, candidate) >= NAME_MATCH_THRESHOLD
+
+
 def _meta_description(domain_or_url: str) -> str | None:
     url = domain_or_url if domain_or_url.startswith("http") else "https://" + domain_or_url
     try:
@@ -113,7 +136,7 @@ def resolve_domain(name: str) -> str | None:
     except Exception:
         return None
     for hit in (hits or [])[:3]:
-        if _similar(name, hit.get("name", "")) >= NAME_MATCH_THRESHOLD and hit.get("domain"):
+        if hit.get("domain") and _name_matches(name, hit.get("name", "")):
             return hit["domain"]
     return None   # no confident match — honest blank beats confident-wrong
 
@@ -226,8 +249,10 @@ def resolve_domain_websearch(name: str) -> str | None:
     domain passes the same name-match guard. Keyless (DuckDuckGo HTML). Correct-or-blank:
     a result we can't confidently tie to this company yields None, not a wrong domain."""
     try:
-        r = curl.post(DDG_HTML, data={"q": f"{name} official website"},
-                      timeout=12, impersonate="chrome")
+        # GET, not POST: DuckDuckGo's HTML endpoint now answers POST with a 202 bot-challenge and
+        # zero results, but still serves GET with real result links.
+        r = curl.get(DDG_HTML, params={"q": f"{name} official website"},
+                     timeout=12, impersonate="chrome")
         if r.status_code != 200:
             return None
     except Exception:
@@ -241,9 +266,16 @@ def resolve_domain_websearch(name: str) -> str | None:
         host = (urlparse(target).hostname or "").lower().removeprefix("www.")
         if not host or any(s in host for s in _SKIP):
             continue
-        # host's second-level label should resemble the company name (guards against ad/junk hosts)
-        label = host.split(".")[0]
-        if _similar(name, label) >= NAME_MATCH_THRESHOLD:
+        # Compare against the REGISTRABLE domain's label, not the leftmost host part: 'persona' is
+        # a subdomain of the unrelated 'persona.atlus.com' (the video game), so a leftmost-label
+        # match would grab it. The second-to-last part ('atlus') is the entity that owns the site.
+        # Domains compress/prefix the name (withpersona.com, getramp.com), so a substring match in
+        # either direction confirms as well as a ratio — the query already scoped the search, so
+        # this guards junk hosts, not the false friends the Clearbit path must reject.
+        parts = host.split(".")
+        label = _norm(parts[-2]) if len(parts) >= 2 else _norm(host)
+        qn = _norm(name)
+        if qn and label and (qn in label or label in qn or _similar(name, label) >= NAME_MATCH_THRESHOLD):
             return host
     return None
 
