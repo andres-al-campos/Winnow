@@ -25,6 +25,8 @@ import html
 import json
 import os
 import re
+import subprocess
+import sys
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -163,16 +165,30 @@ def from_keyless(name: str, website: str | None) -> dict | None:
 # optional keyed primary: People Data Labs (only if PDL_API_KEY is set)
 # --------------------------------------------------------------------------- #
 
-def _pdl_key() -> str | None:
-    key = os.environ.get("PDL_API_KEY")
-    if key:
-        return key.strip()
-    env = Path(".env")
-    if env.exists():
-        for line in env.read_text().splitlines():
-            if line.startswith("PDL_API_KEY"):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
+KEYCHAIN_SERVICE = "winnow"   # `security add-generic-password -s winnow -a <NAME> -w <secret>`
+
+
+def _read_secret(name: str) -> str | None:
+    """Resolve an API secret: environment variable first (lets a one-off override win), then the
+    macOS login Keychain. No plaintext .env fallback — secrets live in the Keychain, not on disk.
+    Off macOS (no `security`), only the env var is available."""
+    val = os.environ.get(name)
+    if val:
+        return val.strip()
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(
+                ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"],
+                capture_output=True, text=True, timeout=5)
+            if out.returncode == 0 and out.stdout.strip():
+                return out.stdout.strip()
+        except Exception:
+            pass   # security missing/locked/errored — treat as no key, caller falls through
     return None
+
+
+def _pdl_key() -> str | None:
+    return _read_secret("PDL_API_KEY")
 
 
 def from_pdl(name: str, website: str | None, key: str) -> dict | None:
@@ -201,16 +217,8 @@ def from_pdl(name: str, website: str | None, key: str) -> dict | None:
 # --------------------------------------------------------------------------- #
 
 def _openrouter_key() -> str | None:
-    """OPENROUTER_API_KEY from env or .env — same read pattern as _pdl_key."""
-    key = os.environ.get("OPENROUTER_API_KEY")
-    if key:
-        return key.strip()
-    env = Path(".env")
-    if env.exists():
-        for line in env.read_text().splitlines():
-            if line.startswith("OPENROUTER_API_KEY"):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
-    return None
+    """OPENROUTER_API_KEY from env or the macOS Keychain — see _read_secret."""
+    return _read_secret("OPENROUTER_API_KEY")
 
 
 def resolve_domain_websearch(name: str) -> str | None:
