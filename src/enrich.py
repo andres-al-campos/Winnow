@@ -297,38 +297,52 @@ def _visible_text(html_text: str) -> str:
     return t.strip()
 
 
+def _get_page(url: str):
+    """GET a page, tolerating an expired/invalid cert (retry once without verification).
+    Returns the response on a 200 with a body, else None. Public marketing copy on a
+    confidently-resolved domain shouldn't blank over a lapsed cert."""
+    try:
+        r = curl.get(url, timeout=12, impersonate="chrome", allow_redirects=True)
+        return r if (r.status_code == 200 and r.text) else None
+    except Exception as ex:
+        if "certificate" in str(ex).lower() or "SSL" in str(ex):
+            try:
+                r = curl.get(url, timeout=12, impersonate="chrome",
+                             allow_redirects=True, verify=False)
+                return r if (r.status_code == 200 and r.text) else None
+            except Exception:
+                return None
+        return None
+
+
 def _fetch_pages(domain: str) -> tuple[str, list[str]]:
     """Fetch the homepage plus a few common about/careers/values paths; return the concatenated
     visible text (capped) and the list of paths that actually resolved. Best-effort — a path
     that 404s or errors is simply skipped."""
-    base = domain if domain.startswith("http") else "https://" + domain
-    base = base.rstrip("/")
+    host = domain[8:] if domain.startswith("https://") else domain[7:] if domain.startswith("http://") else domain
+    host = host.rstrip("/")
+    # Pick the host form that actually serves the homepage: some sites 404 the bare apex but serve
+    # www (cati.com), others do the reverse. Lock onto whichever answers, then fetch the rest off it.
+    bare = host.removeprefix("www.")
+    home = None
+    for cand in (f"https://{bare}", f"https://www.{bare}"):
+        home = _get_page(cand)
+        if home and len(_visible_text(home.text)) >= 80:
+            base = cand
+            break
+    else:
+        return "", []                 # neither host form served content — site is dead
+
     chunks: list[str] = []
     got: list[str] = []
     for path in PROFILE_PAGES:
-        url = base if path == "" else f"{base}/{path}"
-        try:
-            r = curl.get(url, timeout=12, impersonate="chrome", allow_redirects=True)
-            if r.status_code != 200 or not r.text:
-                continue
-        except Exception as ex:
-            # An expired/invalid cert shouldn't blank a company whose domain we've confidently
-            # resolved (e.g. Glassdoor gave us columnit.com, whose cert has lapsed). The text is
-            # public marketing copy either way, so retry this one page without verification.
-            if "certificate" in str(ex).lower() or "SSL" in str(ex):
-                try:
-                    r = curl.get(url, timeout=12, impersonate="chrome",
-                                 allow_redirects=True, verify=False)
-                    if r.status_code != 200 or not r.text:
-                        continue
-                except Exception:
-                    continue
-            else:
-                continue
-        text = _visible_text(r.text)
-        if len(text) < 80:          # empty/JS-only shell — nothing to summarize
+        r = home if path == "" else _get_page(f"{base}/{path}")
+        if not r:
             continue
-        label = urlparse_host_path(url)
+        text = _visible_text(r.text)
+        if len(text) < 80:            # empty/JS-only shell — nothing to summarize
+            continue
+        label = urlparse_host_path(r.url if path != "" else base)
         chunks.append(f"### PAGE: {label}\n{text}")
         got.append(label)
         if sum(len(c) for c in chunks) >= _MAX_PAGE_CHARS:
