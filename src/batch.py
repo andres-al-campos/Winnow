@@ -302,7 +302,8 @@ def enrich_descriptions(eid_names: dict, force: bool = False, want_profile: bool
     hits = profs = 0
     for i, (eid, nm) in enumerate(todo, 1):
         try:
-            d = enrich.describe(nm, want_profile=want_profile)
+            eid_int = int(eid) if str(eid).isdigit() else None
+            d = enrich.describe(nm, want_profile=want_profile, employer_id=eid_int)
         except Exception as e:                       # a single lookup failing must not sink the batch
             d = {"description": None, "descriptionSource": f"error: {e}"}
         cache[eid] = {"description": d.get("description"), "source": d.get("descriptionSource"),

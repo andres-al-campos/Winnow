@@ -127,15 +127,22 @@ def resolve_domain(name: str) -> str | None:
     Returns None rather than a domain we're not confident belongs to this company.
 
     Walks the top few hits (not just #1): Clearbit sometimes ranks a bigger namesake first,
-    so the real company can sit at #2. First hit clearing the name-match threshold wins."""
+    so the real company can sit at #2. Two passes over the top hits — an EXACT normalized-name
+    match wins over a mere first-token match, because Clearbit ranks 'Column Five' above the
+    exact 'Column', and the token guard alone would grab the namesake. Only if no hit matches
+    the name exactly do we fall back to the looser token guard."""
     try:
         r = curl.get(CLEARBIT_SUGGEST, params={"query": name}, timeout=10, impersonate="chrome")
         if r.status_code != 200:
             return None
-        hits = r.json()
+        hits = (r.json() or [])[:3]
     except Exception:
         return None
-    for hit in (hits or [])[:3]:
+    qn = _norm(name)
+    for hit in hits:                                   # pass 1: exact normalized-name equality
+        if hit.get("domain") and _norm(hit.get("name", "")) == qn:
+            return hit["domain"]
+    for hit in hits:                                   # pass 2: looser token/ratio guard
         if hit.get("domain") and _name_matches(name, hit.get("name", "")):
             return hit["domain"]
     return None   # no confident match — honest blank beats confident-wrong
@@ -304,8 +311,20 @@ def _fetch_pages(domain: str) -> tuple[str, list[str]]:
             r = curl.get(url, timeout=12, impersonate="chrome", allow_redirects=True)
             if r.status_code != 200 or not r.text:
                 continue
-        except Exception:
-            continue
+        except Exception as ex:
+            # An expired/invalid cert shouldn't blank a company whose domain we've confidently
+            # resolved (e.g. Glassdoor gave us columnit.com, whose cert has lapsed). The text is
+            # public marketing copy either way, so retry this one page without verification.
+            if "certificate" in str(ex).lower() or "SSL" in str(ex):
+                try:
+                    r = curl.get(url, timeout=12, impersonate="chrome",
+                                 allow_redirects=True, verify=False)
+                    if r.status_code != 200 or not r.text:
+                        continue
+                except Exception:
+                    continue
+            else:
+                continue
         text = _visible_text(r.text)
         if len(text) < 80:          # empty/JS-only shell — nothing to summarize
             continue
@@ -339,18 +358,21 @@ _PROFILE_SYS = (
 )
 
 
-def _llm_profile(name: str, pages_text: str, key: str, model: str) -> dict | None:
+def _llm_profile(name: str, pages_text: str, key: str, model: str,
+                 industry: str | None = None) -> dict | None:
     """One OpenRouter chat call: summarize pages_text into {what, mission, culture, confidence}.
-    Returns the parsed dict, or None on any failure (caller logs + falls through to keyless)."""
+    Returns the parsed dict, or None on any failure (caller logs + falls through to keyless).
+    `industry` (from Glassdoor) is passed as a sector hint — grounding, not a fact to invent from."""
     if not pages_text.strip():
         return None
+    hint = f"Glassdoor lists this company's industry as: {industry}\n\n" if industry else ""
     body = {
         "model": model,
         "temperature": 0,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": _PROFILE_SYS},
-            {"role": "user", "content": f"Company: {name}\n\n{pages_text}"},
+            {"role": "user", "content": f"Company: {name}\n\n{hint}{pages_text}"},
         ],
     }
     try:
@@ -375,22 +397,48 @@ def _llm_profile(name: str, pages_text: str, key: str, model: str) -> dict | Non
     }
 
 
-def profile(name: str, website: str | None = None) -> dict | None:
+_gd_session = None
+
+
+def _glassdoor_firmographics(employer_id: int, name: str) -> dict:
+    """Website + industry Glassdoor recorded for THIS employerId — the authoritative domain
+    source (can't drift to a namesake). Lazily opens one shared winnow session. Never raises."""
+    global _gd_session
+    try:
+        import winnow
+        if _gd_session is None:
+            _gd_session = winnow.new_session()
+        return winnow.overview_firmographics(_gd_session, int(employer_id), name)
+    except Exception:
+        return {"website": None, "industry": None}
+
+
+def profile(name: str, website: str | None = None, employer_id: int | None = None) -> dict | None:
     """Full profile tier: resolve a domain, fetch its pages, summarize with the LLM.
     Returns an enrich-shaped dict carrying a nested `profile`, or None if any stage blanks
-    (no key, no domain, no page text, or the model call fails) — caller falls through to keyless."""
+    (no key, no domain, no page text, or the model call fails) — caller falls through to keyless.
+
+    Domain priority: an explicit `website` arg, then Glassdoor's employerId-keyed website (exact,
+    no namesake drift), then Clearbit, then a web search. Glassdoor's industry, when present, is
+    handed to the model as a sector hint."""
     key = _openrouter_key()
     if not key:
         return None
     model = os.environ.get("WINNOW_PROFILE_MODEL", DEFAULT_PROFILE_MODEL)
+    industry = None
+    if not website and employer_id is not None:
+        firmo = _glassdoor_firmographics(employer_id, name)
+        website, industry = firmo.get("website"), firmo.get("industry")
     domain = website or resolve_domain(name) or resolve_domain_websearch(name)
     if not domain:
         return None
     pages_text, sources = _fetch_pages(domain)
-    prof = _llm_profile(name, pages_text, key, model)
+    prof = _llm_profile(name, pages_text, key, model, industry=industry)
     if not prof:
         return None
     prof["sources"] = sources
+    if industry:
+        prof["industry"] = industry
     return {
         "description": prof["what"],                 # 1-line summary keeps the flat contract
         "descriptionSource": f"llm:{model}",
@@ -403,15 +451,17 @@ def profile(name: str, website: str | None = None) -> dict | None:
 # public seam
 # --------------------------------------------------------------------------- #
 
-def describe(name: str, website: str | None = None, want_profile: bool = False) -> dict:
+def describe(name: str, website: str | None = None, want_profile: bool = False,
+             employer_id: int | None = None) -> dict:
     """Best-effort description. When want_profile, tries the LLM profile tier first (find domain
     -> fetch pages -> summarize into what/mission/culture); on any failure falls through to PDL
     (if keyed) and then the keyless website/Wikipedia chain. want_profile=False is exactly the
-    prior behavior: no LLM call. Legal suffixes are stripped so lookups match the common name."""
+    prior behavior: no LLM call. `employer_id`, when given, lets the profile tier read the exact
+    website off Glassdoor. Legal suffixes are stripped so lookups match the common name."""
     blank = {"description": None, "descriptionSource": None}
     clean = clean_name(name)
     if want_profile:
-        hit = profile(clean, website)
+        hit = profile(clean, website, employer_id=employer_id)
         if hit:
             return hit
     key = _pdl_key()
@@ -429,4 +479,5 @@ if __name__ == "__main__":
     argv = [a for a in argv if a != "--profile"]
     n = argv[0] if argv else "Indeed"
     site = argv[1] if len(argv) > 1 else None
-    print(json.dumps(describe(n, website=site, want_profile=want_profile), indent=2))
+    eid = int(argv[2]) if len(argv) > 2 and argv[2].isdigit() else None
+    print(json.dumps(describe(n, website=site, want_profile=want_profile, employer_id=eid), indent=2))

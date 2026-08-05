@@ -177,6 +177,41 @@ def resolve_employer_id(s: curl.Session, name: str) -> int:
     return int(best["employerId"])
 
 
+def overview_firmographics(s: curl.Session, employer_id: int, name: str) -> dict:
+    """Pull the company's real website + industry from its Glassdoor overview page.
+
+    Keyed by employerId, so it can't drift to a namesake the way a name→domain search can:
+    two companies both named 'Column' resolve to different employerIds, and this returns the
+    website Glassdoor recorded for THIS one (columnit.com, not the bank or the legal-notice
+    publisher). The enrich profile tier prefers this over Clearbit/web-search when it's present.
+
+    Returns {"website": <bare domain or None>, "industry": <str or None>}. Never raises —
+    a blocked/blank page yields empty fields and the caller falls back to its own resolution."""
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-")
+    try:
+        r = s.get(f"{BASE}/Overview/Working-at-{slug}-EI_IE{employer_id}.htm", timeout=20)
+        page = _decode(r)
+    except Exception:
+        return {"website": None, "industry": None}
+
+    def grab(pats):
+        for p in pats:
+            m = re.search(p, page)
+            if m:
+                return m.group(1).strip()
+        return None
+
+    # The overview embeds employer JSON with quotes escaped (\\"website\\":\\"…\\"); match either
+    # the escaped or the plain form so this survives Glassdoor toggling its serialization.
+    web = grab([r'\\+"website\\+"\s*:\s*\\+"([^"\\]+)', r'"website"\s*:\s*"([^"\\]+)'])
+    ind = grab([r'\\+"industryName\\+"\s*:\s*\\+"([^"\\]+)', r'"industryName"\s*:\s*"([^"\\]+)'])
+    if web:
+        web = web.removeprefix("http://").removeprefix("https://").removeprefix("www.").rstrip("/")
+        if "." not in web or " " in web:      # 'View site' / junk — not a domain
+            web = None
+    return {"website": web, "industry": ind}
+
+
 def resolve_dynamic_profile_id(s: curl.Session, employer_id: int, name: str) -> int:
     """employerId -> dynamicProfileId from the overview page.
 
