@@ -269,6 +269,26 @@ def _describe_map() -> dict:
         return {}
 
 
+def _prior_omega_by_name() -> dict:
+    """company name -> omega, read from the PRIOR batch.csv. Used by --profile-top to pick the
+    'top' set for profiling. omega isn't in the score cache (it's corpus-relative, recomputed each
+    build), so the last table is the only place it's persisted. A name missing here (never scored,
+    or thin/low-confidence) maps to None, which --profile-top treats as 'include'."""
+    if not OUT_CSV.exists():
+        return {}
+    out = {}
+    try:
+        import csv as _csv
+        for row in _csv.DictReader(OUT_CSV.open()):
+            try:
+                out[row["name"]] = float(row["omega"])
+            except (KeyError, ValueError, TypeError):
+                out[row["name"]] = None
+    except OSError:
+        return {}
+    return out
+
+
 def enrich_descriptions(eid_names: dict, force: bool = False, want_profile: bool = False) -> dict:
     """Fill the description cache for the given {employerId: name} via the enrich chain.
 
@@ -2070,6 +2090,11 @@ def main(argv=None):
                     help="Generate LLM company profiles (what/mission/culture) for companies "
                          "missing one — needs OPENROUTER_API_KEY; fails soft to keyless without it. "
                          "Cached profiles always show regardless of this flag.")
+    ap.add_argument("--profile-top", action="store_true",
+                    help="Like --profile, but only for the 'top' scraped set: companies whose prior "
+                         "omega is >= 0, plus thin/unscored ones (no omega). Skips the negative-omega "
+                         "'distrusted' companies (good ratings, manufactured-looking distribution). "
+                         "Reads omega from the prior batch.csv; implies --profile.")
     ap.add_argument("--no-hiring", action="store_true",
                     help="Skip the open-roles check (use only what's already cached)")
     ap.add_argument("--no-hiring-gate", action="store_true",
@@ -2112,7 +2137,21 @@ def main(argv=None):
         print(f"re-scoring {len(paths)} scraped companies in data/ …")
         names = _name_map()
         eid_names = {eid_of(p): names.get(eid_of(p)) for p in paths}
-        descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names, want_profile=args.profile)
+        gen_names = eid_names
+        if args.profile_top:
+            omega = _prior_omega_by_name()
+            gen_names = {eid: nm for eid, nm in eid_names.items()
+                         if omega.get(nm) is None or omega.get(nm) >= 0}
+            skipped = len(eid_names) - len(gen_names)
+            print(f"--profile-top: profiling {len(gen_names)} top companies "
+                  f"(omega≥0 or unscored); skipping {skipped} negative-omega.")
+        if args.no_enrich:
+            descs = _describe_map()
+        elif args.profile_top:
+            enrich_descriptions(gen_names, want_profile=True)  # generate only for the top set
+            descs = enrich_descriptions(eid_names, want_profile=False)  # keyless-fill the rest + display
+        else:
+            descs = enrich_descriptions(eid_names, want_profile=args.profile)
         hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
         sizes = _size_map()
         industries = _industry_map()
@@ -2277,7 +2316,7 @@ def main(argv=None):
     _nm = _name_map()
     paths = sorted(DATA_DIR.glob("employer-*.json"))
     eid_names = {eid_of(p): _nm.get(eid_of(p)) for p in paths}
-    descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names, want_profile=args.profile)
+    descs = _describe_map() if args.no_enrich else enrich_descriptions(eid_names, want_profile=args.profile or args.profile_top)
     hires = hiring.describe_map() if args.no_hiring else hiring.fill_cache(eid_names, log=log)
     sizes = _size_map()
     industries = _industry_map()
