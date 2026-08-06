@@ -297,19 +297,46 @@ def _visible_text(html_text: str) -> str:
     return t.strip()
 
 
+def _usable(r):
+    """A response we can read text off of. 200 is the happy path, but plenty of live sites sit
+    behind a soft bot-block (Cloudflare/Akamai) that answers 403/503 while STILL serving the real
+    page in the body — Kiva returns a 43KB 503, TrueCar a 5.8KB 403. Reject those only if the body
+    is a tiny challenge stub; the >=80-visible-char gate in _fetch_pages is the real quality filter,
+    so a genuine block (empty/stub body) still blanks there. A 4xx/5xx with no body is dead."""
+    if r is None or not r.text:
+        return None
+    if r.status_code == 200 or len(r.text) >= 2000:
+        return r
+    return None
+
+
+_INTERSTITIAL = (
+    "temporarily unavailable", "just a moment", "access to this page has been denied",
+    "checking your browser", "attention required", "please enable javascript and cookies",
+    "we'll be back soon", "site maintenance", "under maintenance", "403 forbidden",
+)
+
+
+def _is_interstitial(text: str) -> bool:
+    """True when the homepage text is a maintenance/bot-challenge stub rather than real content.
+    Accepting large-body 403/503s (Cargomatic's 500 IS its real page) also lets these stubs
+    through the char gate; a live site's homepage runs to thousands of chars, so a short page
+    whose opening matches a known interstitial phrase is the stub, not the company."""
+    head = text[:400].lower()
+    return len(text) < 600 and any(p in head for p in _INTERSTITIAL)
+
+
 def _get_page(url: str):
     """GET a page, tolerating an expired/invalid cert (retry once without verification).
-    Returns the response on a 200 with a body, else None. Public marketing copy on a
-    confidently-resolved domain shouldn't blank over a lapsed cert."""
+    Returns a usable response (see _usable), else None. Public marketing copy on a
+    confidently-resolved domain shouldn't blank over a lapsed cert or a soft bot-block."""
     try:
-        r = curl.get(url, timeout=12, impersonate="chrome", allow_redirects=True)
-        return r if (r.status_code == 200 and r.text) else None
+        return _usable(curl.get(url, timeout=15, impersonate="chrome", allow_redirects=True))
     except Exception as ex:
         if "certificate" in str(ex).lower() or "SSL" in str(ex):
             try:
-                r = curl.get(url, timeout=12, impersonate="chrome",
-                             allow_redirects=True, verify=False)
-                return r if (r.status_code == 200 and r.text) else None
+                return _usable(curl.get(url, timeout=15, impersonate="chrome",
+                                        allow_redirects=True, verify=False))
             except Exception:
                 return None
         return None
@@ -327,11 +354,11 @@ def _fetch_pages(domain: str) -> tuple[str, list[str]]:
     home = None
     for cand in (f"https://{bare}", f"https://www.{bare}"):
         home = _get_page(cand)
-        if home and len(_visible_text(home.text)) >= 80:
+        if home and len(_visible_text(home.text)) >= 80 and not _is_interstitial(_visible_text(home.text)):
             base = cand
             break
     else:
-        return "", []                 # neither host form served content — site is dead
+        return "", []                 # neither host form served content (or only a stub) — site is dead
 
     chunks: list[str] = []
     got: list[str] = []
