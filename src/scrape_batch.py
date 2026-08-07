@@ -102,6 +102,18 @@ def run(manifest: Path) -> None:
             batch.status(state="STOPPED_RATE_LIMIT", scope="scrape_only", total=total,
                          scraped_this_run=scraped_this_run)
             break
+        except winnow.LoginRequired as e:   # auth wall — fatal, not retryable; must precede the broad catch
+            c["status"] = "login_required"
+            c["error"] = str(e)
+            data["state"] = "login_required_stopped"
+            data["login_required"] = ("Glassdoor now requires an Indeed/Glassdoor login to read "
+                                      "reviews — the anonymous scrape path is closed. Retrying "
+                                      "won't help; the scraper needs an authenticated session or "
+                                      "a new endpoint.")
+            _write(manifest, data)
+            batch.status(state="STOPPED_LOGIN_REQUIRED", scope="scrape_only", total=total,
+                         scraped_this_run=scraped_this_run)
+            break
         except Exception as e:              # network drop, decode error — retryable, tag it as such
             c["status"] = "network_error"
             c["error"] = f"{type(e).__name__}: {str(e)[:120]}"

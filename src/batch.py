@@ -206,6 +206,8 @@ def scrape_one(s, employer_id: int | None, name: str, retry: int, on_event=None,
         result = winnow.collect(s, employer_id, dpid, retry=retry, verbose=False,
                                 on_event=on_event, cap_reviews=SCRAPE_CAP,
                                 min_reviews=min_reviews)
+    except winnow.LoginRequired:
+        raise   # auth wall — fatal; re-raise past the broad catch so the caller stops with a clear cause
     except winnow.RateLimited:
         raise   # let the caller decide; retries are exhausted inside collect
     except winnow.TooFewReviews as e:
@@ -2255,6 +2257,16 @@ def main(argv=None):
         try:
             path = scrape_one(s, eid, name, args.retry, on_event=on_event,
                               min_reviews=args.thin_floor)
+        except winnow.LoginRequired as e:
+            log(f"    ✗ {e}")
+            log("    ✗ Glassdoor now requires an Indeed/Glassdoor login to read reviews — the "
+                "anonymous scrape path is closed. This is fatal, not a rate limit: retrying "
+                "won't help. Since Recruit folded Glassdoor into Indeed (2026), review access "
+                "may now be gated. Nothing to fix in code here; the scraper needs an "
+                "authenticated session or a new endpoint.")
+            status(state="STOPPED_LOGIN_REQUIRED", i=i, total=total, company=name,
+                   scraped_this_run=scraped_this_run)
+            break
         except winnow.RateLimited:
             log("    ✗ rate limit survived all retries — stopping; rerun to resume "
                 "(already-scraped companies are skipped).")

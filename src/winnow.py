@@ -284,16 +284,56 @@ class RateLimited(Exception):
         self.hints = hints or {}
 
 
+class LoginRequired(Exception):
+    """Glassdoor served an Indeed/Glassdoor auth wall where the review JSON should be —
+    the anonymous scrape path is closed for this endpoint. FATAL, not retryable: a fresh
+    anonymous session (what the 403 path re-bootstraps) can't pass a login gate, so retrying
+    just burns requests. Distinct from a 403 expired-session and a 429 rate limit so the
+    driver stops with a clear cause instead of looping. Watched for since Recruit folded
+    Glassdoor into Indeed (July 2026) with a connected-account requirement (Apr 2026)."""
+
+
+# Markers of a sign-in wall in a redirect target or an HTML body where JSON is expected.
+# Kept specific: matched only against a redirect Location or a non-JSON body, never the
+# reviews JSON itself (a review could legitimately contain the word "login").
+_LOGIN_URL_MARKERS = ("/profile/login", "/login.htm", "account/signin", "indeed.com/account",
+                      "secure.indeed.com", "/auth")
+_LOGIN_BODY_MARKERS = ('data-test="auth-wall"', "authwall", "Sign in to continue",
+                      "Log In to continue", "you must be logged in", "loginModal")
+
+
+def _looks_like_login(r, body: str) -> bool:
+    """True when the response is an auth wall, not review data. Two shapes: a redirect to a
+    login/SSO path (final URL or Location header), or an HTML body carrying a login marker
+    where the reviews BFF should have returned JSON. Only inspects non-JSON responses — a
+    200 that parses as review JSON is never a wall, whatever words it contains."""
+    url = (getattr(r, "url", "") or "").lower()
+    loc = ""
+    try:
+        loc = (dict(getattr(r, "headers", {}) or {}).get("Location", "") or "").lower()
+    except Exception:
+        loc = ""
+    if any(m in url or m in loc for m in _LOGIN_URL_MARKERS):
+        return True
+    head = body[:4000]
+    return any(m in head for m in _LOGIN_BODY_MARKERS)
+
+
 def fetch_page(s: curl.Session, employer_id: int, dynamic_profile_id: int, page: int,
                 employment_statuses: list[str] | None = ["REGULAR", "PART_TIME"]):
     """Return (reviews_list, employerReviews_block). Raises on hard HTTP failure."""
     r = s.post(REVIEWS_URL,
                json=_payload(employer_id, dynamic_profile_id, page, employment_statuses),
                timeout=30)
+    body = _safe(r)
+    # Auth wall FIRST — an Indeed/Glassdoor login gate often arrives as a 403 or a 200-with-
+    # login-HTML, either of which the branches below would misread as an expired session or a
+    # decode failure and retry uselessly. A wall is fatal, so catch it before those.
+    if _looks_like_login(r, body):
+        raise LoginRequired(f"page {page}: Glassdoor returned a login wall (status {r.status_code})")
     if r.status_code == 403:
         raise PermissionError("403")
     # 429, or a 200/4xx HTML "Security" interstitial — both are the edge rate limit.
-    body = _safe(r)
     if r.status_code == 429 or "Security |" in body or "<title>Security" in body:
         # Scrape any rate-limit hint headers off the response before raising — these tell
         # us whether the limiter is per-window or per-minute, which our backoff is guessing.
