@@ -488,9 +488,14 @@ def start_scrape(names: list[str]) -> dict:
 @mcp.tool()
 def scrape_batch_status() -> dict:
     """Progress of the background scrape started by start_scrape. Free, instant — reads the
-    batch manifest. Reports overall state (starting/running/done/blocked_stopped/…), and each
-    company's outcome (pending/scraped/too_thin/blocked/network_error). When state is done,
-    call analyze_companies to read the fresh scores. No live batch → says so."""
+    batch manifest. Reports overall state (starting/running/done/blocked_stopped/
+    login_required_stopped/…), and each company's outcome (pending/scraped/too_thin/blocked/
+    network_error/login_required). When state is done, call analyze_companies to read the fresh
+    scores. No live batch → says so.
+
+    login_required_stopped is FATAL, not a rate limit: Glassdoor served an Indeed/Glassdoor
+    auth wall, so the anonymous scrape path is closed and rerunning won't help — the `note`
+    field explains it. (Watched for since Recruit folded Glassdoor into Indeed in 2026.)"""
     if not SCRAPE_MANIFEST.exists():
         return {"state": "none", "note": "No background scrape has been started."}
     try:
@@ -513,6 +518,7 @@ def scrape_batch_status() -> dict:
                        **({"error": c["error"]} if c.get("error") else {})}
                       for c in d.get("companies", [])],
         "rescored": d.get("rescored"),
+        **({"note": d["login_required"]} if d.get("login_required") else {}),
     }
 
 
@@ -531,7 +537,22 @@ def scrape_reviews(limit: int | None = None) -> dict:
         argv += ["--limit", str(limit)]
     _, out = _capture(batch.main, argv)
     tail = out.strip().splitlines()[-6:]
-    return {"scraped_up_to": limit, "log_tail": tail}
+    result = {"scraped_up_to": limit, "log_tail": tail}
+    # The table + csv path printed after the loop would push a mid-batch STOPPED_ line out of
+    # the 6-line tail, so read the terminal state from the status file instead of hoping it's
+    # in the tail. A login wall is fatal and must not look like a normal completion.
+    try:
+        st = json.loads((ROOT / "var" / "state" / "batch_status.json").read_text()).get("state")
+    except (json.JSONDecodeError, OSError):
+        st = None
+    if st == "STOPPED_LOGIN_REQUIRED":
+        result["stopped"] = "login_required"
+        result["note"] = ("Glassdoor served an Indeed/Glassdoor login wall — the anonymous scrape "
+                          "path is closed. This is fatal, not a rate limit; rerunning won't help. "
+                          "The scraper needs an authenticated session or a new endpoint.")
+    elif st and st.startswith("STOPPED_"):
+        result["stopped"] = st.removeprefix("STOPPED_").lower()   # rate_limit / ip_blocked
+    return result
 
 
 # --------------------------------------------------------------------------- #
