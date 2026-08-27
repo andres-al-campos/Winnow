@@ -715,14 +715,41 @@ def scrape_reviews(limit: int | None = None) -> dict:
     IP-banned in large batches — it self-limits, stopping after repeated blocks rather than
     hammering. Use `limit` to scrape a small batch. Reviews are cached, so scoring is free
     to repeat afterwards with `score`.
+
+    `limit` is a HEAD SLICE of the discovery pool, not a queue cursor: two calls with the same
+    limit walk the same companies, and the second scrapes nothing new. `newly_scraped` reports
+    actual new files, so a repeat reads as 0. To scrape SPECIFIC companies — anything
+    gather_adzuna or read_boards resolved — get their names from list_queued and pass them to
+    start_scrape instead.
     """
+    import glob
+    import re
+
     import batch
+
+    def _on_disk():
+        return {m.group(1) for f in glob.glob(str(ROOT / "data" / "reviews" / "employer-*.json"))
+                if (m := re.search(r"employer-(\d+)", f))}
+
+    # `limit` slices the FRONT of the discovery pool every call — there is no cursor. Two identical
+    # calls re-walk the same companies, and a caller reading only the log tail sees the same names
+    # twice and reasonably concludes the queue is stuck. Count real new files so a repeat call
+    # reports 0 instead of looking like fresh work.
+    before = _on_disk()
     argv = ["--html", "--profile"]   # new MCP batches get LLM profiles (fails soft w/o key)
     if limit:
         argv += ["--limit", str(limit)]
     _, out = _capture(batch.main, argv)
+    newly = sorted(_on_disk() - before)
     tail = out.strip().splitlines()[-6:]
-    result = {"scraped_up_to": limit, "log_tail": tail}
+    result = {"limit": limit, "newly_scraped": len(newly), "log_tail": tail}
+    if not newly:
+        result["note"] = (
+            "No NEW companies were scraped. `limit` takes the first N of the discovery pool "
+            "(candidates.json) on every call — it is not a queue cursor — so repeating this call "
+            "re-walks companies already on disk. Raise `limit` to reach further into the pool, or "
+            "call list_queued for waiting companies BY NAME and hand those to start_scrape.")
+        result["next_action"] = "Call list_queued to see what is actually waiting, by name."
     # The table + csv path printed after the loop would push a mid-batch STOPPED_ line out of
     # the 6-line tail, so read the terminal state from the status file instead of hoping it's
     # in the tail. A login wall is fatal and must not look like a normal completion.
