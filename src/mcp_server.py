@@ -360,7 +360,11 @@ def analyze_companies(names: list[str]) -> dict:
     Glassdoor renames like SonarSource→Sonar or a .org suffix — then the typeahead) and
     buckets it:
       already_scored        — in the scored table, returned WITH omega / surplus_warmth now.
-      scraped_but_unscorable— reviews on disk but no score (below the review/rating floor).
+      scraped_but_unscorable— reviews on disk but no score, each with the REASON: below_rating_floor
+                              (excluded by design — permanent until ref/filter.json's
+                              discovery.min_rating is lowered; re-scraping is useless) or
+                              below_review_floor (too thin). Check this before concluding a
+                              scrape failed — a successful scrape lands here, not in the table.
       needs_scrape          — not on disk. To get a score, hand these to start_scrape, which
                               runs the (slow, ban-risky) scrape in the background and rescores
                               the corpus when done. This tool does not do that — it only reads.
@@ -368,6 +372,49 @@ def analyze_companies(names: list[str]) -> dict:
     CHECK the resolved (name → eid, via) pairs — the typeahead can mis-hit a short name.
     """
     import batch
+
+    def _why_unscorable(eid) -> dict:
+        """Which gate a scraped company missed, with its number. Three gates apply in order:
+        the table's published-rating floor (MIN_RATING), the review-count floor
+        (analyze.MIN_REVIEWS, which sets low_confidence), and Omega's own eligibility floor on
+        the RECOMPUTED histogram mean (_OMEGA_AVG_FLOOR) — which is stricter than the table
+        floor, so a company can sit in the table with a blank omega."""
+        try:
+            d = json.loads(batch.find_scraped(eid).read_text())
+        except (json.JSONDecodeError, OSError, AttributeError):
+            return {"reason": "unreadable review file"}
+        st = d.get("stats") or {}
+        n = len(d.get("reviews") or [])
+        row = rows.get(str(eid)) or {}
+        # published (Glassdoor's weighted composite) exists only on the table row — the scraped
+        # file carries just the recomputed histogram mean. Absent from the table, avg is all
+        # there is, and it stands in for the gate the same way write_table falls back to it.
+        pub = _num(row.get("published"))
+        avg = _num(row.get("avg")) or st.get("averageRating")
+        in_table = bool(row)
+        gate = pub if pub is not None else avg
+        perm = ("Re-scraping won't change it — lower the floor in ref/filter.json to include it.")
+        if not in_table and batch.MIN_RATING is not None and gate is not None \
+                and gate < batch.MIN_RATING:
+            return {"reason": "below_rating_floor", "rating": gate, "floor": batch.MIN_RATING,
+                    "reviews": n,
+                    "note": f"★{gate} is under the ★{batch.MIN_RATING} table floor, so the row is "
+                            f"dropped from the table entirely — not pending. {perm}"}
+        import analyze
+        if n < analyze.MIN_REVIEWS:
+            return {"reason": "below_review_floor", "reviews": n, "floor": analyze.MIN_REVIEWS,
+                    "note": f"{n} reviews is under the {analyze.MIN_REVIEWS} floor — too thin "
+                            f"to score reliably (low_confidence)."}
+        if avg is not None and avg < batch._OMEGA_AVG_FLOOR:
+            return {"reason": "below_omega_floor", "avg": avg, "published": pub,
+                    "floor": batch._OMEGA_AVG_FLOOR, "reviews": n,
+                    "note": f"true histogram mean ★{avg} is under Omega's ★"
+                            f"{batch._OMEGA_AVG_FLOOR} eligibility floor (stricter than the ★"
+                            f"{batch.MIN_RATING} table floor), so the row exists but Omega is "
+                            f"blank — not pending. {perm}"}
+        return {"reason": "unscored", "reviews": n, "avg": avg, "published": pub,
+                "note": "On disk and past the floors but absent from the table — try `score` "
+                        "to rebuild it."}
 
     rows = {r.get("eid"): r for r in _load_batch()}
     resolved, unresolved = _resolve_names(names)
@@ -386,7 +433,10 @@ def analyze_companies(names: list[str]) -> dict:
         if hit is not None:
             already.append({"requested": nm, **hit})
         elif batch.find_scraped(eid) is not None:
-            unscorable.append(nm)          # scraped but sub-floor — no score to give
+            # Scraped but no score. WHICH floor it missed decides what the caller should do, so
+            # name it: a rating miss is permanent (re-scraping changes nothing — only lowering
+            # ref/filter.json discovery.min_rating surfaces it), a thin one may pass later.
+            unscorable.append({"requested": nm, "eid": eid, **_why_unscorable(eid)})
         else:
             need.append({"requested": nm, "eid": eid})
 
