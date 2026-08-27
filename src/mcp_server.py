@@ -500,6 +500,12 @@ def scrape_batch_status() -> dict:
     network_error/login_required). When state is done, call analyze_companies to read the fresh
     scores. No live batch → says so.
 
+    Failed vs still-going, without guesswork: read `next_action`. state is running (working),
+    stalled (alive but silent >5m — hung), died (worker gone), done (scores ready), or a
+    *_stopped (rate limit / login wall). `worker_alive` and `stale_seconds` are the raw
+    evidence behind that call; `scores_ready` says whether the table has the scores yet, since
+    a company is on disk minutes before the rescore writes it.
+
     login_required_stopped is FATAL, not a rate limit: Glassdoor served an Indeed/Glassdoor
     auth wall, so the anonymous scrape path is closed and rerunning won't help — the `note`
     field explains it. (Watched for since Recruit folded Glassdoor into Indeed in 2026.)"""
@@ -543,8 +549,20 @@ def scrape_batch_status() -> dict:
         except ValueError:
             pass
 
+    # Every phase heartbeats well inside this: a scrape company is ~63s + a 4-9s gap, enrich
+    # writes per company (LLM call capped at 60s), hiring-check and rescore every 25. A longer
+    # silence from a live worker means stuck, not slow — say so instead of "still working".
+    STALL_AFTER = 300
+
     if state == "died":
         nxt = "Worker died mid-batch. Re-run start_scrape with the same names to finish."
+    elif state == "running" and stale is not None and stale > STALL_AFTER:
+        state = "stalled"
+        nxt = (f"No progress for {stale // 60}m"
+               + (f" (last: {phase_detail})" if phase_detail else "")
+               + ". The worker is alive but not advancing — likely a hung network read. "
+                 "Kill the pid and re-run start_scrape with the same names; scraped companies "
+                 "are kept, so it resumes.")
     elif state == "running":
         nxt = ("Still working" + (f" ({phase_detail})" if phase_detail else "")
                + ". Scores are not readable until it reports done.")
