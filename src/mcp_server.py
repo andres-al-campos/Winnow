@@ -345,10 +345,76 @@ def gather_adzuna(what: str, where: str = "austin, tx", max_pages: int = 2) -> d
     kept, out = _capture(gather.gather, sources, max_pages=max_pages,
                          allow_network=True, resolve=True, enrich=True)
     spent = before - gather.budget_left()
+    # Return the resolved company NAMES, not just a count and a log tail — they are what
+    # start_scrape takes, and without them a caller can't act on what it just paid for.
+    seen, companies = set(), []
+    for x in (kept or []):
+        nm, eid = x.get("company"), x.get("employerId")
+        if nm and nm not in seen:
+            seen.add(nm)
+            companies.append({"name": nm, "eid": eid})
     return {"query": {"what": what, "where": where}, "api_calls_spent": spent,
             "postings_resolved": len(kept) if kept else 0,
+            "companies_resolved": len(companies),
+            "names": [c["name"] for c in companies],
+            "companies": companies,
             "calls_left": gather.budget_left(),
-            "log_tail": out.strip().splitlines()[-4:]}
+            "log_tail": out.strip().splitlines()[-4:],
+            "next_action": "Pass `names` to start_scrape, or call list_queued for the full "
+                           "backlog including earlier gathers."}
+
+
+@mcp.tool()
+def list_queued(source: str = "postings", limit: int = 100,
+                unscraped_only: bool = True) -> dict:
+    """The companies waiting to be scraped, BY NAME — the list to hand to start_scrape.
+
+    gather_adzuna and read_boards resolve postings to companies, but the resolved names lived
+    only in a log tail, so there was no way to name them for a scrape. This returns them.
+
+    source: 'postings' (companies with a live opening — what gather/read_boards produced) or
+            'candidates' (the discovery pool batch.py walks).
+    unscraped_only: drop companies whose reviews are already on disk (default True).
+    Free — reads the ledgers. Names come back start_scrape-ready, most postings first.
+    """
+    import re, glob, collections
+    on_disk = {re.search(r"employer-(\d+)", f).group(1)
+               for f in glob.glob(str(ROOT / "data" / "reviews" / "employer-*.json"))}
+    out = []
+    if source.startswith("cand"):
+        try:
+            cands = json.loads((ROOT / "var" / "ledgers" / "candidates.json").read_text())
+        except (json.JSONDecodeError, OSError) as e:
+            return {"error": f"can't read candidates.json: {e}"}
+        for e in cands:
+            eid = str(e.get("employerId"))
+            if unscraped_only and eid in on_disk:
+                continue
+            out.append({"name": e.get("name"), "eid": e.get("employerId"),
+                        "reviews": e.get("reviewCount"), "industry": e.get("industry")})
+    else:
+        posts = gather.load_postings()
+        by = collections.Counter()
+        meta = {}
+        for x in posts:
+            eid = x.get("employerId")
+            if not eid:
+                continue
+            if unscraped_only and str(eid) in on_disk:
+                continue
+            key = (x.get("company"), eid)
+            by[key] += 1
+            meta.setdefault(key, x.get("location"))
+        for (nm, eid), n in by.most_common():
+            out.append({"name": nm, "eid": eid, "postings": n, "location": meta.get((nm, eid))})
+    total = len(out)
+    out = out[:limit]
+    return {"source": "candidates" if source.startswith("cand") else "postings",
+            "unscraped_only": unscraped_only, "total": total, "returned": len(out),
+            "names": [c["name"] for c in out if c.get("name")],
+            "companies": out,
+            "next_action": ("Pass `names` (or a slice of it) to start_scrape."
+                            if out else "Nothing queued — run gather_adzuna or read_boards.")}
 
 
 @mcp.tool()
