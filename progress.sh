@@ -34,30 +34,15 @@ def load(p):
 
 live = load(status_path)
 history = load(history_path)
+run_history = load(os.path.join(os.path.dirname(history_path), "run_phase_history.json"))
 
 # When did this run start? report_status stamps 'started' on the live phase and carries it
 # forward. Print it above the phase checklist so the panel opens with "batch started HH:MM".
 # Fallback for a run whose process predates the 'started' field: read the phase process's
 # own start time from ps (robust — survives status-file churn), matched by its script name.
-started = live.get("started")
-if not started and live.get("phase"):
-    import subprocess, re
-    tag = {"backfill": "--backfill-counts", "discover": "discover.py",
-           "scraping": "batch.py", "hiring-check": "hiring.py"}.get(live["phase"])
-    if tag:
-        try:
-            out = subprocess.run(["ps", "-axo", "lstart=,command="],
-                                 capture_output=True, text=True, timeout=3).stdout
-            for ln in out.splitlines():
-                if tag in ln and "grep" not in ln and "progress.sh" not in ln:
-                    import datetime
-                    m = re.match(r"(.{24})\s", ln)
-                    if m:
-                        t = datetime.datetime.strptime(m.group(1).strip(), "%c")
-                        started = t.strftime("%Y-%m-%d %H:%M:%S")
-                        break
-        except Exception:
-            pass
+# run_started spans the whole run (scrape → hiring-check → enrich → rescore); 'started' resets
+# at each phase boundary, so using it here reported the newest phase's age as the batch's age.
+started = live.get("run_started") or live.get("started")
 if started:
     try:
         import datetime
@@ -70,9 +55,9 @@ if started:
         print(f"batch started: {started}")
     print()
 
-PHASES = ("discover", "hiring-check", "scraping")
+PHASES = ("discover", "hiring-check", "scraping", "enrich", "rescore")
 LABELS = {"discover": "discover", "hiring-check": "hiring-check", "scraping": "scrape",
-          "backfill": "backfill-counts"}
+          "enrich": "enrich", "rescore": "rescore", "backfill": "backfill-counts"}
 
 # Older status files (pre-multi-phase) have no "phase" key. Their state vocabularies don't
 # overlap except "done", so infer from state as a fallback rather than showing a bare "?".
@@ -108,10 +93,15 @@ for ph in PHASES:
     label = LABELS[ph]
     if ph == live_phase:
         continue   # rendered in detail below, not as a checklist line
-    if scrape_only and ph in ("discover", "hiring-check"):
+    if scrape_only and ph == "discover":
         print(f"  ·  {label} (n/a — scrape-only batch)")
         continue
-    done = history.get(ph)
+    # A scrape-only batch keeps its own history file; the shared one holds a PRIOR foreground
+    # run, and crediting this batch with that work is what produced the misleading
+    # "✓ scrape — 0 scraped this run". Read the batch's own record instead.
+    done = (run_history if scrape_only else history).get(ph)
+    if scrape_only and done and done.get("run_started") != live.get("run_started"):
+        done = None    # a previous scrape-only batch, not this one
     if done and done.get("state") in ("done", "STOPPED_RATE_LIMIT"):
         mark = "✓" if done.get("state") == "done" else "⚠ stopped (rate limit)"
         extra = ""
@@ -121,6 +111,10 @@ for ph in PHASES:
             extra = f" — {done.get('hiring','?')}/{done.get('total','?')} hiring"
         elif ph == "scraping":
             extra = f" — {done.get('scraped_this_run','?')} scraped this run"
+        elif ph == "enrich":
+            extra = f" — {done.get('hits','?')}/{done.get('total','?')} described"
+        elif ph == "rescore":
+            extra = f" — {done.get('companies','?')} companies scored"
         print(f"  {mark}  {label}{extra}")
     else:
         print(f"  ·  {label} (not run yet this session)")
@@ -137,6 +131,12 @@ if live:
         line = f"→ {label}: {state}  |  {live.get('i','?')}/{live.get('total','?')}  |  hiring {live.get('hiring','?')}"
         if live.get("company"):
             line += f"  |  last: {live['company']}"
+    elif live_phase == "enrich":
+        line = f"→ {label}: {state}  |  {live.get('i','?')}/{live.get('total','?')}  |  described {live.get('hits','?')}"
+        if live.get("company"):
+            line += f"  |  last: {live['company']}"
+    elif live_phase == "rescore":
+        line = f"→ {label}: {state}  |  {live.get('i','?')}/{live.get('total','?')} scored"
     elif live_phase == "backfill":
         line = f"→ {label}: {state}  |  {live.get('i','?')}/{live.get('total','?')} filled"
         if live.get("company"):
