@@ -71,11 +71,18 @@ def _pid_alive(pid) -> bool:
     if not pid:
         return False
     try:
-        import os
+        import os, subprocess
         os.kill(int(pid), 0)   # signal 0 = existence check, doesn't touch the process
-        return True
     except (OSError, ValueError, TypeError):
         return False
+    # A finished-but-unreaped child stays killable as a zombie, so signal 0 alone reports a
+    # dead worker as alive. Check the process state and treat Z as gone.
+    try:
+        st = subprocess.run(["ps", "-o", "stat=", "-p", str(int(pid))],
+                            capture_output=True, text=True, timeout=3).stdout.strip()
+        return not st.startswith("Z")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True   # can't tell — signal 0 said alive, so believe it
 
 
 def _resolve_names(names: list[str]) -> tuple[list[tuple[str, int, str]], list[str]]:
@@ -508,8 +515,49 @@ def scrape_batch_status() -> dict:
     if state == "running" and not _pid_alive(d.get("pid")):
         # manifest says running but the worker is gone — it crashed or was killed mid-batch.
         state = "died"   # whatever reached disk is scored on the next start_scrape / score
+    # The manifest only advances during the SCRAPE loop; the phases after it (hiring-check,
+    # enrich, rescore) can run for many minutes without touching it. Read the live phase from
+    # batch_status.json so a mid-rescore batch reads as working rather than as a frozen manifest.
+    phase = phase_detail = None
+    try:
+        live = json.loads((ROOT / "var" / "state" / "batch_status.json").read_text())
+        if live.get("scope") == "scrape_only":
+            phase = live.get("phase")
+            tot, i = live.get("total"), live.get("i")
+            phase_detail = f"{phase}: {i}/{tot}" if tot and i is not None else f"{phase}: {live.get('state')}"
+    except (json.JSONDecodeError, OSError):
+        pass
+
+    # A scraped company has reviews on disk but no SCORE until the rescore writes the table.
+    # Report that gap explicitly — it is the usual reason analyze_companies still shows nothing.
+    scraped = {c["name"] for c in d.get("companies", []) if c.get("status") == "scraped"}
+    in_table = {(r.get("name") or "").lower() for r in _load_batch()}
+    pending = sorted(n for n in scraped if n.lower() not in in_table)
+
+    stale = None
+    if d.get("updated"):
+        from datetime import datetime, timezone
+        try:
+            stale = int((datetime.now(timezone.utc)
+                         - datetime.fromisoformat(d["updated"])).total_seconds())
+        except ValueError:
+            pass
+
+    if state == "died":
+        nxt = "Worker died mid-batch. Re-run start_scrape with the same names to finish."
+    elif state == "running":
+        nxt = ("Still working" + (f" ({phase_detail})" if phase_detail else "")
+               + ". Scores are not readable until it reports done.")
+    elif state == "done":
+        nxt = "Call analyze_companies (or rank) to read the fresh scores."
+    else:
+        nxt = "Batch stopped — see state/note."
+
     return {
         "state": state,
+        "phase": phase,
+        "worker_alive": _pid_alive(d.get("pid")),
+        "stale_seconds": stale,
         "started": d.get("started"),
         "updated": d.get("updated"),
         "finished": d.get("finished"),
@@ -518,6 +566,9 @@ def scrape_batch_status() -> dict:
                        **({"error": c["error"]} if c.get("error") else {})}
                       for c in d.get("companies", [])],
         "rescored": d.get("rescored"),
+        "scores_ready": not pending,
+        **({"scraped_pending_score": pending} if pending else {}),
+        "next_action": nxt,
         **({"note": d["login_required"]} if d.get("login_required") else {}),
     }
 
