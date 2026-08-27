@@ -321,6 +321,7 @@ def enrich_descriptions(eid_names: dict, force: bool = False, want_profile: bool
         return cache
     how = "LLM profile + keyless fallback" if want_profile else "keyless"
     log(f"enriching {len(todo)} description{'s' if len(todo) != 1 else ''} ({how}; cached after)")
+    winnow.report_status("enrich", state="starting", total=len(todo), i=0, hits=0)
     hits = profs = 0
     for i, (eid, nm) in enumerate(todo, 1):
         try:
@@ -336,7 +337,10 @@ def enrich_descriptions(eid_names: dict, force: bool = False, want_profile: bool
             profs += 1
         if i % 25 == 0:
             DESC_CACHE.write_text(json.dumps(cache, indent=1))   # checkpoint so a crash keeps progress
+        winnow.report_status("enrich", state="enriching", total=len(todo), i=i,
+                             hits=hits, company=nm)
     DESC_CACHE.write_text(json.dumps(cache, indent=1))
+    winnow.report_status("enrich", state="done", total=len(todo), i=len(todo), hits=hits)
     tail = f", {profs} with full profiles" if want_profile else ""
     log(f"  descriptions found for {hits}/{len(todo)} (rest blank — obscure or no clean match){tail}")
     return cache
@@ -2137,6 +2141,10 @@ def main(argv=None):
     if args.rescore_only:
         paths = sorted(DATA_DIR.glob("employer-*.json"))
         print(f"re-scoring {len(paths)} scraped companies in data/ …")
+        # A foreground `batch.py --rescore-only` is its own run; a background MCP batch calls
+        # main() in-process after its scrape, and set_run_scope has already tagged that run.
+        if winnow.RUN_SCOPE is None:
+            winnow.report_status("rescore", state="starting", total=len(paths), i=0, new_run=True)
         names = _name_map()
         eid_names = {eid_of(p): names.get(eid_of(p)) for p in paths}
         gen_names = eid_names
@@ -2158,13 +2166,20 @@ def main(argv=None):
         sizes = _size_map()
         industries = _industry_map()
         score_cache = _read_score_cache()
-        rows = [score_one(p, names, descs, hires, score_cache, sizes, industries) for p in paths]
+        winnow.report_status("rescore", state="scoring", total=len(paths), i=0)
+        rows = []
+        for _i, _p in enumerate(paths, 1):
+            rows.append(score_one(_p, names, descs, hires, score_cache, sizes, industries))
+            if _i % 25 == 0 or _i == len(paths):
+                winnow.report_status("rescore", state="scoring", total=len(paths), i=_i)
         SCORE_CACHE.write_text(json.dumps(score_cache))
         rows, cols = write_table(rows, args.sort)
         print_table(rows, cols)
         print(f"\n→ {OUT_CSV} ({len(rows)} companies)")
         if args.html:
             print(f"→ {write_html(rows)} (open in a browser)")
+        winnow.report_status("rescore", state="done", total=len(paths), i=len(paths),
+                             companies=len(rows))
         return 0
 
     cands = load_candidates()
