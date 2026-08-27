@@ -63,11 +63,25 @@ RAW_DIR = Path("data") / "raw"           # raw API responses, persisted before p
 
 STATUS_FILE = Path("var") / "state" / "batch_status.json"
 PHASE_LOG = Path("var") / "state" / "phase_history.json"   # last-completed snapshot per phase
+RUN_PHASE_LOG = Path("var") / "state" / "run_phase_history.json"   # same, for a scrape-only batch
 
 # The pipeline runs in this order; progress.sh uses it to show finished phases as
 # a checklist ("discover done, hiring-check done, now scraping") rather than just
 # whatever the current STATUS_FILE happens to hold.
-PHASES = ("discover", "hiring-check", "scraping")
+PHASES = ("discover", "hiring-check", "scraping", "enrich", "rescore")
+
+# Scope of the CURRENT process's run, stamped onto every report_status write.
+# A background MCP batch (scrape_batch.py) sets this once to "scrape_only" so EVERY phase it
+# triggers — including the hiring-check and enrich/rescore inside --rescore-only — is tagged,
+# not just the scrape loop's own writes. Without it a downstream phase writes an untagged
+# status and progress.sh mistakes a background batch for a foreground pipeline run.
+RUN_SCOPE: str | None = None
+
+
+def set_run_scope(scope: str | None) -> None:
+    """Tag every subsequent report_status write from this process with `scope`."""
+    global RUN_SCOPE
+    RUN_SCOPE = scope
 
 
 def report_status(phase: str, **fields) -> None:
@@ -77,19 +91,30 @@ def report_status(phase: str, **fields) -> None:
     already finished — the two together are what progress.sh renders.
     """
     fields["phase"] = phase
+    fields.setdefault("scope", RUN_SCOPE)   # explicit scope= wins; else the process-wide run scope
+    if fields.get("scope") is None:
+        fields.pop("scope")                 # keep foreground status files byte-identical to before
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     fields["updated"] = now
     # Preserve the run's start time across the phase's updates: 'starting' stamps it,
     # later 'filling'/'scanning' writes carry the same STATUS_FILE's 'started' forward
     # (as long as the phase hasn't changed), so progress.sh can show "batch started HH:MM".
     started = now if fields.get("state") == "starting" else None
-    if started is None and STATUS_FILE.exists():
+    prev = {}
+    if STATUS_FILE.exists():
         try:
             prev = json.loads(STATUS_FILE.read_text())
-            if prev.get("phase") == phase and prev.get("started"):
-                started = prev["started"]
         except (json.JSONDecodeError, OSError):
-            pass
+            prev = {}
+    if started is None and prev.get("phase") == phase and prev.get("started"):
+        started = prev["started"]
+    # run_started spans the WHOLE run, unlike 'started' which resets at each phase boundary.
+    # A multi-phase batch (scrape → hiring-check → enrich → rescore) would otherwise report the
+    # newest phase's age as the batch's age — the "batch started 1m ago" on a 13-minute run.
+    if fields.pop("new_run", False):
+        fields["run_started"] = now                 # first phase of a new run — reset the clock
+    else:
+        fields["run_started"] = prev.get("run_started") or started or now
     fields["started"] = started or now
     STATUS_FILE.parent.mkdir(exist_ok=True)
     STATUS_FILE.write_text(json.dumps(fields, indent=2))
@@ -97,15 +122,20 @@ def report_status(phase: str, **fields) -> None:
     # tick off the ones already finished. A scope="scrape_only" batch (MCP start_scrape) has no
     # such pipeline — writing its 'done' here would leave a stale "scraped this run" count that the
     # NEXT foreground run shows until its own scrape phase overwrites it. Skip the history write.
-    if fields.get("state") in ("done", "STOPPED_RATE_LIMIT") and fields.get("scope") != "scrape_only":
+    if fields.get("state") in ("done", "STOPPED_RATE_LIMIT"):
+        # A scrape-only batch keeps its OWN history file. It still must not touch the shared one
+        # (a stale "scraped this run" would haunt the next foreground panel), but progress.sh
+        # needs some record of the phases this batch already finished — otherwise its own
+        # completed scrape renders as "not run yet this session".
+        log_path = RUN_PHASE_LOG if fields.get("scope") == "scrape_only" else PHASE_LOG
         history = {}
-        if PHASE_LOG.exists():
+        if log_path.exists():
             try:
-                history = json.loads(PHASE_LOG.read_text())
+                history = json.loads(log_path.read_text())
             except (json.JSONDecodeError, OSError):
                 history = {}
         history[phase] = fields
-        PHASE_LOG.write_text(json.dumps(history, indent=2))
+        log_path.write_text(json.dumps(history, indent=2))
 
 
 # --------------------------------------------------------------------------- #

@@ -46,6 +46,11 @@ def _write(manifest: Path, data: dict) -> None:
 def run(manifest: Path) -> None:
     data = json.loads(manifest.read_text())
     companies = data["companies"]           # [{"name","eid","status"}]
+    # Tag EVERY phase this process triggers — the scrape loop below, plus the hiring-check,
+    # enrich and rescore inside the final batch.main(--rescore-only). Without it those
+    # downstream phases write an untagged status and progress.sh reads a background batch as
+    # a foreground pipeline run (stale discover/hiring-check ticks, wrong "scraped this run").
+    winnow.set_run_scope("scrape_only")
     s = winnow.new_session()
     consec_403 = 0
 
@@ -60,7 +65,7 @@ def run(manifest: Path) -> None:
     # shows those two lines as n/a instead of ticks left over from a prior foreground run.
     total = len(companies)
     todo = [c for c in companies if c["status"] in ("pending", "network_error")]
-    batch.status(state="starting", scope="scrape_only",
+    batch.status(state="starting", scope="scrape_only", new_run=True,
                  total=total, done=total - len(todo), scraped_this_run=0)
     scraped_this_run = 0
 
