@@ -41,6 +41,40 @@ def _now() -> str:
 def _write(manifest: Path, data: dict) -> None:
     data["updated"] = _now()
     manifest.write_text(json.dumps(data, indent=2))
+    _mirror_companies(data)
+
+
+def _mirror_companies(data: dict) -> None:
+    """Copy this batch's per-company outcomes into its run ledger entry.
+
+    The manifest holds exactly one batch and is overwritten by the next start_scrape, so the
+    record of WHICH companies a run touched (and whether each scraped, came back too_thin, or
+    failed) dies with it. The ledger keeps it per-run, which is the per-company log the dashboard
+    Runs tab reads.
+    """
+    try:
+        live = json.loads(winnow.STATUS_FILE.read_text())
+    except (json.JSONDecodeError, OSError):
+        return
+    run_id = live.get("run_started")
+    if not run_id:
+        return
+    path = winnow.RUNS_DIR / (run_id.replace(":", "").replace(" ", "-").replace("-", "") + ".json")
+    if not path.exists():
+        return
+    try:
+        run = json.loads(path.read_text())
+        run["companies"] = data.get("companies", [])
+        run["unresolved"] = data.get("unresolved", [])
+        run["skipped_already_scraped"] = data.get("skipped_already_scraped", [])
+        for k in ("pid", "started", "finished", "rescored", "rescore_error", "login_required"):
+            if k in data:
+                run[k] = data[k]
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(run, indent=2))
+        tmp.replace(path)
+    except (json.JSONDecodeError, OSError):
+        pass
 
 
 def run(manifest: Path) -> None:

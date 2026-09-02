@@ -64,6 +64,7 @@ RAW_DIR = Path("data") / "raw"           # raw API responses, persisted before p
 STATUS_FILE = Path("var") / "state" / "batch_status.json"
 PHASE_LOG = Path("var") / "state" / "phase_history.json"   # last-completed snapshot per phase
 RUN_PHASE_LOG = Path("var") / "state" / "run_phase_history.json"   # same, for a scrape-only batch
+RUNS_DIR = Path("var") / "state" / "runs"   # append-only, one file per run — the ledger the UI reads
 
 # The pipeline runs in this order; progress.sh uses it to show finished phases as
 # a checklist ("discover done, hiring-check done, now scraping") rather than just
@@ -136,6 +137,43 @@ def report_status(phase: str, **fields) -> None:
                 history = {}
         history[phase] = fields
         log_path.write_text(json.dumps(history, indent=2))
+    _record_run(fields)
+
+
+def _record_run(fields: dict) -> None:
+    """Append this status write into the run's own ledger file (var/state/runs/<run_started>.json).
+
+    Everything else here is CURRENT state: batch_status.json is overwritten each write, and both
+    history files are keyed by phase, so the next run erases the last one. That is why a batch is
+    undiagnosable an hour later — the evidence is gone. This keeps one file per run, written from
+    the first status onward (not at completion), so a run that CRASHES is still on disk with its
+    last phase intact; a finish-time write would lose exactly the runs worth investigating.
+    """
+    run_id = fields.get("run_started")
+    if not run_id:
+        return
+    path = RUNS_DIR / (run_id.replace(":", "").replace(" ", "-").replace("-", "") + ".json")
+    try:
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        run = {}
+        if path.exists():
+            try:
+                run = json.loads(path.read_text())
+            except (json.JSONDecodeError, OSError):
+                run = {}
+        run.setdefault("run_started", run_id)
+        run.setdefault("scope", fields.get("scope") or "pipeline")
+        run["updated"] = fields.get("updated")
+        run["state"] = fields.get("state")
+        run["phase"] = fields.get("phase")
+        # Per-phase snapshot, so the ledger shows the whole arc of the run, not just its last write.
+        phases = run.setdefault("phases", {})
+        phases[fields["phase"]] = {k: v for k, v in fields.items() if k != "scope"}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(run, indent=2))
+        tmp.replace(path)          # atomic — a reader never sees a half-written ledger
+    except OSError:
+        pass                       # the ledger is observability; never break a batch over it
 
 
 # --------------------------------------------------------------------------- #
