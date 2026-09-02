@@ -120,6 +120,25 @@ def temporal_data(employer_id: str) -> dict | None:
         return None
 
 
+
+def load_runs(limit: int = 50) -> list:
+    """The run ledger, newest first — what the dashboard's Runs tab renders.
+
+    One file per run under var/state/runs/. A run in flight is being written while this reads it;
+    the writer swaps it in atomically, so a torn read isn't possible, but a file can vanish
+    between listing and opening — skip those rather than 500 on a live batch.
+    """
+    d = Path("var") / "state" / "runs"
+    if not d.is_dir():
+        return []
+    out = []
+    for f in sorted(d.glob("*.json"), reverse=True)[:limit]:
+        try:
+            out.append(json.loads(f.read_text()))
+        except (json.JSONDecodeError, OSError):
+            continue
+    return out
+
 class Handler(SimpleHTTPRequestHandler):
     def _send_json(self, obj, status=200):
         body = json.dumps(obj).encode()
@@ -146,6 +165,9 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if parsed.path == "/triage":
             self._send_json(triage_all())
+            return
+        if parsed.path == "/runs.json":
+            self._send_json(load_runs())
             return
         if parsed.path == "/temporal":
             qs = parse_qs(parsed.query)

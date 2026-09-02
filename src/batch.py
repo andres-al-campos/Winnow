@@ -814,6 +814,25 @@ th.on{color:var(--ink);font-weight:500;}
 .hint{font-size:13px;color:var(--mut);}
 .tabs{display:flex;gap:2px;margin:0 0 16px;border-bottom:0.5px solid var(--line);}
 .tab{padding:7px 14px;font-size:13px;color:var(--mut);text-decoration:none;border-bottom:2px solid transparent;margin-bottom:-0.5px;}
+.runs{display:flex;flex-direction:column;gap:10px;}
+.runcard{border:0.5px solid var(--line);border-radius:6px;padding:12px 14px;}
+.runhead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;}
+.badge{font-size:11px;padding:2px 8px;border-radius:10px;text-transform:uppercase;letter-spacing:.04em;}
+.b-running{background:#1f6feb22;color:#4f9dff;} .b-done{background:#2ea04322;color:#3fb950;}
+.b-stalled{background:#d2992222;color:#d29922;} .b-stopped{background:#f8514922;color:#f85149;}
+.b-unknown{background:#8b949e22;color:var(--mut);}
+.recon{font-size:11px;color:var(--mut);border:0.5px dashed var(--line);padding:1px 6px;border-radius:8px;}
+.phases{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 0;}
+.ph{font-size:11.5px;padding:2px 8px;border-radius:4px;background:var(--card,#8b949e11);color:var(--mut);}
+.ph.ok{color:#3fb950;} .ph.cur{color:#4f9dff;font-weight:600;} .ph.off{opacity:.4;}
+.runcard .cur{margin-top:8px;font-size:12.5px;color:#4f9dff;}
+.runcard .err{margin-top:8px;font-size:12.5px;color:#f85149;}
+.runcard details{margin-top:10px;font-size:12.5px;}
+.runcard summary{cursor:pointer;color:var(--mut);}
+table.runco{margin-top:8px;border-collapse:collapse;width:auto;}
+table.runco td{padding:2px 14px 2px 0;font-size:12.5px;border:0;}
+.s-scraped{color:#3fb950;} .s-too_thin{color:var(--mut);} .s-failed,.s-blocked{color:#f85149;}
+.s-network_error{color:#d29922;} .s-pending{color:var(--mut);opacity:.7;}
 .tab:hover{color:var(--ink);}
 .tab.on{color:var(--ink);font-weight:500;border-bottom-color:var(--ink);}
 .metawrap{max-width:900px;}
@@ -1342,7 +1361,7 @@ function render(){ renderTable(); }
 // --- tabs + meta analysis --------------------------------------------------
 function tabBar(active){
   const tab=(id,label)=>`<a class="tab${active===id?' on':''}" href="#${id==='companies'?'':id}">${label}</a>`;
-  return `<div class="tabs">${tab("companies","Companies")}${tab("meta","Meta analysis")}</div>`;
+  return `<div class="tabs">${tab("companies","Companies")}${tab("meta","Meta analysis")}${tab("runs","Runs")}</div>`;
 }
 // Academic = the company is a school/university, not a normal employer. Same rule the meta prose
 // leans on: industry names a college/university/education/school, OR two of its keyword chips are
@@ -2033,12 +2052,113 @@ function renderReviews(eid){
 }
 
 // --- router ----------------------------------------------------------------
+// --- runs -----------------------------------------------------------------
+// This is progress.sh in the browser. Same data, same source: the batch writes JSON to
+// var/state/runs/, this polls it. Needs ./dashboard.sh — over file:// the fetch is blocked
+// and the tab says so rather than rendering an empty list that looks like "no runs".
+let RUN_TIMER=null;
+function stopRunPoll(){ if(RUN_TIMER){ clearInterval(RUN_TIMER); RUN_TIMER=null; } }
+const PHASES=["discover","hiring-check","scraping","enrich","rescore"];
+
+function fmtAge(iso){
+  if(!iso) return "";
+  const t=new Date(iso.replace(" ","T"));
+  if(isNaN(t)) return iso;
+  const s=Math.floor((Date.now()-t.getTime())/1000);
+  if(s<60) return s+"s ago";
+  if(s<3600) return Math.floor(s/60)+"m ago";
+  if(s<86400) return Math.floor(s/3600)+"h ago";
+  return Math.floor(s/86400)+"d ago";
+}
+
+// A run is live if its newest write is recent. The batch is a separate process; it can die
+// without ever writing a terminal state, so "not done" alone would show a crashed run as
+// running forever. STALL mirrors the MCP server's 300s.
+function runState(r){
+  const done=["done","STOPPED_RATE_LIMIT","STOPPED_LOGIN_REQUIRED"].includes(r.state);
+  if(done) return r.state==="done" ? "done" : "stopped";
+  const t=new Date((r.updated||"").replace(" ","T"));
+  if(isNaN(t)) return "unknown";
+  return (Date.now()-t.getTime())/1000 > 300 ? "stalled" : "running";
+}
+
+function renderRuns(){
+  document.getElementById("app").innerHTML=tabBar("runs")+`<div id="runsBody" class="runs"><p class="muted">Loading runs…</p></div>`;
+  loadRuns();
+  stopRunPoll();
+  RUN_TIMER=setInterval(loadRuns, 5000);
+}
+
+async function loadRuns(){
+  const el=document.getElementById("runsBody");
+  if(!el){ stopRunPoll(); return; }
+  let runs=[];
+  try{
+    const res=await fetch("/runs.json",{cache:"no-store"});
+    if(!res.ok) throw new Error(res.status);
+    runs=await res.json();
+  }catch(e){
+    stopRunPoll();
+    el.innerHTML=`<p class="muted">Can't read the run ledger.<br>Open this page via <code>./dashboard.sh</code> (http://localhost:8765) — over <code>file://</code> the browser blocks the fetch.</p>`;
+    return;
+  }
+  if(!runs.length){ el.innerHTML=`<p class="muted">No runs recorded yet. The next batch will appear here.</p>`; return; }
+  const live=runs.some(r=>runState(r)==="running");
+  if(!live) stopRunPoll();
+  el.innerHTML=runs.map(runCard).join("");
+}
+
+function runCard(r){
+  const st=runState(r);
+  const badge={running:"running",done:"done",stalled:"stalled",stopped:"stopped",unknown:"?"}[st];
+  const cos=r.companies||[];
+  const by=cos.reduce((a,c)=>{ a[c.status]=(a[c.status]||0)+1; return a; },{});
+  const counts=Object.entries(by).map(([k,v])=>`${v} ${k}`).join(" · ");
+  // Phase checklist, same five phases progress.sh ticks off.
+  const done=r.phases||{};
+  const chk=PHASES.map(ph=>{
+    const f=done[ph];
+    if(!f) return `<span class="ph off">${ph}</span>`;
+    const cur=f.state!=="done"&&r.phase===ph&&st==="running";
+    return `<span class="ph ${cur?"cur":"ok"}">${cur?"▸":"✓"} ${ph}</span>`;
+  }).join("");
+  const cur=st==="running"&&done[r.phase] ? (()=>{
+    const f=done[r.phase];
+    const bits=[];
+    if(f.company) bits.push(f.company);
+    if(f.i&&f.total) bits.push(`${f.i}/${f.total}`);
+    if(f.scraped_this_run!=null) bits.push(`${f.scraped_this_run} scraped`);
+    return bits.length?`<div class="cur">${r.phase}: ${bits.join(" · ")}</div>`:"";
+  })() : "";
+  const rows=cos.length? `<details><summary>${cos.length} companies${counts?" — "+counts:""}</summary>
+    <table class="runco"><tbody>${cos.map(c=>
+      `<tr><td>${c.name}</td><td class="s-${c.status}">${c.status}</td><td>${c.reviews??""}</td></tr>`).join("")}</tbody></table>
+    ${(r.unresolved||[]).length?`<p class="muted">unresolved: ${r.unresolved.join(", ")}</p>`:""}
+    ${(r.skipped_already_scraped||[]).length?`<p class="muted">already scraped: ${r.skipped_already_scraped.join(", ")}</p>`:""}
+    </details>` : "";
+  return `<div class="runcard">
+    <div class="runhead">
+      <span class="badge b-${st}">${badge}</span>
+      <strong>${r.run_started||"?"}</strong>
+      <span class="muted">${r.scope==="scrape_only"?"MCP batch":"pipeline"}</span>
+      <span class="muted">updated ${fmtAge(r.updated)}</span>
+      ${r.reconstructed?`<span class="recon" title="Assembled after the fact from files that only kept current state — not recorded live.">reconstructed</span>`:""}
+    </div>
+    <div class="phases">${chk}</div>
+    ${cur}
+    ${r.rescore_error?`<div class="err">rescore failed: ${r.rescore_error}</div>`:""}
+    ${r.login_required?`<div class="err">${r.login_required}</div>`:""}
+    ${rows}
+  </div>`;
+}
+
 function route(){
   const h=location.hash;
   const m=h.match(/^#company=(.+)$/);
   if(m) renderDetail(decodeURIComponent(m[1]));
   else if(h==="#meta") renderMeta();
-  else renderTable();
+  else if(h==="#runs") renderRuns();
+  else { stopRunPoll(); renderTable(); }
 }
 window.addEventListener("hashchange", route);
 route();
