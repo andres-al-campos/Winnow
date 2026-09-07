@@ -15,14 +15,110 @@ Usage:
 
 import json
 import sqlite3
+import subprocess
 import sys
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import winnow  # noqa: E402  (path set above)
+
 DB_PATH = Path("var") / "caches" / "reviews.db"
 TRIAGE_DB_PATH = Path("var") / "caches" / "triage.db"
 TRIAGE_FIELDS = {"liked", "disliked", "visited_site", "visited_detail"}
+
+ROOT = Path(__file__).resolve().parent.parent   # for the detached launch; don't inherit CWD
+DASH_SPEC = Path("var") / "state" / "dashboard_batch.json"
+
+# The batch.py flags the dashboard may set. A whitelist because these values become an argv:
+# iterating it (rather than the request body) means an unknown key is dropped, not passed through.
+# --coverage is excluded (a report that would hold the launch lock to print text) and --sort too
+# (a free-form string where a whitelist buys nothing). --html is always appended.
+BATCH_FLAGS = {
+    "rescore_only":   {"flag": "--rescore-only",   "kind": "flag"},
+    "limit":          {"flag": "--limit",          "kind": "int", "lo": 1,  "hi": 2000},
+    "retry":          {"flag": "--retry",          "kind": "int", "lo": 0,  "hi": 10},
+    "thin_floor":     {"flag": "--thin-floor",     "kind": "int", "lo": 20, "hi": 1000},
+    "no_enrich":      {"flag": "--no-enrich",      "kind": "flag"},
+    "no_hiring":      {"flag": "--no-hiring",      "kind": "flag"},
+    "no_hiring_gate": {"flag": "--no-hiring-gate", "kind": "flag"},
+    "profile":        {"flag": "--profile",        "kind": "flag"},
+    "profile_top":    {"flag": "--profile-top",    "kind": "flag"},
+}
+
+# Under --rescore-only, batch.main returns before the scrape path reads any of these, so a value
+# set here would silently do nothing. The UI greys them out; the server drops them, so the argv
+# recorded in the run ledger says what actually ran.
+RESCORE_IGNORES = ("limit", "retry", "thin_floor", "no_hiring_gate", "no_hiring")
+
+
+def build_batch_argv(opts: dict) -> list[str]:
+    """Turn the panel's form values into a batch.py argv. Raises ValueError on a bad value."""
+    rescore = bool(opts.get("rescore_only"))
+    argv = []
+    for key, spec in BATCH_FLAGS.items():
+        if rescore and key in RESCORE_IGNORES:
+            continue
+        v = opts.get(key)
+        if spec["kind"] == "flag":
+            if v:
+                argv.append(spec["flag"])
+            continue
+        if v in (None, "", False):
+            continue
+        n = int(v)                              # ValueError -> 400
+        if not (spec["lo"] <= n <= spec["hi"]):
+            raise ValueError(f"{key} must be between {spec['lo']} and {spec['hi']}")
+        argv += [spec["flag"], str(n)]
+    if "--html" not in argv:
+        argv.append("--html")                   # a run that doesn't refresh the dashboard is a trap
+    return argv
+
+
+def launch_batch(opts: dict) -> dict:
+    """Claim the lock and start a detached batch. Returns a dict; 'error' means it didn't start."""
+    argv = build_batch_argv(opts)               # before the lock, so a bad request doesn't hold it
+
+    held = winnow.lock_holder()
+    if held:
+        return {"error": "A batch is already running.", "holder": held, "status": 409}
+    # The MCP server's scrape manifest is a second, older launcher that predates the lock.
+    try:
+        man = json.loads((Path("var") / "state" / "scrape_batch.json").read_text())
+        if man.get("state") == "running" and winnow.pid_alive(man.get("pid")):
+            return {"error": "An MCP scrape batch is already running.",
+                    "holder": {"source": "mcp",
+                               "started": man.get("started") or man.get("created")},
+                    "status": 409}
+    except (json.JSONDecodeError, OSError):
+        pass
+
+    if not winnow.acquire_lock({"state": "starting", "source": "dashboard",
+                                "created": time.strftime("%Y-%m-%d %H:%M:%S")}):
+        return {"error": "A batch is already running.", "status": 409}
+
+    try:
+        DASH_SPEC.parent.mkdir(parents=True, exist_ok=True)
+        DASH_SPEC.write_text(json.dumps(
+            {"state": "starting", "argv": argv,
+             "created": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=2))
+        logf = open(ROOT / "var" / "logs" / "dashboard_batch.out", "a")
+        proc = subprocess.Popen(
+            ["uv", "run", "python", str(ROOT / "src" / "run_batch.py"),
+             "--spec", str(DASH_SPEC)],
+            cwd=str(ROOT), stdout=logf, stderr=logf,
+            start_new_session=True,             # outlive this request
+        )
+    except OSError as e:
+        winnow.release_lock()                   # nothing started; don't leave the lock held
+        return {"error": f"Couldn't start the batch: {e}", "status": 500}
+
+    winnow.update_lock(pid=proc.pid)            # closes the pid-less window in lock_holder()
+    return {"ok": True, "pid": proc.pid, "argv": argv,
+            "cmd": "batch.py " + " ".join(argv)}
 
 TRIAGE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS triage (
@@ -180,8 +276,40 @@ class Handler(SimpleHTTPRequestHandler):
             return
         super().do_GET()
 
+    def _same_origin(self) -> bool:
+        """Reject cross-site POSTs.
+
+        The server binds loopback with no auth, which was fine while the only write flipped a
+        triage boolean. /batch spends the Glassdoor rate limit and OpenRouter credits, so any page
+        the user happens to visit must not be able to start one. Requests with neither header
+        (curl, scripts) pass — keeping the endpoints scriptable; browsers always send Sec-Fetch-Site.
+        """
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            host = self.headers.get("Host") or ""
+            return origin in (f"http://{host}", f"https://{host}")
+        return self.headers.get("Sec-Fetch-Site") in (None, "same-origin")
+
+    def _json_body(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 64_000:                      # a form payload; nothing legitimate is larger
+            raise ValueError("request body too large")
+        return json.loads(self.rfile.read(length) or b"{}")
+
     def do_POST(self):
         parsed = urlparse(self.path)
+        if not self._same_origin():
+            self._send_json({"error": "cross-origin POST refused"}, status=403)
+            return
+        if parsed.path == "/batch":
+            try:
+                opts = self._json_body()
+                res = launch_batch(opts if isinstance(opts, dict) else {})
+            except (ValueError, json.JSONDecodeError) as e:
+                self._send_json({"error": str(e)}, status=400)
+                return
+            self._send_json(res, status=res.pop("status", 200) if "error" in res else 200)
+            return
         if parsed.path == "/triage":
             length = int(self.headers.get("Content-Length") or 0)
             try:
