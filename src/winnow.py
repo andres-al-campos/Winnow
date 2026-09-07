@@ -260,6 +260,10 @@ def _record_run(fields: dict) -> None:
         run["updated"] = fields.get("updated")
         run["state"] = fields.get("state")
         run["phase"] = fields.get("phase")
+        # argv is a property of the RUN, not of the phase that happened to report it, so hoist
+        # it to the root once. Only dashboard launches set it; a CLI batch leaves it absent.
+        if fields.get("argv"):
+            run.setdefault("argv", fields["argv"])
         # Per-phase snapshot, so the ledger shows the whole arc of the run, not just its last write.
         phases = run.setdefault("phases", {})
         phases[fields["phase"]] = {k: v for k, v in fields.items() if k != "scope"}
