@@ -19,8 +19,10 @@ import argparse
 import gzip
 import html
 import json
+import os
 import random
 import re
+import subprocess
 import sys
 import time
 import unicodedata
@@ -65,6 +67,12 @@ STATUS_FILE = Path("var") / "state" / "batch_status.json"
 PHASE_LOG = Path("var") / "state" / "phase_history.json"   # last-completed snapshot per phase
 RUN_PHASE_LOG = Path("var") / "state" / "run_phase_history.json"   # same, for a scrape-only batch
 RUNS_DIR = Path("var") / "state" / "runs"   # append-only, one file per run — the ledger the UI reads
+BATCH_LOCK = Path("var") / "state" / "batch.lock"   # one scraper at a time, across every launcher
+
+# A lock whose pid isn't recorded yet is treated as live for this long. The launcher can only
+# write the pid AFTER Popen returns, so there is a brief window where the lock exists with no pid;
+# without this grace period a second click in that window would read it as stale and steal it.
+LOCK_PID_GRACE = 60
 
 # The pipeline runs in this order; progress.sh uses it to show finished phases as
 # a checklist ("discover done, hiring-check done, now scraping") rather than just
@@ -83,6 +91,92 @@ def set_run_scope(scope: str | None) -> None:
     """Tag every subsequent report_status write from this process with `scope`."""
     global RUN_SCOPE
     RUN_SCOPE = scope
+
+
+def pid_alive(pid) -> bool:
+    """True if a process with this pid is running.
+
+    A finished-but-unreaped child stays killable as a zombie, so signal 0 alone reports a dead
+    worker as alive — hence the `ps` state check. Lives here rather than in a caller because both
+    the MCP server and the dashboard launcher need the same answer about the same processes.
+    """
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)   # signal 0 = existence check, doesn't touch the process
+    except (OSError, ValueError, TypeError):
+        return False
+    try:
+        st = subprocess.run(["ps", "-o", "stat=", "-p", str(int(pid))],
+                            capture_output=True, text=True, timeout=3).stdout.strip()
+        return not st.startswith("Z")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True            # can't tell — signal 0 said alive, so believe it
+
+
+def _read_lock() -> dict:
+    try:
+        return json.loads(BATCH_LOCK.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def lock_holder() -> dict | None:
+    """The live batch holding the lock, or None if free / the holder is gone.
+
+    Scrapers share one Glassdoor rate-limit budget and one IP. Two at once is how that IP gets
+    blocked, so every launcher — the dashboard, the MCP server — asks this first.
+    """
+    if not BATCH_LOCK.exists():
+        return None
+    info = _read_lock()
+    pid = info.get("pid")
+    if pid:
+        return info if pid_alive(pid) else None
+    # No pid yet: the launcher is between Popen and recording it. Live only inside the grace
+    # window — an older pid-less lock means the launcher died before it could write one.
+    try:
+        age = time.time() - BATCH_LOCK.stat().st_mtime
+    except OSError:
+        return None
+    return info if age < LOCK_PID_GRACE else None
+
+
+def acquire_lock(payload: dict) -> bool:
+    """Claim the batch lock, or return False if another batch holds it.
+
+    O_EXCL create is atomic, so two launches racing (a double-clicked button) are decided by the
+    kernel rather than by a read-then-write check, which both would pass.
+    """
+    BATCH_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):         # one retry, to reclaim a lock left by a dead batch
+        try:
+            fd = os.open(BATCH_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            if lock_holder() is not None:
+                return False   # genuinely held
+            BATCH_LOCK.unlink(missing_ok=True)   # stale — the holder died; reclaim it
+            continue
+        except OSError:
+            return False
+        with os.fdopen(fd, "w") as fh:
+            json.dump(payload, fh)
+        return True
+    return False
+
+
+def update_lock(**fields) -> None:
+    """Merge fields into the held lock — used to record the pid once Popen returns."""
+    info = _read_lock()
+    info.update(fields)
+    try:
+        BATCH_LOCK.write_text(json.dumps(info))
+    except OSError:
+        pass
+
+
+def release_lock() -> None:
+    BATCH_LOCK.unlink(missing_ok=True)
 
 
 def report_status(phase: str, **fields) -> None:
