@@ -833,6 +833,26 @@ table.runco{margin-top:8px;border-collapse:collapse;width:auto;}
 table.runco td{padding:2px 14px 2px 0;font-size:12.5px;border:0;}
 .s-scraped{color:#3fb950;} .s-too_thin{color:var(--mut);} .s-failed,.s-blocked{color:#f85149;}
 .s-network_error{color:#d29922;} .s-pending{color:var(--mut);opacity:.7;}
+
+/* launch panel — reuses .dcols/.dside from the company detail view */
+.lp h3{margin:0 0 4px;font-size:13px;letter-spacing:.03em;text-transform:uppercase;color:var(--mut);}
+.lp .lpnote{font-size:11.5px;color:var(--mut);line-height:1.5;margin:0 0 14px;}
+.lp fieldset{border:0;padding:0;margin:0 0 14px;}
+.lp label{display:flex;align-items:center;gap:7px;font-size:12.5px;margin:5px 0;cursor:pointer;}
+.lp label.off{opacity:.4;cursor:not-allowed;}
+.lp input[type=number]{width:74px;background:transparent;color:var(--ink);border:0.5px solid var(--line);
+  border-radius:4px;padding:3px 6px;font:inherit;font-size:12.5px;}
+.lp input[type=number]:disabled{opacity:.4;}
+.lp .warn{font-size:11px;color:#d29922;margin:-2px 0 6px 21px;line-height:1.45;}
+.lp .argv{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--mut);
+  background:#8b949e11;border-radius:4px;padding:7px 9px;margin:0 0 10px;word-break:break-all;}
+.lp button{width:100%;padding:8px;border-radius:6px;border:0.5px solid var(--line);
+  background:var(--ink);color:var(--bg);font:inherit;font-size:13px;font-weight:600;cursor:pointer;}
+.lp button:disabled{opacity:.45;cursor:default;}
+.lp .lpmsg{font-size:12px;margin-top:9px;line-height:1.5;}
+.lp .lpmsg.bad{color:#f85149;} .lp .lpmsg.good{color:#3fb950;}
+.runcard .argvline{margin-top:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:11.5px;color:var(--mut);word-break:break-all;}
 .tab:hover{color:var(--ink);}
 .tab.on{color:var(--ink);font-weight:500;border-bottom-color:var(--ink);}
 .metawrap{max-width:900px;}
@@ -2056,9 +2076,10 @@ function renderReviews(eid){
 // This is progress.sh in the browser. Same data, same source: the batch writes JSON to
 // var/state/runs/, this polls it. Needs ./dashboard.sh — over file:// the fetch is blocked
 // and the tab says so rather than rendering an empty list that looks like "no runs".
-let RUN_TIMER=null;
+let RUN_TIMER=null, LAUNCH_GRACE_UNTIL=0;
 function stopRunPoll(){ if(RUN_TIMER){ clearInterval(RUN_TIMER); RUN_TIMER=null; } }
 const PHASES=["discover","hiring-check","scraping","enrich","rescore"];
+function phasesFor(r){ return (r.phases&&r.phases.launch) ? ["launch"].concat(PHASES) : PHASES; }
 
 function fmtAge(iso){
   if(!iso) return "";
@@ -2082,11 +2103,116 @@ function runState(r){
   return (Date.now()-t.getTime())/1000 > 300 ? "stalled" : "running";
 }
 
+function startRunPoll(){ if(!RUN_TIMER) RUN_TIMER=setInterval(loadRuns, 5000); }
+
 function renderRuns(){
-  document.getElementById("app").innerHTML=tabBar("runs")+`<div id="runsBody" class="runs"><p class="muted">Loading runs…</p></div>`;
+  document.getElementById("app").innerHTML=tabBar("runs")+`<div class="dcols">
+    <div id="runsBody" class="runs"><p class="muted">Loading runs…</p></div>
+    <div class="dside lp">${launchPanel()}</div></div>`;
+  syncLaunchForm();
   loadRuns();
-  stopRunPoll();
-  RUN_TIMER=setInterval(loadRuns, 5000);
+  startRunPoll();
+}
+
+// The panel mirrors serve.py's BATCH_FLAGS whitelist one-for-one. Discovery filters are
+// deliberately absent: they belong to discover.py, a separate process whose --limit counts
+// keepers rather than candidates, and whose size/industry bands bind at import from
+// ref/filter.json with no CLI override.
+function launchPanel(){
+  return `<h3>Run a batch</h3>
+  <p class="lpnote">Discovery filters run in a separate pass — <code>./overnight.sh</code>
+    or <code>src/discover.py</code>.</p>
+  <fieldset>
+    <label><input type="radio" name="lpmode" value="full" checked onchange="syncLaunchForm()"> Full pipeline</label>
+    <label><input type="radio" name="lpmode" value="rescore" onchange="syncLaunchForm()"> Rescore only</label>
+  </fieldset>
+  <fieldset id="lpnums">
+    <label><input type="number" id="lp_limit" min="1" max="2000" placeholder="all" oninput="syncLaunchForm()"> companies (--limit)</label>
+    <label><input type="number" id="lp_retry" min="0" max="10" value="3" oninput="syncLaunchForm()"> retries (--retry)</label>
+    <label><input type="number" id="lp_thin" min="20" max="1000" value="120" oninput="syncLaunchForm()"> thin floor (--thin-floor)</label>
+  </fieldset>
+  <fieldset>
+    <label><input type="checkbox" id="lp_no_enrich" onchange="syncLaunchForm()"> Skip enrich</label>
+    <label><input type="checkbox" id="lp_no_hiring" onchange="syncLaunchForm()"> Skip hiring check</label>
+    <label id="lp_l_gate"><input type="checkbox" id="lp_no_hiring_gate" onchange="syncLaunchForm()"> No hiring gate</label>
+    <div class="warn" id="lp_w_gate" hidden>The hiring gate normally skips ~91% of candidates. Without it this scrapes the whole pool.</div>
+    <label><input type="checkbox" id="lp_profile" onchange="syncLaunchForm()"> Profile companies</label>
+    <label><input type="checkbox" id="lp_profile_top" onchange="syncLaunchForm()"> Profile top only</label>
+    <div class="warn" id="lp_w_prof" hidden>Spends OpenRouter credits — one LLM profile per company missing one.</div>
+  </fieldset>
+  <div class="argv" id="lp_argv"></div>
+  <button id="lp_go" onclick="launchBatch()">Start batch</button>
+  <div class="lpmsg" id="lp_msg"></div>`;
+}
+
+// batch.main() returns at the rescore branch before the scrape path ever reads --limit,
+// --retry, --thin-floor or --no-hiring-gate. Greying them out is the honest version of that:
+// a typed value that silently does nothing is worse than a disabled box.
+const LP_SCRAPE_ONLY=["lp_limit","lp_retry","lp_thin","lp_no_hiring_gate","lp_no_hiring","lp_no_enrich"];
+function lpOpts(){
+  const rescore=document.querySelector("input[name=lpmode]:checked").value==="rescore";
+  const o={};
+  if(rescore) o.rescore_only=true;
+  const num=(id,key)=>{ const v=document.getElementById(id).value.trim();
+                        if(v!=="") o[key]=parseInt(v,10); };
+  if(!rescore){
+    num("lp_limit","limit"); num("lp_retry","retry"); num("lp_thin","thin_floor");
+    for(const [id,key] of [["lp_no_enrich","no_enrich"],["lp_no_hiring","no_hiring"],
+                           ["lp_no_hiring_gate","no_hiring_gate"]])
+      if(document.getElementById(id).checked) o[key]=true;
+  }
+  for(const [id,key] of [["lp_profile","profile"],["lp_profile_top","profile_top"]])
+    if(document.getElementById(id).checked) o[key]=true;
+  return o;
+}
+
+function syncLaunchForm(){
+  const rescore=document.querySelector("input[name=lpmode]:checked").value==="rescore";
+  for(const id of LP_SCRAPE_ONLY){
+    const inp=document.getElementById(id);
+    inp.disabled=rescore;
+    inp.closest("label").classList.toggle("off", rescore);
+  }
+  document.getElementById("lp_w_gate").hidden =
+    rescore || !document.getElementById("lp_no_hiring_gate").checked;
+  document.getElementById("lp_w_prof").hidden =
+    !(document.getElementById("lp_profile").checked || document.getElementById("lp_profile_top").checked);
+  // Live preview of the exact argv, so the precedence story needs no prose.
+  const o=lpOpts(), a=[];
+  if(o.rescore_only) a.push("--rescore-only");
+  if(o.limit!=null) a.push("--limit",o.limit);
+  if(o.retry!=null) a.push("--retry",o.retry);
+  if(o.thin_floor!=null) a.push("--thin-floor",o.thin_floor);
+  for(const [k,f] of [["no_enrich","--no-enrich"],["no_hiring","--no-hiring"],
+                      ["no_hiring_gate","--no-hiring-gate"],["profile","--profile"],
+                      ["profile_top","--profile-top"]]) if(o[k]) a.push(f);
+  a.push("--html");
+  document.getElementById("lp_argv").textContent="batch.py "+a.join(" ");
+}
+
+async function launchBatch(){
+  const btn=document.getElementById("lp_go"), msg=document.getElementById("lp_msg");
+  btn.disabled=true; msg.className="lpmsg"; msg.textContent="Starting…";
+  try{
+    const res=await fetch("/batch",{method:"POST",headers:{"Content-Type":"application/json"},
+                                   body:JSON.stringify(lpOpts())});
+    const body=await res.json().catch(()=>({}));
+    if(!res.ok){
+      msg.className="lpmsg bad";
+      msg.textContent=(body.error||("HTTP "+res.status))+(body.fix?" "+body.fix:"");
+    }else{
+      msg.className="lpmsg good";
+      // ~3s of `uv run` and imports before the worker writes its first status, so the run
+      // won't be in the list on the very next poll.
+      msg.textContent="Started. It'll appear on the left within a few seconds.";
+      LAUNCH_GRACE_UNTIL=Date.now()+30000;
+      loadRuns(); startRunPoll();
+    }
+  }catch(e){
+    msg.className="lpmsg bad";
+    msg.textContent="Couldn't reach the server. Is ./dashboard.sh running?";
+  }
+  btn.disabled=false;
 }
 
 async function loadRuns(){
@@ -2103,9 +2229,13 @@ async function loadRuns(){
     return;
   }
   if(!runs.length){ el.innerHTML=`<p class="muted">No runs recorded yet. The next batch will appear here.</p>`; return; }
-  const live=runs.some(r=>runState(r)==="running");
-  if(!live) stopRunPoll();
   el.innerHTML=runs.map(runCard).join("");
+  // Keep polling while something is live — and for a grace period after a launch, because a
+  // just-started run takes a few seconds to write its first status and a short one can be DONE
+  // before the first poll. Stopping on "nothing live" alone would freeze the list right as the
+  // run we just started was about to appear.
+  const live=runs.some(r=>runState(r)==="running");
+  if(!live && Date.now() > LAUNCH_GRACE_UNTIL) stopRunPoll();
 }
 
 function runCard(r){
@@ -2116,7 +2246,7 @@ function runCard(r){
   const counts=Object.entries(by).map(([k,v])=>`${v} ${k}`).join(" · ");
   // Phase checklist, same five phases progress.sh ticks off.
   const done=r.phases||{};
-  const chk=PHASES.map(ph=>{
+  const chk=phasesFor(r).map(ph=>{
     const f=done[ph];
     if(!f) return `<span class="ph off">${ph}</span>`;
     const cur=f.state!=="done"&&r.phase===ph&&st==="running";
@@ -2145,6 +2275,7 @@ function runCard(r){
       ${r.reconstructed?`<span class="recon" title="Assembled after the fact from files that only kept current state — not recorded live.">reconstructed</span>`:""}
     </div>
     <div class="phases">${chk}</div>
+    ${r.argv?`<div class="argvline">batch.py ${r.argv}</div>`:""}
     ${cur}
     ${r.rescore_error?`<div class="err">rescore failed: ${r.rescore_error}</div>`:""}
     ${r.login_required?`<div class="err">${r.login_required}</div>`:""}
