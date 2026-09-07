@@ -67,22 +67,13 @@ def _num(v):
 
 def _pid_alive(pid) -> bool:
     """True if a process with this pid is running. A stale 'running' manifest whose worker
-    died must not block new scrapes, so start_scrape checks this before refusing."""
-    if not pid:
-        return False
-    try:
-        import os, subprocess
-        os.kill(int(pid), 0)   # signal 0 = existence check, doesn't touch the process
-    except (OSError, ValueError, TypeError):
-        return False
-    # A finished-but-unreaped child stays killable as a zombie, so signal 0 alone reports a
-    # dead worker as alive. Check the process state and treat Z as gone.
-    try:
-        st = subprocess.run(["ps", "-o", "stat=", "-p", str(int(pid))],
-                            capture_output=True, text=True, timeout=3).stdout.strip()
-        return not st.startswith("Z")
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return True   # can't tell — signal 0 said alive, so believe it
+    died must not block new scrapes, so start_scrape checks this before refusing.
+
+    The implementation (including the zombie check) lives in winnow so the dashboard launcher
+    and this server agree about the same processes.
+    """
+    import winnow
+    return winnow.pid_alive(pid)
 
 
 def _resolve_names(names: list[str]) -> tuple[list[tuple[str, int, str]], list[str]]:
@@ -549,6 +540,16 @@ def start_scrape(names: list[str]) -> dict:
     # Refuse to stack batches — one detached worker at a time keeps the rate-limit budget sane.
     # But a crashed/killed worker leaves a stale "running" manifest; check the PID is actually
     # alive before blocking, or a dead batch would lock out every future scrape.
+    # A dashboard-launched batch holds the shared lock. Both scrape Glassdoor on one IP and one
+    # rate-limit budget, so they must not overlap — the dashboard checks this manifest for the
+    # same reason.
+    import winnow
+    held = winnow.lock_holder()
+    if held:
+        return {"error": "A batch launched from the dashboard is already running.",
+                "fix": "Wait for it to finish (the dashboard's Runs tab shows its progress), "
+                       "then start this scrape again.",
+                "running_since": held.get("created")}
     if SCRAPE_MANIFEST.exists():
         try:
             prev = json.loads(SCRAPE_MANIFEST.read_text())
