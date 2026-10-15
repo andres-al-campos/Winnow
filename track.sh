@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Daily watchlist tracking pass — folds each watchlist company's current open roles into the
 # interval store. Safe to run repeatedly; a zero-success run is a no-op (see track.py).
-# Meant to be driven by launchd (see scripts/com.winnow.track.plist) but runs fine by hand.
+# Meant to be driven by launchd (see scripts/local.winnow.track.plist.template) but runs fine by hand.
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1          # repo root, regardless of caller CWD
 mkdir -p var/logs

@@ -9,7 +9,7 @@ __pycache__/
 data/
 var/
 winnow.html
-launchd/com.winnow.track.plist
+launchd/local.winnow.track.plist
 
 # Research notes. The write-ups publish — the README cites VERIFY.md as the
 # evidence for what each endpoint probe actually proved. Generated artifacts

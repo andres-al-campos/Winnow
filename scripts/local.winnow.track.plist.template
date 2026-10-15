@@ -4,14 +4,14 @@
 
   This is a TEMPLATE. Install it with scripts/install-tracker.sh, which substitutes
   __REPO__ with this repo's absolute path and copies the result to
-  ~/Library/LaunchAgents/com.winnow.track.plist (per-machine, not committed).
+  ~/Library/LaunchAgents/local.winnow.track.plist (per-machine, not committed).
 
   Fires daily at 09:07 local. Change StartCalendarInterval to reschedule.
 -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.winnow.track</string>
+    <string>local.winnow.track</string>
 
     <key>ProgramArguments</key>
     <array>

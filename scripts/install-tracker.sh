@@ -6,7 +6,7 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"     # repo root (this script lives in scripts/)
-LABEL="com.winnow.track"
+LABEL="local.winnow.track"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 TEMPLATE="$REPO/scripts/$LABEL.plist.template"
 
