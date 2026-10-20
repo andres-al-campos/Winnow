@@ -1158,7 +1158,7 @@ function profileHtml(r){
     const conf=p.confidence==="low"
       ? `<div class="pconf low">low confidence — thin sources; verify${(p.sources&&p.sources.length)?" ("+p.sources.map(esc).join(", ")+")":""}</div>`
       : (p.sources&&p.sources.length)?`<div class="pconf">sources: ${p.sources.map(esc).join(", ")}</div>`:"";
-    return `<div class="profile">${sec("What they do",p.what)}${sec("Mission",p.mission)}${sec("Culture (stated)",p.culture)}${conf}</div>`;
+    return `<div class="profile">${sec("What they do",p.what)}${sec("Mission",p.mission)}${sec("Culture",p.culture)}${conf}</div>`;
   }
   return r.description?`<div class="desc">${esc(r.description)}</div>`:"";
 }
