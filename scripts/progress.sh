@@ -2,13 +2,13 @@
 # Watch the running Winnow batch. Reads the heartbeat files the batch writes
 # (batch_status.json + batch_progress.log) and reprints every few seconds.
 #
-#   ./progress.sh          # live auto-refreshing 3-phase summary panel (default; works in every phase)
-#   ./progress.sh log      # follow the raw phase-2 scrape log (tail -f) — only has output during scraping
-#   ./progress.sh once     # print current state once and exit
+#   scripts/progress.sh          # live auto-refreshing 3-phase summary panel (default; works in every phase)
+#   scripts/progress.sh log      # follow the raw phase-2 scrape log (tail -f) — only has output during scraping
+#   scripts/progress.sh once     # print current state once and exit
 #
 # Stopping the watcher never stops the batch — they're separate processes.
 
-cd "$(dirname "$0")" || exit 1   # run from the repo root regardless of CWD
+cd "$(dirname "$0")/.." || exit 1   # run from the repo root regardless of CWD
 
 STATUS=var/state/batch_status.json
 HISTORY=var/state/phase_history.json
@@ -205,7 +205,7 @@ case "${1:-watch}" in
       # already exited; there's nothing left to update, so idling would just spin.
       if [ -z "$no_exit" ] && printf '%s' "$out" | grep -q '^__WINNOW_DONE__$'; then
         echo
-        echo "watcher exiting (run complete). Re-run ./progress.sh once to re-check, or watch --no-exit to idle."
+        echo "watcher exiting (run complete). Re-run scripts/progress.sh once to re-check, or watch --no-exit to idle."
         break
       fi
       sleep 5

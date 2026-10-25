@@ -10,7 +10,7 @@ it, so an agent can kick off a large scrape and walk away. Progress lands in thr
 rest of the pipeline already understands:
 
   var/state/scrape_batch.json   — this batch's manifest + per-company outcome (the thing to read)
-  var/state/batch_status.json   — the live phase status ./progress.sh renders (scope="scrape_only")
+  var/state/batch_status.json   — the live phase status scripts/progress.sh renders (scope="scrape_only")
   var/logs/batch_progress.log   — winnow's shared heartbeat (tail -f to watch)
 
 Every company writes to data/reviews/ the moment it completes, so a crash, ban, or kill loses
@@ -92,7 +92,7 @@ def run(manifest: Path) -> None:
     data["started"] = _now()
     _write(manifest, data)
 
-    # Mirror progress into batch_status.json (the file progress.sh watches), so `./progress.sh
+    # Mirror progress into batch_status.json (the file progress.sh watches), so `scripts/progress.sh
     # watch` renders a background MCP scrape exactly like a foreground batch.py run. batch.status
     # writes the "scraping" phase; winnow.collect fills page/collected/expected under it per page.
     # scope="scrape_only" tells progress.sh this batch has no discover/hiring-check upstream, so it

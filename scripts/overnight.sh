@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Overnight run: discover a big batch of new keepers, then gate+scrape everything unscraped.
 # Phase 2 only spends a review scrape on companies the cheap hiring gate says are hiring a core role.
-# Redirect to var/logs/ if backgrounding, e.g.: ./overnight.sh > var/logs/overnight.log 2>&1 &
+# Redirect to var/logs/ if backgrounding, e.g.: scripts/overnight.sh > var/logs/overnight.log 2>&1 &
 set -uo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 mkdir -p var/logs
 
 # Line-buffer Python stdout so the log streams live when redirected to a file (nohup/background),

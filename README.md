@@ -112,11 +112,11 @@ uv run python src/batch.py --sort leaver_gap         # rank by the trust signal,
 - **`winnow.html`** — a self-contained dashboard (ranked list, per-company drill-down panel, and a
   full insights page per company with its review browser). Scores are baked in as JSON; it never
   calls Glassdoor. The review browser fetches `data/reviews/employer-*.json` on demand, so open it
-  via `./dashboard.sh` rather than double-clicking the file — browsers block `fetch()` over `file://`.
+  via `scripts/dashboard.sh` rather than double-clicking the file — browsers block `fetch()` over `file://`.
 
 ```bash
-./dashboard.sh         # serve + open winnow.html (plug and play)
-./dashboard.sh stop    # stop the local server
+scripts/dashboard.sh         # serve + open winnow.html (plug and play)
+scripts/dashboard.sh stop    # stop the local server
 ```
 
 A thin company (below the review floor) is detected on page 1 and skipped after a single request,
@@ -131,9 +131,9 @@ turns that into a live view — so you can tell *working* from *waiting on the r
 at a glance:
 
 ```bash
-./progress.sh          # follow the raw feed (tail -f)
-./progress.sh watch    # auto-refreshing summary panel
-./progress.sh once     # one snapshot
+scripts/progress.sh          # follow the raw feed (tail -f)
+scripts/progress.sh watch    # auto-refreshing summary panel
+scripts/progress.sh once     # one snapshot
 ```
 
 ### 3. Score one company — `winnow.py` → `analyze.py`
@@ -266,8 +266,8 @@ Add to Claude Desktop's `claude_desktop_config.json`:
 | `tests/` | Scoring-core tests — `uv run pytest` (natural vs. faked distributions, no network) |
 | `src/discover.py` | Walk the directory, gate to the filter → `var/ledgers/candidates.json` |
 | `src/batch.py` | Scrape + score the pool → `var/state/batch.csv` + `winnow.html` |
-| `dashboard.sh` | Serve + open `winnow.html` (needed for the lazy-loaded review browser) |
-| `progress.sh` | Live view of a running batch (working / waiting / dead) |
+| `scripts/dashboard.sh` | Serve + open `winnow.html` (needed for the lazy-loaded review browser) |
+| `scripts/progress.sh` | Live view of a running batch (working / waiting / dead) |
 | `src/enrich.py` | Keyless company descriptions (website + Wikipedia chain) |
 | `src/track.py`, `src/diff.py` | Hiring-velocity collection + analysis (secondary) |
 | `scripts/install-tracker.sh` | Install the daily tracker as a launchd agent |

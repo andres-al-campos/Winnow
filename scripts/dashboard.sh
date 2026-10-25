@@ -4,10 +4,10 @@
 # Also answers /search for the reviews widget's search bar (src/serve.py, FTS5
 # over var/reviews.db — run `uv run python src/index_reviews.py` to build it).
 #
-#   ./dashboard.sh             # start the server (if not already running) and open it
-#   ./dashboard.sh stop        # kill the server
+#   scripts/dashboard.sh             # start the server (if not already running) and open it
+#   scripts/dashboard.sh stop        # kill the server
 
-cd "$(dirname "$0")" || exit 1   # run from the repo root regardless of CWD
+cd "$(dirname "$0")/.." || exit 1   # run from the repo root regardless of CWD
 
 PORT=8765
 PIDFILE=var/state/dashboard.pid
