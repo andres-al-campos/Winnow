@@ -7,6 +7,8 @@ review pushes. Winnow treats the average as necessary but not sufficient. It fee
 companies, scores each on whether its review distribution looks **organically produced**, and lets
 the genuine outlier fall out: high average *and* a trustworthy statistical signature.
 
+![Winnow ranking companies on sample data by whether their reviews look organic](docs/demo.webp)
+
 The name is the thesis. You don't pre-curate; you sift the whole pile.
 
 The fakeness math is ported from [Momus](https://github.com/andres-al-campos/Momus) (a Google-Maps
