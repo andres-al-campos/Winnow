@@ -36,3 +36,7 @@ refill_time.log
 probe_forward.log
 probe_slow.log
 probe_refill.log
+
+# Process, not product: mockups and per-quest plans stay on disk, off the remote
+designs/
+plans/
