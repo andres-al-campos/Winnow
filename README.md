@@ -21,64 +21,59 @@ probe proved.
 
 > **Legal.** Winnow reads Glassdoor's undocumented internal API, which is against Glassdoor's Terms
 > of Service. It's published as a technical write-up of a data-collection and scoring approach, not
-> as a service to run. This repository carries no license, so all rights are reserved — it's here to
-> read, not to reuse or deploy. No affiliation with or endorsement by Glassdoor.
+> as a service to run. The code is licensed under [AGPL-3.0](LICENSE); that license covers the code,
+> not permission to use Glassdoor's API. No affiliation with or endorsement by Glassdoor.
+>
+> The repository holds no scraped data: reviews, scores and the dashboard are written to gitignored
+> paths, and the demo above runs on invented companies.
 
 ## Setup
 
-```bash
-uv venv
-```
-
-`uv run` (used throughout below) installs dependencies from `pyproject.toml`/`uv.lock` automatically —
-no separate install step. The scripts import each other as plain sibling modules in `src/`, not as
+Install [uv](https://github.com/astral-sh/uv). `uv run` (used throughout below) creates the
+environment and installs dependencies from `pyproject.toml`/`uv.lock` on first use, so there's no
+separate install step. Keys for the optional sources (Adzuna, People Data Labs, OpenRouter) go in
+the macOS Keychain; [`.env.example`](.env.example) lists each one and how to store it. The scripts import each other as plain sibling modules in `src/`, not as
 an installed package.
 
 ## The pipeline
 
 ```
-   ┌─────────────────────────────────────────────────────────────────────┐
-   │  ref/filter.json — the spine, what a candidate IS                   │
-   │  size band · US tz · rating floor · roles · review floor · depth    │
-   ## The pipeline
+┌─────────────────────────────────────────────────────────────────────┐
+│  ref/filter.json — the spine, what a candidate IS                   │
+│  size band · US tz · rating floor · roles · review floor · depth    │
+│  omega: {surplus_warmth: 0.60, perk_only_pct: -0.20,                │
+│          negpos_ratio: 0.20, avg_floor: 3.7, terse_pctl: 10,       │
+│          terse_dock: 0.5, invert_ratio: 1.0, invert_dock: 0.5}     │
+└─────────────┬──────────────────────────────────┬────────────────────┘
+   "what to look for"                     "who to keep + how deep"
+              │                                   │
+              ▼                                   ▼
+discover.py  ───▶  candidates.json  ───▶  batch.py  ───▶  batch.csv + winnow.html
+harvest employer   the pool               ① hiring gate    ranked table
+ids off postings,                            (1 req; no core role → skip scrape)
+gate size/tz/                                ② scrape  winnow.py  (~63s, newest
+rating in code                               first; <120 reviews → skip on pg 1)
+                                          ③ analyze  analyze.py  (0 network;
+                                             floors + fakeness signature;
+                                             stamps analyzed_at)
+```
 
-   ```
-      ┌─────────────────────────────────────────────────────────────────────┐
-      │  ref/filter.json — the spine, what a candidate IS                   │
-      │  size band · US tz · rating floor · roles · review floor · depth    │
-      │  omega: {surplus_warmth: 0.60, perk_only_pct: -0.20,                │
-      │          negpos_ratio: 0.20, avg_floor: 3.8, terse_pctl: 10,       │
-      │          terse_dock: 0.5, invert_ratio: 1.0, invert_dock: 0.5}     │
-      └─────────────┬──────────────────────────────────┬────────────────────┘
-         "what to look for"                     "who to keep + how deep"
-                    │                                   │
-                    ▼                                   ▼
-      discover.py  ───▶  candidates.json  ───▶  batch.py  ───▶  batch.csv + winnow.html
-      harvest employer   the pool               ① hiring gate    ranked table
-      ids off postings,                            (1 req; no core role → skip scrape)
-      gate size/tz/                                ② scrape  winnow.py  (~63s, newest
-      rating in code                               first; <120 reviews → skip on pg 1)
-                                                ③ analyze  analyze.py  (0 network;
-                                                   floors + fakeness signature;
-                                                   stamps analyzed_at)
-   ```
+Scraped reviews go to `data/`, runtime files (candidate pool, caches, logs) to `var/`, and the
+dashboard to `winnow.html` at the root. All three are gitignored and rebuilt by a re-scrape.
 
-   Generated/runtime files (candidate pool, caches, the dashboard, logs) live under `var/` —
-   gitignored, rebuildable from `data/reviews/` + a re-scrape. Source stays at the repo root.
+The filter that defines a candidate lives in one file, [`ref/filter.json`](ref/filter.json):
+edit that, not the code. It's the single source of truth for both discovery (what to look for) and
+analysis (review floor, scrape depth, Ω weights).
 
-   The filter that defines a candidate lives in one file, [`ref/filter.json`](ref/filter.json) —
-   edit that, not the code. It's the single source of truth for both discovery (what to look for) and
-   analysis (review floor, scrape depth, Ω weights).
+**One command, whole pipeline.** `--then-analyze` chains discovery straight into the scrape+analyze
+pass, so a single run goes from the filter to the explorable dashboard: one input (the filter), one
+output (`winnow.html`):
 
-   **One command, whole pipeline.** `--then-analyze` chains discovery straight into the scrape+analyze
-   pass, so a single run goes from the filter to the explorable dashboard — one input (the filter), one
-   output (`winnow.html`):
+```bash
+uv run python src/discover.py --graph --limit 60 --then-analyze   # filter → candidates → analysis
+```
 
-   ```bash
-   uv run python src/discover.py --graph --limit 60 --then-analyze   # filter → candidates → analysis
-   ```
-
-   The steps below are the same pipeline run piecewise (useful for re-scoring or a scrape-only pass).
+The steps below are the same pipeline run piecewise (useful for re-scoring or a scrape-only pass).
 
 ### 1. Discover — `discover.py`
 
@@ -258,25 +253,26 @@ Add to Claude Desktop's `claude_desktop_config.json`:
 
 | Path | Role |
 | --- | --- |
-| `src/` | All source — every command below runs as `uv run python src/<name>.py` |
+| `src/` | All source; every command above runs as `uv run python src/<name>.py` |
 | `src/mcp_server.py` | MCP server exposing the pipeline as cost-grouped tools |
 | `src/scrape_batch.py` | Detached background worker for `start_scrape` — scrapes an explicit name list, then rescores |
 | `src/winnow.py` | Reviews collector + shared session/decoding helpers |
 | `src/analyze.py` | The fakeness-detection engine (six axes, zero network) |
-| `tests/` | Scoring-core tests — `uv run pytest` (natural vs. faked distributions, no network) |
 | `src/discover.py` | Walk the directory, gate to the filter → `var/ledgers/candidates.json` |
 | `src/batch.py` | Scrape + score the pool → `var/state/batch.csv` + `winnow.html` |
 | `scripts/dashboard.sh` | Serve + open `winnow.html` (needed for the lazy-loaded review browser) |
 | `scripts/progress.sh` | Live view of a running batch (working / waiting / dead) |
 | `src/enrich.py` | Keyless company descriptions (website + Wikipedia chain) |
 | `src/track.py`, `src/diff.py` | Hiring-velocity collection + analysis (secondary) |
+| `track.sh` | The daily tracking pass that launchd runs |
 | `scripts/install-tracker.sh` | Install the daily tracker as a launchd agent |
 | `launchd/` | The generated, machine-specific plist (gitignored); template + installer live in `scripts/` |
-| `data/` | `reviews/` (scraped, parsed) + `raw/` (pre-parse API responses) + `analysis/` (scored output) + `postings/` (job-posting history store) — all gitignored |
-| `var/` | Generated/runtime files — candidate pool, caches, dashboard, heartbeat, logs (gitignored) |
-| `ref/` | `filter.json` (the candidate definition) + `industries.json` |
+| `tests/` | Scoring-core tests: `uv run pytest` (natural vs. faked distributions, no network) |
+| `data/` | `reviews/` (scraped, parsed) + `raw/` (pre-parse API responses) + `postings/` (job-posting history store), all gitignored |
+| `var/` | Generated/runtime files: candidate pool, scored output (`caches/analysis/`), heartbeat, logs (gitignored) |
+| `ref/` | `filter.json` (the candidate definition), `industries.json`, `exclude_companies.json` (staffing agencies dropped at gather time) |
 | `scripts/` | Standalone tools: tracker installer + plist template, and throwaway endpoint-shape probes (`probe*.py`) |
-| `docs/` | `SPEC.md` (original spec), `VERIFY.md` (live-confirmed truth), `QUESTIONS.md` |
+| `docs/` | `FINDINGS.md` (what the scoring found), `RESEARCH_LOG.md` (how it got there), `SPEC.md` (original spec), `VERIFY.md` (live-confirmed truth), `QUESTIONS.md` |
 
 `docs/SPEC.md` is the original specification; `docs/VERIFY.md` records what's been confirmed against
 live data — trust it over the spec where they differ.
