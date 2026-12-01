@@ -1076,7 +1076,7 @@ function showTriageWarning(){
   const d=document.createElement("div");
   d.id="triageWarn"; d.className="triagewarn";
   d.innerHTML="⚠ likes/dislikes aren't being saved — this page isn't talking to the backend. "+
-    "Open it via <code>scripts/dashboard.sh</code> (not a plain file or <code>python -m http.server</code>) and reload.";
+    "Open it via <code>./build.sh</code> (not a plain file or <code>python -m http.server</code>) and reload.";
   document.body.prepend(d);
 }
 async function loadTriage(){
@@ -1903,7 +1903,7 @@ async function loadReviews(r){
     searchTerm=""; searchMatchIds=null; dateFilter=null;
     renderReviews(r.eid);
   }catch(e){
-    document.getElementById("reviewsBox").innerHTML='<div class="empty">Couldn\\'t load reviews (served over file://? run dashboard.sh instead).</div>';
+    document.getElementById("reviewsBox").innerHTML='<div class="empty">Couldn\\'t load reviews (served over file://? run ./build.sh instead).</div>';
   }
 }
 async function loadTemporal(eid){
@@ -2074,7 +2074,7 @@ function renderReviews(eid){
 // --- router ----------------------------------------------------------------
 // --- runs -----------------------------------------------------------------
 // This is progress.sh in the browser. Same data, same source: the batch writes JSON to
-// var/state/runs/, this polls it. Needs scripts/dashboard.sh — over file:// the fetch is blocked
+// var/state/runs/, this polls it. Needs ./build.sh — over file:// the fetch is blocked
 // and the tab says so rather than rendering an empty list that looks like "no runs".
 let RUN_TIMER=null, LAUNCH_GRACE_UNTIL=0;
 function stopRunPoll(){ if(RUN_TIMER){ clearInterval(RUN_TIMER); RUN_TIMER=null; } }
@@ -2210,7 +2210,7 @@ async function launchBatch(){
     }
   }catch(e){
     msg.className="lpmsg bad";
-    msg.textContent="Couldn't reach the server. Is scripts/dashboard.sh running?";
+    msg.textContent="Couldn't reach the server. Is ./build.sh running?";
   }
   btn.disabled=false;
 }
@@ -2225,7 +2225,7 @@ async function loadRuns(){
     runs=await res.json();
   }catch(e){
     stopRunPoll();
-    el.innerHTML=`<p class="muted">Can't read the run ledger.<br>Open this page via <code>scripts/dashboard.sh</code> (http://localhost:8765) — over <code>file://</code> the browser blocks the fetch.</p>`;
+    el.innerHTML=`<p class="muted">Can't read the run ledger.<br>Open this page via <code>./build.sh</code> (http://localhost:8765) — over <code>file://</code> the browser blocks the fetch.</p>`;
     return;
   }
   if(!runs.length){ el.innerHTML=`<p class="muted">No runs recorded yet. The next batch will appear here.</p>`; return; }

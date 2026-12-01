@@ -324,7 +324,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, fmt, *args):
-        pass  # dashboard.sh backgrounds this process; keep stdout quiet
+        pass  # build.sh backgrounds this process; keep stdout quiet
 
 
 if __name__ == "__main__":
