@@ -11,10 +11,9 @@ var/
 winnow.html
 launchd/local.winnow.track.plist
 
-# Research notes. The write-ups publish — the README cites VERIFY.md as the
-# evidence for what each endpoint probe actually proved. Generated artifacts
-# (the rendered essay, working spec drafts) stay out.
-docs/perk_paradox.html
+# Research notes: the tool is public, the process that found it isn't. They stay on disk.
+docs/*.md
+docs/*.html
 docs/specs/
 
 # One-off analysis scripts + archived residue — experiments that steered

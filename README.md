@@ -16,8 +16,7 @@ review analyzer) and extended with signals only Glassdoor exposes — ex-employe
 current-employee sentiment, sub-rating coherence, and a rating trajectory over time.
 
 Every endpoint is verified against live responses before it's trusted — Glassdoor's BFF is
-undocumented and adversarially maintained. See [`docs/VERIFY.md`](docs/VERIFY.md) for what each
-probe proved.
+undocumented and adversarially maintained. The probes that check them are in `scripts/probe*.py`.
 
 > **Legal.** Winnow reads Glassdoor's undocumented internal API, which is against Glassdoor's Terms
 > of Service. It's published as a technical write-up of a data-collection and scoring approach, not
@@ -107,11 +106,11 @@ uv run python src/batch.py --sort leaver_gap         # rank by the trust signal,
 - **`winnow.html`** — a self-contained dashboard (ranked list, per-company drill-down panel, and a
   full insights page per company with its review browser). Scores are baked in as JSON; it never
   calls Glassdoor. The review browser fetches `data/reviews/employer-*.json` on demand, so open it
-  via `scripts/dashboard.sh` rather than double-clicking the file — browsers block `fetch()` over `file://`.
+  via `./build.sh` rather than double-clicking the file — browsers block `fetch()` over `file://`.
 
 ```bash
-scripts/dashboard.sh         # serve + open winnow.html (plug and play)
-scripts/dashboard.sh stop    # stop the local server
+./build.sh         # serve + open winnow.html
+./build.sh stop    # stop the local server
 ```
 
 A thin company (below the review floor) is detected on page 1 and skipped after a single request,
@@ -182,7 +181,7 @@ completeness gate refusing a partial scrape, the leaver-gap sign, the analyzed-w
 degenerate perfectly-geometric curve that reads as undefined rather than infinitely authentic.
 
 ```bash
-uv run pytest
+./build.sh check
 ```
 
 ## Secondary: hiring-velocity tracking
@@ -199,7 +198,7 @@ uv run python src/diff.py      # per-category + company-wide velocity (--json fo
 `track.py` is the only part that hits Glassdoor; `diff.py` derives every metric from the store with
 no network. What no public data can answer: how many *seats* sit behind one posting — there's no
 "number of openings" field anywhere, so a real second seat and a reposted duplicate look identical.
-The tracker surfaces the evidence and lets you judge. Details in [`docs/VERIFY.md`](docs/VERIFY.md).
+The tracker surfaces the evidence and lets you judge.
 
 ## Drive it from an MCP client — `mcp_server.py`
 
@@ -253,6 +252,7 @@ Add to Claude Desktop's `claude_desktop_config.json`:
 
 | Path | Role |
 | --- | --- |
+| `build.sh` | Serve + open the dashboard (`./build.sh`), stop it (`stop`), run the tests (`check`) |
 | `src/` | All source; every command above runs as `uv run python src/<name>.py` |
 | `src/mcp_server.py` | MCP server exposing the pipeline as cost-grouped tools |
 | `src/scrape_batch.py` | Detached background worker for `start_scrape` — scrapes an explicit name list, then rescores |
@@ -260,19 +260,15 @@ Add to Claude Desktop's `claude_desktop_config.json`:
 | `src/analyze.py` | The fakeness-detection engine (six axes, zero network) |
 | `src/discover.py` | Walk the directory, gate to the filter → `var/ledgers/candidates.json` |
 | `src/batch.py` | Scrape + score the pool → `var/state/batch.csv` + `winnow.html` |
-| `scripts/dashboard.sh` | Serve + open `winnow.html` (needed for the lazy-loaded review browser) |
 | `scripts/progress.sh` | Live view of a running batch (working / waiting / dead) |
 | `src/enrich.py` | Keyless company descriptions (website + Wikipedia chain) |
 | `src/track.py`, `src/diff.py` | Hiring-velocity collection + analysis (secondary) |
 | `track.sh` | The daily tracking pass that launchd runs |
 | `scripts/install-tracker.sh` | Install the daily tracker as a launchd agent |
 | `launchd/` | The generated, machine-specific plist (gitignored); template + installer live in `scripts/` |
-| `tests/` | Scoring-core tests: `uv run pytest` (natural vs. faked distributions, no network) |
+| `tests/` | Scoring-core tests: `./build.sh check` (natural vs. faked distributions, no network) |
 | `data/` | `reviews/` (scraped, parsed) + `raw/` (pre-parse API responses) + `postings/` (job-posting history store), all gitignored |
 | `var/` | Generated/runtime files: candidate pool, scored output (`caches/analysis/`), heartbeat, logs (gitignored) |
 | `ref/` | `filter.json` (the candidate definition), `industries.json`, `exclude_companies.json` (staffing agencies dropped at gather time) |
 | `scripts/` | Standalone tools: tracker installer + plist template, and throwaway endpoint-shape probes (`probe*.py`) |
-| `docs/` | `FINDINGS.md` (what the scoring found), `RESEARCH_LOG.md` (how it got there), `SPEC.md` (original spec), `VERIFY.md` (live-confirmed truth), `QUESTIONS.md` |
-
-`docs/SPEC.md` is the original specification; `docs/VERIFY.md` records what's been confirmed against
-live data — trust it over the spec where they differ.
+| `docs/` | The demo animation |
