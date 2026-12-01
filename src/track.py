@@ -14,7 +14,7 @@ average age, moving averages, opened/closed are all derived later by diff.py fro
     uv run python track.py --employer-id 100561 --name Indeed   # ad-hoc, no watchlist edit
     uv run python track.py --watchlist my.json
 
-Design (settled — see VERIFY.md 'Velocity-over-time'):
+Design:
   - openedOn = Glassdoor's real open date (firstSeenDate − ageInDays), so a posting already open
     when we add its company doesn't read as a fresh spike.
   - endedOn is set only on a SUCCESSFUL run, and only after 2 consecutive good-run absences
@@ -69,7 +69,7 @@ def load_watchlist(path: Path) -> list[dict]:
 
 def fetch_open_roles(s, employer_id: int) -> list[dict]:
     """Every CURRENT open role for one employer, via the employer-scoped jobs filter.
-    Confirmed live (VERIFY.md probe run 3+): filterParams employerId scopes the query to exactly
+    Confirmed live: filterParams employerId scopes the query to exactly
     that company (Indeed id=100561 → only 'Indeed, Inc.' listings). Pages can overlap → dedup on
     listingId. Raises on transport/JSON failure so the caller's retry can catch it."""
     roles, seen = [], set()

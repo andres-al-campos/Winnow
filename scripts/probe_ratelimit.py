@@ -4,7 +4,7 @@ We've inferred "~7 companies per ~15min window" from n=2 incidental observations
 that can't distinguish a per-WINDOW limiter (token bucket, slow refill) from a per-MINUTE
 rate limit (fast refill). Those want opposite strategies: wait out a window vs. just slow
 the steady pace. This fires requests at a fixed cadence, timestamps each, and on the first
-wall dumps the limiter's own headers (Retry-After / X-RateLimit-*) — see QUESTIONS.md Q3.
+wall dumps the limiter's own headers (Retry-After / X-RateLimit-*).
 
   uv run python scripts/probe_ratelimit.py --rps 0.5 --max 80      # ~1 req / 2s, up to 80 reqs
 

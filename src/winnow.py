@@ -9,8 +9,6 @@ and writes one clean Glassdoor-native JSON file to data/<slug>.json.
     uv run python winnow.py "Indeed"
     uv run python winnow.py --employer-id 100561 --name Indeed
     uv run python winnow.py "Indeed" --max-pages 3      # quick smoke test
-
-All endpoint shapes here are confirmed live (see VERIFY.md, probe run 1).
 """
 
 from __future__ import annotations
@@ -400,7 +398,7 @@ def resolve_dynamic_profile_id(s: curl.Session, employer_id: int, name: str) -> 
 
 def _payload(employer_id: int, dynamic_profile_id: int, page: int,
              employment_statuses: list[str] | None = ["REGULAR", "PART_TIME"]) -> dict:
-    # Full arg set confirmed required (a shorter body 400s). See VERIFY.md.
+    # Full arg set confirmed required (a shorter body 400s).
     # employment_statuses=None sends [] — Glassdoor's own "all employment types" value,
     # confirmed live: an empty list lifts the REGULAR+PART_TIME restriction server-side
     # rather than 400ing, so this is the accepted way to reach CONTRACTOR/INTERN/etc. too.
@@ -437,7 +435,7 @@ class RateLimited(Exception):
 
     Carries `status` and any rate-limit `hints` (Retry-After / X-RateLimit-* headers)
     so the driver can LOG the limiter's own rules instead of us guessing the shape
-    (per-window vs per-minute). See QUESTIONS.md Q3."""
+    (per-window vs per-minute)."""
 
     # Header names that, if present, reveal the limiter's shape directly.
     HINT_HEADERS = ("retry-after", "x-ratelimit-limit", "x-ratelimit-remaining",
@@ -595,7 +593,7 @@ def normalize_review(rv: dict) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# the paginator — the heart of Winnow (SPEC §6)
+# the paginator — the heart of Winnow
 # --------------------------------------------------------------------------- #
 
 class TooFewReviews(Exception):
@@ -618,7 +616,7 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
     cap_reviews: stop once we have at least this many of the NEWEST reviews. Reviews come
     newest-first, so this captures the full recent window the analysis uses (analyze caps
     at MAX_REVIEWS anyway), and skips the long tail — a huge company's old reviews cost
-    rate-limit budget but don't move the metrics (they converge by ~350; see QUESTIONS.md).
+    rate-limit budget but don't move the metrics (they converge by ~350).
     A cap stop is COMPLETE-for-analysis, unlike the smoke-test max_pages which is partial.
 
     min_reviews: if page 1 reports fewer than this, raise TooFewReviews immediately — a thin
@@ -735,7 +733,7 @@ def collect(s: curl.Session, employer_id: int, dynamic_profile_id: int,
             break
 
         if not reviews:
-            # empty page before checksum met => throttle, not real end (SPEC §6).
+            # empty page before checksum met => throttle, not real end.
             if throttle_events >= MAX_THROTTLE_RETRIES:
                 log(f"  empty page and throttle retries exhausted — stopping short")
                 break

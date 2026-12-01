@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Winnow discovery — Stage A + Stage B (SPEC §3).
+Winnow discovery — Stage A + Stage B.
 
 Discovery's only job is to WINNOW the population down to companies inside the filter — it finds
 companies, nothing more. Hiring activity over time is measured later by track.py on the curated
@@ -24,8 +24,6 @@ watchlist.json, then track.py / winnow.py take over.
     uv run python discover.py --limit 50                        # gate the next 50 new companies
     uv run python discover.py --sort tz                         # earlier-than-Central HQs first
     uv run python discover.py --national --hq-in "Austin, TX"   # national search, Austin HQ only
-
-All endpoint shapes confirmed live (see VERIFY.md, probe runs 2 and 3).
 """
 
 from __future__ import annotations
@@ -234,7 +232,7 @@ def stage_a(s, keyword: str, location_id: int | None, pages: int,
     an `errors` block (confirmed live) — distinct from a throttle (empty list, no errors).
 
     location_id=None drops the location filter (national search). Confirmed live: omitting the
-    location keys entirely → 200; passing locationType:"" → 400 (see VERIFY.md probe run 3)."""
+    location keys entirely → 200; passing locationType:"" → 400."""
     known_today = known_today or set()
     employers: dict[int, str] = {}
     total = None
@@ -318,8 +316,8 @@ def _job_page(s, payload: dict):
 
 def _role_from_listing(header: dict, job: dict) -> dict:
     """Pull the fit + recency signal out of one listing: title, normalized title, a short
-    fragment, posting age, location, and the sponsored flag. Fields confirmed live (VERIFY.md
-    probe runs 3+): header.jobTitleText / normalizedJobTitle / ageInDays (100% covered, 1-551) /
+    fragment, posting age, location, and the sponsored flag. Fields confirmed live:
+    header.jobTitleText / normalizedJobTitle / ageInDays (100% covered, 1-551) /
     locationName / isSponsoredJob; job.descriptionFragmentsText is a list of short strings.
     loc + sponsored ride the velocity tracker (track.py): location flags metro expansion, sponsored
     is a weak repost-churn correlate. Both are free here and impossible to backfill later."""
@@ -343,13 +341,13 @@ def _role_from_listing(header: dict, job: dict) -> dict:
 # returns 10 companies WITH size + HQ + all 7 ratings — no per-company overview fetch. The size
 # filter runs server-side (corpus 955k → 260k at 51-1000), so we page a quarter-million, not a
 # million. Everything the server CAN'T filter (US-only, timezone) is done in code off the free HQ
-# field. Full request shape + the hard-won caveats are in VERIFY.md ("browse-companies CRACKED").
+# field.
 
 GRAPH_URL = f"{BASE}/graph"
 
 # /graph is gated harder than the BFF: a normal session POST gets an empty-body 403 across every
 # impersonation profile. The gate is a PRESENCE check on `gd-csrf-token` — the value is irrelevant
-# (the page itself sends the literal string "undefined" and gets 200). See VERIFY.md.
+# (the page itself sends the literal string "undefined" and gets 200).
 GRAPH_HEADERS = {
     "content-type": "application/json",
     "apollographql-client-name": "company-explorer-next",
@@ -371,7 +369,7 @@ SIZE_LO = min(lo for lo, _ in _KEPT_BOUNDS) if _KEPT_BOUNDS else 51
 SIZE_HI = max(hi for _, hi in _KEPT_BOUNDS) if _KEPT_BOUNDS else 1000
 
 # Only ask for what we gate/keep on. Fields beyond the page's default selection (size, headquarters,
-# the 6 sub-ratings) are exposed by the schema — confirmed by probing (VERIFY.md).
+# the 6 sub-ratings) are exposed by the schema, confirmed by probing.
 _GRAPH_QUERY = (
     "query EmployerSearchRG($employerSearchInput: EmployerSearchInput) { "
     "employerSearchRG(employerSearchInput: $employerSearchInput) { "
@@ -471,7 +469,7 @@ def stage_a_graph(s, pages: int, limit: int | None = None, us_only: bool = False
     """Walk the company directory, gate each card in code, accumulate keepers.
 
     Server already filtered size to 51-1000 (soft — it leaks ~20% out-of-band, so we re-check the
-    `size` string). US-only and timezone have NO server filter (location is decorative — VERIFY.md),
+    `size` string). US-only and timezone have NO server filter (location is decorative),
     so they're applied here off the free HQ field, same rules as the jobs Stage B: unknown HQ gets
     the benefit of the doubt; only KNOWN-foreign is dropped by --us-only.
 
@@ -659,7 +657,7 @@ _INDUSTRY_RE = re.compile(r'"industry"\s*:\s*"([^"]+)"')
 _LD_JSON_RE = re.compile(
     r'<script id="organization-ld-json"[^>]*>(\{.*?\})</script>', re.S)
 # HQ rides the same overview blob (next to profileId/size). Confirmed reliable; the separate
-# "headquarters" field is flaky A/B page-shell variance — use "location" (VERIFY.md probe run 3).
+# "headquarters" field is flaky A/B page-shell variance — use "location".
 _HQ_RE = re.compile(r'"profileId"\s*:\s*\d+\s*,\s*"location"\s*:\s*"([^"]+)"')
 _HQ_FALLBACK_RE = re.compile(r'"location"\s*:\s*"([^"]+)"')
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
 Throwaway diagnostic. Walks the Glassdoor BFF acquisition chain against the LIVE
-endpoints and reports, per step, whether reality matches the spec (see VERIFY.md).
+endpoints and reports, per step, whether reality matches what the code assumes.
 
-This is NOT production code. Its only job is to retire (or expose) the assumptions in
-SPEC.md §2 and §5 before any real collector is built. Read its output against VERIFY.md.
+This is NOT production code. Its only job is to retire (or expose) the endpoint assumptions
+before any real collector is built.
 
 Usage:
     uv run python probe.py "Indeed"
@@ -41,9 +41,9 @@ class Report:
         n_warn = sum(1 for c, *_ in self.rows if c == "WARN")
         print("\n" + "=" * 70)
         if n_fail == 0 and n_warn == 0:
-            print("ALL CLEAR — spec's endpoint assumptions hold. Build the real schema from observed JSON.")
+            print("ALL CLEAR — the endpoint assumptions hold. Build the real schema from observed JSON.")
         else:
-            print(f"{n_fail} FAIL, {n_warn} MISMATCH. Update SPEC.md §5 from reality before building.")
+            print(f"{n_fail} FAIL, {n_warn} MISMATCH. Fix the code's assumptions to match what the probe saw before building on them.")
         print("=" * 70)
         return n_fail
 
@@ -145,7 +145,7 @@ def main():
             rep.record("PASS", "B2 employerId found", f"id={eid} at path: {path}")
         else:
             rep.record("WARN", "B2 no employerId found at any obvious path",
-                       "inspect probe_out/typeahead.json — the spec's field name is likely wrong")
+                       "inspect probe_out/typeahead.json — the expected field name is likely wrong")
     except Exception as e:
         rep.record("FAIL", "B1 typeahead raised / non-JSON", str(e)[:160])
 

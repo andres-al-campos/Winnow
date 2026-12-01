@@ -3,7 +3,7 @@
 Run this while already rate-limited (e.g. right after killing a walled batch). It polls
 the endpoint at a slow, escalating cadence and reports the elapsed time at the FIRST
 success — the real recovery window. The batch's fixed 15m ladder can't measure this
-(it always waits 15m, so we never learn whether 5m would have worked). See QUESTIONS.md Q3.
+(it always waits 15m, so we never learn whether 5m would have worked).
 
   uv run python scripts/probe_recovery.py                 # poll until it clears, up to 30 min
   uv run python scripts/probe_recovery.py --every 60      # check once a minute instead of escalating

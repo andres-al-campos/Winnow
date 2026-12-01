@@ -2,7 +2,7 @@
 """Is this company hiring something I could actually take?
 
 A great company you can't join is a dead end, so hiring is a first-class signal — and a cheap one:
-one jobs call per company (employerId-scoped, confirmed live in VERIFY.md) vs a ~63s review scrape.
+one jobs call per company (employerId-scoped) vs a ~63s review scrape.
 That makes "is it hiring my roles?" the right FIRST heuristic after the filter, before the
 expensive scrape.
 
