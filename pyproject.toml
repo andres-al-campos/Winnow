@@ -1,7 +1,7 @@
 [project]
 name = "winnow"
 version = "0.1.0"
-description = "Company-review data collection: reliably scrape all of a company's Glassdoor reviews into clean, source-faithful JSON."
+description = "Score many companies at once on whether their Glassdoor reviews look organic."
 requires-python = ">=3.11"
 dependencies = [
     "curl_cffi>=0.7",
