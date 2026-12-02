@@ -2,8 +2,7 @@
 """Prototype: does a company have a TEMPLATED review burst — not just a busy week?
 
 Targets one specific, documented manipulation shape: HR sends talking points, a pile
-of employees post in the same ~week. That's a real pattern (see README/docs notes on
-Glassdoor coaching reports), distinct from generic fakeness (the jaggedness axis) and
+of employees post in the same ~week. That's a real pattern, distinct from generic fakeness (the jaggedness axis) and
 distinct from "company had a good month" (which looks bursty but isn't uniform).
 
 This is NOT a fake-review detector. It only ever flags or abstains on ONE shape:

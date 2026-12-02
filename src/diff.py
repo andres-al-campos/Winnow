@@ -25,7 +25,7 @@ Metrics, reconstructed over the actual run dates (gaps in the run-log are respec
 
 GHOST-CHURN: a normalized bucket with FLAT count but avgAge resetting downward = postings being
 reposted (closed+reopened) without real growth. We flag it; we can't auto-resolve it (no per-req
-seat count exists anywhere — confirmed against LinkedIn's schema, see README). Rising count = real
+seat count exists anywhere — confirmed against LinkedIn's schema, see docs/development.md). Rising count = real
 ramp; falling count = real fills.
 """
 
