@@ -13,6 +13,8 @@ launchd/local.winnow.track.plist
 
 # Research notes: the tool is public, the process that found it isn't. They stay on disk.
 docs/*.md
+!docs/development.md
+!docs/mcp.md
 docs/*.html
 docs/specs/
 
