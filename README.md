@@ -1,11 +1,11 @@
 # Winnow
 
-![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=FFD43B)
-[![License](https://img.shields.io/github/license/andres-al-campos/Winnow?color=2a8f3a)](LICENSE)
-
 ![Winnow ranking companies on sample data by whether their reviews look organic](docs/demo.webp)
 
 Many companies above 4.0 on Glassdoor have had a review push behind them, so the average alone proves little. Winnow scores many companies at once on whether their reviews look organic: the shape of the ratings, former employees against current ones, and how the score has moved over time.
+
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=FFD43B)
+[![License](https://img.shields.io/github/license/andres-al-campos/Winnow?color=2a8f3a)](LICENSE)
 
 > **Legal.** Winnow reads Glassdoor's undocumented internal API, which is against Glassdoor's Terms of Service. It's published as a write-up of a data-collection and scoring approach, not as a service to run. The license covers the code, not permission to use Glassdoor's API. Winnow isn't affiliated with or endorsed by Glassdoor. The repository holds no scraped data, and the demo above runs on invented companies.
 
