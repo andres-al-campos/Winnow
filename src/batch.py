@@ -876,6 +876,9 @@ table.runco td{padding:2px 14px 2px 0;font-size:12.5px;border:0;}
 .metacols .kwpct{font-weight:600;}
 td{padding:8px;border-top:0.5px solid var(--line);white-space:nowrap;}
 tr.row{cursor:pointer;}
+/* Keyboard focus on what a click picks: rows, sort headers, chips, bars (see keyboardable()). */
+[data-kbd]:focus-visible,.cellbtn:focus-visible{outline:2px solid var(--good);outline-offset:-2px;}
+.cellbtn{all:unset;cursor:pointer;display:inline-block;}
 tr.row:hover td{background:var(--card);}
 tr.sel td{background:var(--card);}
 .name{font-weight:500;}
@@ -927,6 +930,7 @@ tr.row.disliked:hover{opacity:.7;}
 .kw.bp{color:var(--bad);}
 .kw.np{color:var(--mut);}
 .roles{max-height:168px;overflow-y:auto;margin-bottom:2px;}
+.roles:focus-visible{outline:2px solid var(--good);outline-offset:2px;}
 .roles::-webkit-scrollbar{width:8px;}
 .roles::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px;}
 .roles::-webkit-scrollbar-track{background:transparent;}
@@ -1362,7 +1366,7 @@ ${tabBar("companies")}
   document.getElementById("thead").innerHTML="<tr>"+COLS.map(([l,key])=>{
     if(!key)return `<th>${l}</th>`;
     const on=key===sortKey, ind=on?(sortDir>0?" ▼":" ▲"):"";
-    return `<th class="sortable${on?' on':''}" onclick="headerSort('${key}')">${l}${ind}</th>`;
+    return `<th class="sortable${on?' on':''}" onclick="headerSort('${key}')"${on?` aria-sort="${sortDir>0?'descending':'ascending'}"`:''}>${l}${ind}</th>`;
   }).join("")+"</tr>";
   document.getElementById("tbody").innerHTML=rs.map((r,i)=>{
     const [vl,vc]=verdict(r);
@@ -1372,8 +1376,8 @@ ${tabBar("companies")}
       <td class="name">${r.name}</td><td>${tdAvg(r)}</td><td>${fmtPct(r.recommend)}</td>
       <td>${tdGap(r.leaver_gap)}</td><td>${tdSurplus(r.surplus_warmth)}</td><td>${tdOmega(r.omega)}</td><td>${tdTraj(r)}</td>
       <td>${r.keywords_green??"—"}/10</td><td>${tdHire(r)}</td><td>${vcell}</td>
-      <td class="starcell" onclick="toggleLike('${r.eid}',event)" title="${liked?'liked':'mark as liked'}"><span class="star${liked?' on':''}">★</span></td>
-      <td class="dislikecell" onclick="toggleDislike('${r.eid}',event)" title="${disliked?'disliked':'mark as disliked'}"><span class="thumb${disliked?' on':''}">👎</span></td></tr>`;
+      <td class="starcell"><button class="cellbtn" onclick="toggleLike('${r.eid}',event)" title="${liked?'liked':'mark as liked'}" aria-label="Like ${r.name}" aria-pressed="${liked}"><span class="star${liked?' on':''}">★</span></button></td>
+      <td class="dislikecell"><button class="cellbtn" onclick="toggleDislike('${r.eid}',event)" title="${disliked?'disliked':'mark as disliked'}" aria-label="Dislike ${r.name}" aria-pressed="${disliked}"><span class="thumb${disliked?' on':''}">👎</span></button></td></tr>`;
   }).join("");
 }
 function render(){ renderTable(); }
@@ -1517,7 +1521,7 @@ function pick(enc){
     const chips=all.map(o=>`<span class="kw ${o.tier?'gp':'np'}">${esc(o.t)}</span>`).join("");
     const note=`<span class="mut"> (${r.hire_core||0} core · ${r.hire_adjacent||0} adj of ${r.hire_total} open)</span>`;
     // scroll past a few rows of chips so a 40-role company can't balloon the card; green sorts first.
-    hireTxt=`<div class="roles">${chips}</div>${note}`;
+    hireTxt=`<div class="roles" tabindex="0" aria-label="Open roles">${chips}</div>${note}`;
   }
   const siteVisited=triageOf(r.eid).visited_site, detailVisited=triageOf(r.eid).visited_detail;
   document.getElementById("panel").innerHTML=`
@@ -2291,6 +2295,21 @@ function route(){
   else if(h==="#runs") renderRuns();
   else { stopRunPoll(); renderTable(); }
 }
+// Much of the dashboard answers a click on a row, a header, a chip or a chart bar rather
+// than on a button. keyboardable() gives each such element a Tab stop, and Enter or Space
+// presses it, so all of it works from the keyboard too. Rows and headers keep their table
+// roles; the rest are announced as buttons.
+function keyboardable(root){
+  root.querySelectorAll("[onclick]:not(button):not(a):not(input):not([data-kbd])").forEach(el=>{
+    el.dataset.kbd="";
+    el.tabIndex=0;
+    if(!/^(TR|TH|TD)$/.test(el.tagName)) el.setAttribute("role","button");
+  });
+}
+new MutationObserver(()=>keyboardable(document)).observe(document.body,{childList:true,subtree:true});
+document.addEventListener("keydown",e=>{
+  if((e.key==="Enter"||e.key===" ")&&e.target.matches?.("[data-kbd]")){ e.preventDefault(); e.target.dispatchEvent(new MouseEvent("click",{bubbles:true})); }
+});
 window.addEventListener("hashchange", route);
 route();
 loadTriage();
