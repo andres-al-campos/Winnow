@@ -877,7 +877,7 @@ table.runco td{padding:2px 14px 2px 0;font-size:12.5px;border:0;}
 td{padding:8px;border-top:0.5px solid var(--line);white-space:nowrap;}
 tr.row{cursor:pointer;}
 /* Keyboard focus on what a click picks: rows, sort headers, chips, bars (see keyboardable()). */
-[data-kbd]:focus-visible,.cellbtn:focus-visible{outline:2px solid var(--good);outline-offset:-2px;}
+[data-kbd]:focus-visible,.cellbtn:focus-visible{outline:auto;outline-offset:-2px;}
 .cellbtn{all:unset;cursor:pointer;display:inline-block;}
 tr.row:hover td{background:var(--card);}
 tr.sel td{background:var(--card);}
@@ -930,7 +930,7 @@ tr.row.disliked .name{text-decoration:line-through;}
 .kw.bp{color:var(--bad);}
 .kw.np{color:var(--mut);}
 .roles{max-height:168px;overflow-y:auto;margin-bottom:2px;}
-.roles:focus-visible{outline:2px solid var(--good);outline-offset:2px;}
+.roles:focus-visible{outline:auto;outline-offset:2px;}
 .roles::-webkit-scrollbar{width:8px;}
 .roles::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px;}
 .roles::-webkit-scrollbar-track{background:transparent;}
