@@ -786,6 +786,7 @@ OUT_HTML = Path("winnow.html")
 # artifact path), so it survives Glassdoor and never hits their API on a viewer's behalf.
 _HTML_TEMPLATE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="ref/favicon.svg">
 <title>Winnow — __N__ companies</title>
 <style>
 :root{--bg:#faf9f5;--card:#fff;--line:#e7e4dc;--ink:#1a1915;--mut:#64635d;
